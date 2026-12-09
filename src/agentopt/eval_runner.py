@@ -20,6 +20,7 @@ from agentopt.evaluators import (
 )
 from agentopt.harness import AgentOptHarness, Observer
 from agentopt.permissions import PermissionPolicy
+from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from agentopt.skills import LocalSkillProvider
 from agentopt.tasks import EvalTask
 
@@ -365,6 +366,40 @@ async def run_eval_suite(
     )
 
 
-def write_suite_report(report: SuiteReport, path: Path) -> None:
+def write_suite_report(
+    report: SuiteReport,
+    path: Path,
+    *,
+    model: str | None = None,
+    config: dict[str, Any] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    meta = collect_run_metadata(
+        "eval",
+        report_file=path.name,
+        model=model,
+        rollouts_k=report.rollouts_k,
+        total_tasks=report.total,
+        passed=report.passed,
+        config_hash=config_digest(config) if config is not None else None,
+    )
+    write_run_meta(path.with_suffix(".meta.json"), meta)
+    append_cost_row(
+        path.parent / "costs.csv",
+        {
+            "timestamp_utc": meta["timestamp_utc"],
+            "kind": "eval",
+            "label": path.stem,
+            "model": model or "",
+            "passed": report.passed,
+            "total": report.total,
+            "mean_hard": report.mean_hard,
+            "mean_soft": report.mean_soft,
+            "input_tokens": report.total_input_tokens,
+            "output_tokens": report.total_output_tokens,
+            "cache_read_tokens": report.cache_read_tokens,
+            "premium_cost": round(report.total_premium_cost, 6),
+            "nano_aiu": round(report.total_nano_aiu, 2),
+        },
+    )

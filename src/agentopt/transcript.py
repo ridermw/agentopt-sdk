@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+_ARCHIVE_NAME_RE = re.compile(r"^transcript-edit-(\d+)\.json$")
 
 
 IMAGE_PART_DOC = '{"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64>"}}'
@@ -35,6 +39,7 @@ class EditCheck:
     items_after: int
     tail_kept: int = 0
     error: str = ""
+    archive_path: Path | None = None
 
 
 class TranscriptError(ValueError):
@@ -216,6 +221,19 @@ class TranscriptStore:
                     added += 1
         return added
 
+    def _archive_pre_edit_snapshot(self, before_items: list[dict[str, Any]]) -> Path:
+        """Archive the pre-edit transcript under log/outputs/ so pruned facts stay re-observable."""
+        outputs_dir = self.session_dir / "log" / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        highest = 0
+        for entry in outputs_dir.iterdir():
+            match = _ARCHIVE_NAME_RE.match(entry.name)
+            if match:
+                highest = max(highest, int(match.group(1)))
+        archive = outputs_dir / f"transcript-edit-{highest + 1:03d}.json"
+        write_json_atomic(archive, {"items": before_items})
+        return archive
+
     def detect_and_adopt_edit(self) -> EditCheck:
         """Check if transcript.json changed on disk; adopt valid edits while keeping in-turn tail."""
         if not self.path.exists():
@@ -225,6 +243,7 @@ class TranscriptStore:
         if current_sha == self.saved_sha:
             return EditCheck(edited=False, valid=True, items_before=len(self.items), items_after=len(self.items))
 
+        before_items = list(self.items[: self.saved_len])
         tail = self.items[self.saved_len :]
         before_count = self.saved_len
         try:
@@ -245,6 +264,7 @@ class TranscriptStore:
                 error=str(exc),
             )
 
+        archive_path = self._archive_pre_edit_snapshot(before_items)
         self.items = edited_items + tail
         self.saved_sha = current_sha
         self.edited_pending = True
@@ -254,6 +274,7 @@ class TranscriptStore:
             items_before=before_count,
             items_after=len(edited_items),
             tail_kept=len(tail),
+            archive_path=archive_path,
         )
 
     def mark_edit_accepted(self) -> None:

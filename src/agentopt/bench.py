@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable
 
 from agentopt.eval_runner import SuiteReport, run_eval_suite
 from agentopt.evaluators import EvaluatorSpec
+from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from agentopt.skills import LocalSkillProvider, parse_frontmatter
 from agentopt.tasks import EvalTask
 
@@ -296,9 +297,43 @@ async def run_transfer_bench(
     return compute_transfer_matrix(reports, models, [v.name for v in variants], include_reports=True)
 
 
-def write_bench_result(result: BenchResult, path: Path) -> None:
+def write_bench_result(
+    result: BenchResult,
+    path: Path,
+    *,
+    config: dict[str, Any] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    meta = collect_run_metadata(
+        "bench",
+        report_file=path.name,
+        models=result.models,
+        skills=result.skills,
+        cell_count=len(result.cells),
+        config_hash=config_digest(config) if config is not None else None,
+    )
+    write_run_meta(path.with_suffix(".meta.json"), meta)
+    csv_path = path.parent / "costs.csv"
+    for cell in result.cells:
+        append_cost_row(
+            csv_path,
+            {
+                "timestamp_utc": meta["timestamp_utc"],
+                "kind": "bench",
+                "label": cell.skill,
+                "model": cell.model,
+                "passed": cell.passed,
+                "total": cell.total,
+                "mean_hard": cell.mean_hard,
+                "mean_soft": cell.mean_soft,
+                "input_tokens": cell.input_tokens,
+                "output_tokens": cell.output_tokens,
+                "cache_read_tokens": cell.cache_read_tokens,
+                "premium_cost": round(cell.total_premium_cost, 6),
+                "nano_aiu": round(cell.total_nano_aiu, 2),
+            },
+        )
 
 
 def _fmt_delta(delta: float) -> str:

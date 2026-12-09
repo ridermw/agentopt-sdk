@@ -23,6 +23,7 @@ from agentopt.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
 from agentopt.evaluators import (
     CopilotSdkTextCaller, EvaluatorSpec, array_schema, complete_with_schema, extract_json_object, object_schema,
 )
+from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from agentopt.skills import LocalSkillProvider, SkillEntry, parse_frontmatter
 from agentopt.tasks import EvalTask
 
@@ -455,6 +456,14 @@ async def optimize_skill(
         base_skill += "\n"
 
     shell_kw: dict[str, Any] = {"shell": shell} if shell else {}
+    eval_totals: dict[str, Any] = {
+        "phases": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "premium_cost": 0.0,
+        "nano_aiu": 0.0,
+    }
 
     async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
         if use_skill_provider:
@@ -468,7 +477,7 @@ async def optimize_skill(
                     )
                 ]
             )
-            return await run_eval_suite(
+            rep = await run_eval_suite(
                 split_tasks,
                 model=executor_model,
                 judge_spec=judge_spec,
@@ -482,20 +491,28 @@ async def optimize_skill(
                 mcp_servers=mcp_servers,
                 **shell_kw,
             )
-        return await run_eval_suite(
-            split_tasks,
-            model=executor_model,
-            judge_spec=judge_spec,
-            judge_model=judge_model,
-            active_skill_markdown=skill_md,
-            copilot_home=copilot_home,
-            account=account,
-            client_factory=client_factory,
-            workers=workers,
-            rollouts_k=rollouts_k,
-            mcp_servers=mcp_servers,
-            **shell_kw,
-        )
+        else:
+            rep = await run_eval_suite(
+                split_tasks,
+                model=executor_model,
+                judge_spec=judge_spec,
+                judge_model=judge_model,
+                active_skill_markdown=skill_md,
+                copilot_home=copilot_home,
+                account=account,
+                client_factory=client_factory,
+                workers=workers,
+                rollouts_k=rollouts_k,
+                mcp_servers=mcp_servers,
+                **shell_kw,
+            )
+        eval_totals["phases"] += 1
+        eval_totals["input_tokens"] += rep.total_input_tokens
+        eval_totals["output_tokens"] += rep.total_output_tokens
+        eval_totals["cache_read_tokens"] += rep.cache_read_tokens
+        eval_totals["premium_cost"] += rep.total_premium_cost
+        eval_totals["nano_aiu"] += rep.total_nano_aiu
+        return rep
 
     best_skill = base_skill
     best_dev = await _eval_skill(dev_tasks, best_skill)
@@ -635,6 +652,49 @@ async def optimize_skill(
             "test_report": test_report.to_dict() if test_report is not None else None,
         }
         (out_dir / "history.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        opt_config = {
+            "skill_name": skill_name,
+            "initial_skill_digest": config_digest(base_skill),
+            "tasks_digest": config_digest([t.to_dict() for t in tasks]),
+            "preferences_digest": config_digest(preferences) if preferences else None,
+            "judge_digest": config_digest(judge_spec.to_dict()) if judge_spec is not None else None,
+            "judge_model": judge_model,
+            "executor_model": executor_model,
+            "optimizer_model": optimizer_model,
+            "epochs": epochs,
+            "edit_budget": edit_budget,
+            "rollouts_k": rollouts_k,
+            "no_regression": no_regression,
+            "slow_update_patience": slow_update_patience,
+            "use_skill_provider": use_skill_provider,
+            "mcp_servers": sorted((mcp_servers or {}).keys()),
+            "shell": shell,
+        }
+        meta = collect_run_metadata(
+            "optimize",
+            executed_eval_phases=eval_totals["phases"],
+            config_hash=config_digest(opt_config),
+            **opt_config,
+        )
+        write_run_meta(out_dir / "meta.json", meta)
+        append_cost_row(
+            out_dir / "costs.csv",
+            {
+                "timestamp_utc": meta["timestamp_utc"],
+                "kind": "optimize",
+                "label": skill_name,
+                "model": executor_model,
+                "passed": best_dev.passed,
+                "total": best_dev.total,
+                "mean_hard": best_dev.mean_hard,
+                "mean_soft": best_dev.mean_soft,
+                "input_tokens": eval_totals["input_tokens"],
+                "output_tokens": eval_totals["output_tokens"],
+                "cache_read_tokens": eval_totals["cache_read_tokens"],
+                "premium_cost": round(eval_totals["premium_cost"], 6),
+                "nano_aiu": round(eval_totals["nano_aiu"], 2),
+            },
+        )
 
     return OptimizationResult(
         best_skill=best_skill,

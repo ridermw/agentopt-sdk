@@ -647,7 +647,36 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         f"tokens_in={report.total_input_tokens:,}  tokens_out={report.total_output_tokens:,}"
     )
     if args.out is not None:
-        write_suite_report(report, args.out)
+        from agentopt.provenance import config_digest
+
+        mcp_kwargs = _mcp_runtime_kwargs(args)
+        skills_fp = (
+            {name: config_digest(entry.markdown) for name, entry in sorted(provider.skills.items())}
+            if provider is not None
+            else {}
+        )
+        write_suite_report(
+            report,
+            args.out,
+            model=args.model,
+            config={
+                "suite": str(args.suite),
+                "suite_digest": config_digest([t.to_dict() for t in tasks]),
+                "split": args.split,
+                "model": args.model,
+                "judge_model": args.judge_model,
+                "judge_digest": config_digest(judge_spec.to_dict()) if judge_spec is not None else None,
+                "skills_digest": skills_fp,
+                "active_skill_digest": config_digest(active_md) if active_md else None,
+                "isolated_workdir": not args.no_isolate,
+                "rollouts_k": args.rollouts_k,
+                "shell": _shell_from_args(args),
+                "view_media": bool(getattr(args, "view_media", False)),
+                "mcp_mode": mcp_kwargs.get("mcp_mode"),
+                "mcp_servers": sorted((mcp_kwargs.get("mcp_servers") or {}).keys()),
+                **_budget_kwargs(args),
+            },
+        )
         out.print(f"Wrote report to {args.out}")
     return 0 if report.passed == report.total else 1
 
@@ -889,7 +918,34 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
     out.print(render_efficiency_table(result))
     for c in result.negative_transfers:
         out.print(f"[red]negative transfer:[/red] {c.skill} on {c.model} ({c.delta_hard:+.3f} hard)")
-    write_bench_result(result, args.out)
+    from agentopt.provenance import config_digest
+
+    def _variant_fingerprint(v: Any) -> dict[str, Any]:
+        prov = v.provider()
+        return {
+            "name": v.name,
+            "markdown_digest": config_digest(v.markdown) if v.markdown is not None else None,
+            "provider_skills": (
+                {n: config_digest(e.markdown) for n, e in sorted(prov.skills.items())}
+                if prov is not None
+                else {}
+            ),
+        }
+
+    write_bench_result(
+        result,
+        args.out,
+        config={
+            "suite": str(args.suite),
+            "suite_digest": config_digest([t.to_dict() for t in tasks]),
+            "split": args.split,
+            "models": models,
+            "variants": [_variant_fingerprint(v) for v in variants],
+            "judge_digest": config_digest(judge_spec.to_dict()) if judge_spec is not None else None,
+            "rollouts_k": args.rollouts_k,
+            "shell": _shell_from_args(args),
+        },
+    )
     out.print(f"Wrote bench results to {args.out}")
     return 0
 
