@@ -59,9 +59,10 @@ Multi-account selection works natively through the Copilot SDK: run `hammer acco
 
 | Command | Purpose |
 |---|---|
-| `hammer` | Interactive REPL in cwd (`/model`, `/effort`, `/account`, `/skills`, `/sessions`, `/clear`, Ctrl+C cancels turn) |
+| `hammer` | Interactive REPL in cwd (`/model`, `/effort`, `/thinking`, `/yolo`, `/jobs`, `/account`, `/skills`, `/sessions`, `/clear`, Ctrl+C cancels turn) |
 | `hammer -p "<task>"` | Headless worker (`--json`, `--stream-json`, `--max-turns N`, `--max-tokens N`) |
 | `hammer acp` | Agent Client Protocol (ACP v1) stdio server for Zed and orchestrators |
+| `hammer skill [--install]` | Print or install `hammer`'s bundled `SKILL.md` for OpenCode, Copilot CLI, and Claude Code |
 | `hammer login` / `logout` / `accounts` | Device-code OAuth, GHE/EMU host support, and SDK-native multi-account selection |
 | `hammer check` / `models` / `quota` | Live smoke check, model inventory, and remaining Copilot quota |
 | `hammer mcp list\|tools\|call` | 1-tool shell bridge to configured stdio or HTTP/SSE MCP servers |
@@ -93,6 +94,7 @@ See **[docs/workflows.md](docs/workflows.md)** for full CLI examples, REPL comma
 | `HAMMER_ACCOUNT` | Default Copilot account selector (`accountId`, unique login, or `host:login`) |
 | `HAMMER_GITHUB_HOST` | Default GitHub host for `hammer login` (fallback: `GH_HOST`, then `https://github.com`) |
 | `HAMMER_SHELL` | Default shell override: `auto`, `bash`, `pwsh`, or `powershell` (default: `auto`) |
+| `HAMMER_PERMISSIONS` | Default permission policy: `interactive`, `auto`, or `deny` (pass `--yolo` for `auto`) |
 | `HAMMER_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.hammer/mcp.json`) |
 
 ## Development

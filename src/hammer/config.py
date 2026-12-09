@@ -236,6 +236,14 @@ def default_account() -> str | None:
     return os.environ.get("HAMMER_ACCOUNT") or None
 
 
+def default_permissions(fallback: str = "interactive") -> str:
+    """Default permission mode from HAMMER_PERMISSIONS (interactive|auto|deny), or *fallback*."""
+    value = (os.environ.get("HAMMER_PERMISSIONS") or "").strip().lower()
+    if value in ("interactive", "auto", "deny"):
+        return value
+    return fallback
+
+
 @dataclass
 class RuntimeConfig:
     """Settings for a Freehand-on-Copilot-SDK run."""

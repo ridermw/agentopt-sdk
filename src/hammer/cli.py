@@ -24,6 +24,7 @@ from hammer.config import (
     RuntimeConfig,
     copilot_state_dir,
     default_account,
+    default_permissions,
     discover_mcp_config_path,
     find_latest_session,
     load_mcp_config,
@@ -37,7 +38,12 @@ from hammer.evaluators import CopilotSdkTextCaller, EvaluatorSpec
 from hammer.harness import HammerHarness
 from hammer.mcp_bridge import McpError, add_mcp_arguments, run_mcp_command
 from hammer.skillopt import optimize_skill
-from hammer.skills import LocalSkillProvider
+from hammer.skills import (
+    SKILL_INSTALL_TARGETS,
+    LocalSkillProvider,
+    bundled_skill_path,
+    install_bundled_skill,
+)
 from hammer.sleep import (
     adopt_staged_proposal,
     digests_to_tasks,
@@ -170,7 +176,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--permissions",
         choices=["interactive", "auto", "deny"],
         default=None,
-        help="Tool permission policy (default: interactive in REPL, auto with -p).",
+        help="Tool permission policy (default: HAMMER_PERMISSIONS or interactive in REPL, auto with -p).",
+    )
+    parser.add_argument(
+        "--yolo",
+        action="store_true",
+        help="Auto-approve tool calls (shorthand for --permissions auto; still respects enterprise managed approval).",
     )
     parser.add_argument("--timeout", type=int, default=120, help="Default bash command timeout in seconds (default: 120).")
     parser.add_argument("--skills", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
@@ -373,6 +384,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.hammer/staged/).")
 
+    p_skill = sub.add_parser("skill", help="Print the path to hammer's bundled agent skill, or install it for OpenCode/Copilot CLI.")
+    p_skill.add_argument("--install", action="store_true", help="Install SKILL.md into local agent skill directories.")
+    p_skill.add_argument(
+        "--target",
+        choices=("auto", *SKILL_INSTALL_TARGETS, "all"),
+        default="auto",
+        help="Destination for --install (default: auto-detect existing ~/.config/opencode, ~/.copilot, ~/.claude, ~/.agents).",
+    )
+    p_skill.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+
     for p in (parser, p_acp, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
         p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
                        help="Copilot account ID, unique login, or host:login (default: HAMMER_ACCOUNT).")
@@ -405,16 +426,39 @@ def _make_stream_json_observer() -> Any:
     return observe
 
 
-def _make_observer(err_console: Console, *, stream_text_to: Console | None) -> Any:
+def _make_observer(
+    err_console: Console,
+    *,
+    stream_text_to: Console | None,
+    thinking_state: dict[str, bool] | None = None,
+) -> Any:
     sanitizer = TerminalSanitizer()
+    thought_sanitizer = TerminalSanitizer()
+
+    def _end_thought() -> None:
+        if thinking_state and thinking_state.get("in_thought"):
+            err_console.print()
+            thinking_state["in_thought"] = False
 
     def observe(kind: str, data: dict[str, Any]) -> None:
-        nonlocal sanitizer
+        nonlocal sanitizer, thought_sanitizer
         if kind == "turn_start":
+            _end_thought()
             sanitizer = TerminalSanitizer()
+            thought_sanitizer = TerminalSanitizer()
+        elif kind == "reasoning_delta":
+            if thinking_state and thinking_state.get("enabled"):
+                chunk = thought_sanitizer.feed(data["delta"])
+                if chunk:
+                    if not thinking_state.get("in_thought"):
+                        err_console.print("[dim]thinking: [/dim]", end="")
+                        thinking_state["in_thought"] = True
+                    err_console.print(chunk, style="dim", end="", markup=False, highlight=False)
         elif kind == "text_delta" and stream_text_to is not None:
+            _end_thought()
             stream_text_to.print(sanitizer.feed(data["delta"]), end="", markup=False, highlight=False)
         elif kind == "tool_start":
+            _end_thought()
             desc = escape(sanitize_terminal_text(str(data.get("description") or data.get("command", ""))))
             if data.get("background_after_s"):
                 limit = f"background after {data['background_after_s']}s"
@@ -424,6 +468,7 @@ def _make_observer(err_console: Console, *, stream_text_to: Console | None) -> A
                 limit = str(data.get("tool") or "tool")
             err_console.print(f"[cyan]$ {desc}[/cyan] [dim]({limit})[/dim]")
         elif kind == "tool_done":
+            _end_thought()
             rc = data.get("exit_code")
             if data.get("backgrounded"):
                 status = "running in background"
@@ -431,6 +476,7 @@ def _make_observer(err_console: Console, *, stream_text_to: Console | None) -> A
                 status = "timeout" if data.get("timed_out") else f"exit {rc}"
             err_console.print(f"[dim]  -> {status} ({data.get('elapsed_s', 0):.2f}s)[/dim]")
         elif kind == "transcript_edit":
+            _end_thought()
             if data.get("valid"):
                 err_console.print(
                     f"[yellow][transcript][/yellow] adopted edit "
@@ -439,8 +485,10 @@ def _make_observer(err_console: Console, *, stream_text_to: Console | None) -> A
             else:
                 err_console.print(f"[red][transcript][/red] invalid edit ignored: {_safe(data.get('error'))}")
         elif kind == "transcript_rollback":
+            _end_thought()
             err_console.print(f"[red][transcript][/red] rolled back edit: {_safe(data.get('error'))}")
         elif kind == "error":
+            _end_thought()
             err_console.print(f"[red][error][/red] {_safe(data.get('message'))}")
 
     return observe
@@ -996,6 +1044,23 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_skill(args: argparse.Namespace) -> int:
+    src = bundled_skill_path()
+    if args.install:
+        installed = install_bundled_skill(args.target)
+        if args.as_json:
+            print(json.dumps({"source": str(src), "installed": [str(p) for p in installed]}, indent=2))
+        else:
+            for dest in installed:
+                print(f"Installed hammer skill to {dest}")
+        return 0
+    if args.as_json:
+        print(json.dumps({"path": str(src)}, indent=2))
+    else:
+        print(src)
+    return 0
+
+
 def _wants_json(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "as_json", False) or getattr(args, "stream_json", False))
 
@@ -1016,6 +1081,14 @@ async def _cmd_acp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_permissions(args: argparse.Namespace, fallback: str) -> str:
+    if getattr(args, "yolo", False):
+        return "auto"
+    if getattr(args, "permissions", None):
+        return str(args.permissions)
+    return default_permissions(fallback)
+
+
 async def _cmd_headless(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     session_dir = _select_session(args, cwd)
@@ -1026,7 +1099,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         model=args.model or RuntimeConfig().model,
         workdir=cwd,
         bash_timeout_s=args.timeout,
-        permission_mode=args.permissions or "auto",
+        permission_mode=_resolve_permissions(args, "auto"),
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
         **_mcp_runtime_kwargs(args),
@@ -1122,6 +1195,8 @@ def main(argv: list[str] | None = None) -> None:
             code = run_mcp_command(args)
         elif args.subcommand == "adopt":
             code = _cmd_adopt(args)
+        elif args.subcommand == "skill":
+            code = _cmd_skill(args)
         elif args.prompt is not None:
             code = asyncio.run(_cmd_headless(args))
         else:

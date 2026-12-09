@@ -196,3 +196,56 @@ class LocalSkillProvider:
         for e in visible:
             lines.append(f"- {e.name}: {e.description}")
         return "\n".join(lines)
+
+
+SKILL_INSTALL_TARGETS = ("opencode", "copilot", "claude", "agents")
+
+
+def bundled_skill_path() -> Path:
+    """Path to the packaged hammer SKILL.md for OpenCode, Copilot CLI, and other agents."""
+    return Path(__file__).resolve().parent / "skill" / "SKILL.md"
+
+
+def _skill_target_dirs(home: Path) -> dict[str, tuple[Path, Path]]:
+    """Map target name -> (detect_root, destination_SKILL_md_path)."""
+    return {
+        "opencode": (home / ".config" / "opencode", home / ".config" / "opencode" / "skills" / "hammer" / "SKILL.md"),
+        "copilot": (home / ".copilot", home / ".copilot" / "skills" / "hammer" / "SKILL.md"),
+        "claude": (home / ".claude", home / ".claude" / "skills" / "hammer" / "SKILL.md"),
+        "agents": (home / ".agents", home / ".agents" / "skills" / "hammer" / "SKILL.md"),
+    }
+
+
+def install_bundled_skill(target: str = "auto", *, home: Path | None = None) -> list[Path]:
+    """Install hammer's bundled SKILL.md into one or more local agent skill directories.
+
+    Uses atomic file copies rather than symlinks so installations work on Windows without
+    developer-mode symlink privileges and survive `uv tool install --reinstall`.
+    """
+    src = bundled_skill_path()
+    if not src.is_file():
+        raise FileNotFoundError(f"Bundled skill not found at {src}")
+
+    base_home = (home or Path.home()).expanduser()
+    targets = _skill_target_dirs(base_home)
+    if target == "all":
+        selected = [dest for _, dest in targets.values()]
+    elif target == "auto":
+        selected = [dest for root, dest in targets.values() if root.exists()]
+        if not selected:
+            selected = [targets["agents"][1]]
+    elif target in targets:
+        selected = [targets[target][1]]
+    else:
+        valid = ", ".join(("auto", *SKILL_INSTALL_TARGETS, "all"))
+        raise ValueError(f"Unknown skill target {target!r}; expected one of: {valid}")
+
+    payload = src.read_bytes()
+    installed: list[Path] = []
+    for dest in selected:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".md.tmp")
+        tmp.write_bytes(payload)
+        tmp.replace(dest)
+        installed.append(dest)
+    return installed
