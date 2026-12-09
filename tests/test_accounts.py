@@ -72,7 +72,7 @@ def sdk(monkeypatch, tmp_path):
     client.get_auth_status = AsyncMock(return_value=SimpleNamespace(is_authenticated=True, login="example", host=None))
     client.__aenter__.return_value = client
     factory = Mock(return_value=client)
-    monkeypatch.setattr(auth, "_make_client", factory)
+    monkeypatch.setattr(auth, "make_copilot_client", factory)
     return SimpleNamespace(client=client, session=session, factory=factory, request=transport.request, responses=responses)
 
 

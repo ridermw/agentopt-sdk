@@ -108,7 +108,8 @@ def detect_auth_source(state_dir: Path | None = None) -> str:
     return f"copilot-sdk file ({config})" if config.is_file() else "none"
 
 
-def _make_client(state_dir: Path) -> Any:
+def make_copilot_client(state_dir: Path) -> Any:
+    """Construct an isolated in-process CopilotClient bound to *state_dir*."""
     from copilot import CopilotClient, RuntimeConnection
 
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -173,7 +174,7 @@ async def configure_session_account(client: Any, session: Any, selector: str | N
 
 @contextlib.asynccontextmanager
 async def _account_session(state_dir: Path | None, factory: ClientFactory | None = None) -> AsyncIterator[tuple[Any, Any]]:
-    async with (factory or _make_client)(copilot_state_dir(state_dir)) as client, temporary_session(client) as session:
+    async with (factory or make_copilot_client)(copilot_state_dir(state_dir)) as client, temporary_session(client) as session:
         yield client, session
 
 
@@ -192,7 +193,7 @@ async def switch_account(
 
 
 async def get_auth_status(state_dir: Path | None = None, *, account: str | None = None) -> AuthStatus:
-    async with _make_client(copilot_state_dir(state_dir)) as client:
+    async with make_copilot_client(copilot_state_dir(state_dir)) as client:
         if not account:
             info = await client.get_auth_status()
             status = AuthStatus(bool(info.is_authenticated), info.login or "", getattr(info, "host", None))
@@ -213,7 +214,7 @@ async def get_auth_status(state_dir: Path | None = None, *, account: str | None 
 async def get_quota(state_dir: Path | None = None, *, account: str | None = None) -> dict[str, dict[str, Any]]:
     from copilot.rpc import AccountGetQuotaRequest
 
-    async with _make_client(copilot_state_dir(state_dir)) as client:
+    async with make_copilot_client(copilot_state_dir(state_dir)) as client:
         if account:
             async with temporary_session(client) as session:
                 await switch_session_account(client, session, account)
@@ -224,7 +225,7 @@ async def get_quota(state_dir: Path | None = None, *, account: str | None = None
 
 
 async def list_models(state_dir: Path | None = None, *, account: str | None = None) -> list[ModelEntry]:
-    async with _make_client(copilot_state_dir(state_dir)) as client:
+    async with make_copilot_client(copilot_state_dir(state_dir)) as client:
         if account:
             async with temporary_session(client) as session:
                 await switch_session_account(client, session, account)
@@ -257,7 +258,7 @@ async def logout_copilot(
 ) -> AuthStatus:
     import copilot.rpc as sdk_rpc
 
-    async with (client_factory or _make_client)(copilot_state_dir(state_dir)) as client:
+    async with (client_factory or make_copilot_client)(copilot_state_dir(state_dir)) as client:
         if account is None:
             # A session-only logout would leave the saved identity available to the next invocation.
             await client.rpc.account.logout_current()
@@ -288,7 +289,7 @@ async def login_copilot(
     normalized_host = normalize_github_host(host)
 
     base = state_dir or copilot_state_dir()
-    client = _make_client(base)
+    client = make_copilot_client(base)
     async with client:
         api = _InternalServerRpc(await client._started_client()).account.device_code_login
         flow = None

@@ -66,7 +66,7 @@ def sdk_client(monkeypatch):
     client._started_client = AsyncMock(return_value=transport)
     client.get_auth_status = AsyncMock(return_value=SimpleNamespace(is_authenticated=True, login="example"))
     factory = Mock(return_value=client)
-    monkeypatch.setattr(auth, "_make_client", factory)
+    monkeypatch.setattr(auth, "make_copilot_client", factory)
     return transport.request, factory
 
 

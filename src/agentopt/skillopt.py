@@ -160,6 +160,66 @@ def _render_skill(prefix: str, rules: list[str], suffix: str) -> str:
     return "\n\n".join(parts).rstrip() + "\n"
 
 
+def _apply_add(prefix: str, rules: list[str], suffix: str, edit: SkillEdit) -> tuple[str, list[str], str, bool]:
+    rule = _clean_bullet(edit.content)
+    if not rule or any(r.lower() == rule.lower() for r in rules) or rule.lower() in prefix.lower():
+        return prefix, rules, suffix, False
+    return prefix, [*rules, rule], suffix, True
+
+
+def _apply_delete(prefix: str, rules: list[str], suffix: str, edit: SkillEdit) -> tuple[str, list[str], str, bool]:
+    target = _clean_bullet(edit.target or edit.content)
+    if not target:
+        return prefix, rules, suffix, False
+    new_rules = [r for r in rules if target.lower() not in r.lower()]
+    if len(new_rules) < len(rules):
+        return prefix, new_rules, suffix, True
+    if target in prefix and "---" not in target:
+        return prefix.replace(target, "", 1).rstrip(), rules, suffix, True
+    if target in suffix:
+        return prefix, rules, suffix.replace(target, "", 1).lstrip(), True
+    return prefix, rules, suffix, False
+
+
+def _replacement_conflicts(replacement: str, rules: list[str], skip_idx: int | None, other_text: list[str]) -> bool:
+    needle = replacement.lower()
+    if any(rule.lower() == needle for i, rule in enumerate(rules) if i != skip_idx):
+        return True
+    return any(needle in text.lower() for text in other_text)
+
+
+def _apply_replace(prefix: str, rules: list[str], suffix: str, edit: SkillEdit) -> tuple[str, list[str], str, bool]:
+    target = _clean_bullet(edit.target)
+    replacement = _clean_bullet(edit.content)
+    if not target or not replacement:
+        return prefix, rules, suffix, False
+    idx = next((i for i, rule in enumerate(rules) if target.lower() in rule.lower()), None)
+    if idx is not None:
+        if replacement == rules[idx] or _replacement_conflicts(replacement, rules, idx, [prefix, suffix]):
+            return prefix, rules, suffix, False
+        updated = list(rules)
+        updated[idx] = replacement
+        return prefix, updated, suffix, True
+
+    in_prefix = edit.target in prefix and "---" not in edit.target
+    body, other = (prefix, suffix) if in_prefix else (suffix, prefix)
+    before, match, after = body.partition(edit.target)
+    if not match or match == edit.content:
+        return prefix, rules, suffix, False
+    if _replacement_conflicts(replacement, rules, None, [before, after, other]):
+        return prefix, rules, suffix, False
+    if in_prefix:
+        return before + edit.content + after, rules, suffix, True
+    return prefix, rules, before + edit.content + after, True
+
+
+_EDIT_HANDLERS = {
+    "add": _apply_add,
+    "delete": _apply_delete,
+    "replace": _apply_replace,
+}
+
+
 def apply_edits(
     skill_markdown: str,
     edits: list[SkillEdit],
@@ -174,56 +234,11 @@ def apply_edits(
     for edit in edits:
         if len(applied) >= budget:
             break
-        if edit.op == "add":
-            rule = _clean_bullet(edit.content)
-            if not rule:
-                continue
-            if any(r.lower() == rule.lower() for r in rules) or rule.lower() in prefix.lower():
-                continue
-            rules.append(rule)
-            applied.append(edit)
-        elif edit.op == "delete":
-            target = _clean_bullet(edit.target or edit.content)
-            if not target:
-                continue
-            new_rules = [r for r in rules if target.lower() not in r.lower()]
-            if len(new_rules) < len(rules):
-                rules = new_rules
-                applied.append(edit)
-            elif target in prefix and "---" not in target:
-                prefix = prefix.replace(target, "", 1).rstrip()
-                applied.append(edit)
-            elif target in suffix:
-                suffix = suffix.replace(target, "", 1).lstrip()
-                applied.append(edit)
-        elif edit.op == "replace":
-            target = _clean_bullet(edit.target)
-            replacement = _clean_bullet(edit.content)
-            if not target or not replacement:
-                continue
-            idx = next((i for i, rule in enumerate(rules) if target.lower() in rule.lower()), None)
-            if idx is not None:
-                if replacement == rules[idx]:
-                    continue
-                other_text = [prefix, suffix]
-            else:
-                in_prefix = edit.target in prefix and "---" not in edit.target
-                body, other = (prefix, suffix) if in_prefix else (suffix, prefix)
-                before, match, after = body.partition(edit.target)
-                if not match or match == edit.content:
-                    continue
-                other_text = [before, after, other]
-
-            if any(rule.lower() == replacement.lower() for i, rule in enumerate(rules) if i != idx):
-                continue
-            if any(replacement.lower() in text.lower() for text in other_text):
-                continue
-            if idx is not None:
-                rules[idx] = replacement
-            elif in_prefix:
-                prefix = before + edit.content + after
-            else:
-                suffix = before + edit.content + after
+        handler = _EDIT_HANDLERS.get(edit.op)
+        if handler is None:
+            continue
+        prefix, rules, suffix, changed = handler(prefix, rules, suffix, edit)
+        if changed:
             applied.append(edit)
 
     # Ensure YAML frontmatter remains untouched at top of file.

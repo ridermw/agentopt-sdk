@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.auth import configure_session_account
+from agentopt.auth import configure_session_account, make_copilot_client
 from agentopt.bash import resolve_shell, run_bash_sync
 from agentopt.config import copilot_state_dir, default_account
 from agentopt.tasks import EvalTask
@@ -57,6 +57,98 @@ def score_exact_match(reference: str, reply: str) -> EvalScore:
     return EvalScore(1.0 if hit else 0.0, round(soft, 4), f"exact_match={hit}")
 
 
+def _score_contains(spec: dict[str, Any], reply: str) -> EvalScore:
+    required = list(spec.get("required") or ([] if "substring" not in spec else [spec["substring"]]))
+    forbidden = list(spec.get("forbidden") or [])
+    case_sensitive = bool(spec.get("case_sensitive", False))
+    haystack = reply if case_sensitive else reply.lower()
+
+    missing = [s for s in required if (s if case_sensitive else s.lower()) not in haystack]
+    present_bad = [s for s in forbidden if (s if case_sensitive else s.lower()) in haystack]
+    total_checks = max(len(required) + len(forbidden), 1)
+    passed = total_checks - len(missing) - len(present_bad)
+    hard = 1.0 if (not missing and not present_bad) else 0.0
+    soft = round(passed / total_checks, 4)
+    parts = [p for p in (f"missing={missing}" if missing else "", f"forbidden_found={present_bad}" if present_bad else "") if p]
+    return EvalScore(hard, soft, "; ".join(parts) or "all substring checks passed")
+
+
+def _score_regex(spec: dict[str, Any], reply: str) -> EvalScore:
+    pattern = str(spec["pattern"])
+    flags = 0 if spec.get("case_sensitive", False) else re.IGNORECASE
+    matched = bool(re.search(pattern, reply, flags))
+    return EvalScore(1.0 if matched else 0.0, 1.0 if matched else 0.0, f"regex matched={matched}")
+
+
+def _score_shell(spec: dict[str, Any], workdir: Path) -> EvalScore:
+    shell_choice = spec.get("shell", "auto")
+    cmd = str(spec["command"])
+    # Optional PowerShell variant so one suite runs natively on POSIX (bash) and Windows (PowerShell).
+    if spec.get("command_powershell") and resolve_shell(shell_choice).is_powershell:
+        cmd = str(spec["command_powershell"])
+    timeout_s = int(spec.get("timeout_s") or 60)
+    res = run_bash_sync(cmd, workdir=workdir, timeout_s=timeout_s, shell=shell_choice)
+    passed = (not res.timed_out) and (res.exit_code == 0)
+    snippet = (res.raw_output or "").strip()[:400]
+    reason = f"shell verifier exit={res.exit_code}" + (f": {snippet}" if snippet else "")
+    return EvalScore(
+        1.0 if passed else 0.0,
+        1.0 if passed else 0.0,
+        reason,
+        details={"exit_code": res.exit_code, "timed_out": res.timed_out, "output": res.raw_output[:2000]},
+    )
+
+
+def _score_composite(
+    task: EvalTask,
+    spec: dict[str, Any],
+    *,
+    reply: str,
+    workdir: Path,
+    trajectory_events: list[dict[str, Any]] | None,
+    skills_read: list[str] | None,
+) -> EvalScore:
+    sub_specs = list(spec.get("checks") or [])
+    if not sub_specs:
+        return EvalScore(0.0, 0.0, "empty composite verifier")
+    scores: list[EvalScore] = []
+    for sub in sub_specs:
+        sub_task = EvalTask(id=task.id, prompt=task.prompt, reference=task.reference, verifier=sub)
+        score = score_deterministic(
+            sub_task,
+            reply=reply,
+            workdir=workdir,
+            trajectory_events=trajectory_events,
+            skills_read=skills_read,
+        )
+        if score is not None:
+            scores.append(score)
+    hard = 1.0 if all(s.hard >= 1.0 for s in scores) else 0.0
+    soft = round(sum(s.soft for s in scores) / len(scores), 4) if scores else 0.0
+    return EvalScore(hard, soft, " | ".join(s.rationale for s in scores))
+
+
+def _score_skill_used(spec: dict[str, Any], skills_read: list[str] | None) -> EvalScore:
+    expected = list(spec.get("skills") or [])
+    used = set(skills_read or [])
+    missing = [s for s in expected if s not in used]
+    ok = not missing
+    return EvalScore(1.0 if ok else 0.0, 1.0 if ok else 0.0, f"skills_used={sorted(used)} missing={missing}")
+
+
+def _score_tool_called(spec: dict[str, Any], trajectory_events: list[dict[str, Any]] | None) -> EvalScore:
+    expected = list(spec.get("tools") or [])
+    called = {str(e.get("tool")) for e in (trajectory_events or []) if e.get("kind") == "tool_call"}
+    # The single shell tool is "bash" on POSIX and "powershell" on Windows: treat them as one.
+    shell_tools = {"bash", "powershell"}
+    missing = [
+        t for t in expected
+        if t not in called and not (t in shell_tools and called & shell_tools)
+    ]
+    ok = not missing
+    return EvalScore(1.0 if ok else 0.0, 1.0 if ok else 0.0, f"tools_called={sorted(called)} missing={missing}")
+
+
 def score_deterministic(
     task: EvalTask,
     *,
@@ -68,97 +160,26 @@ def score_deterministic(
     """Run any deterministic verifier configured on *task*, or return None if none is defined."""
     spec = task.verifier
     if spec is None:
-        if task.reference is not None:
-            return score_exact_match(task.reference, reply)
-        return None
+        return score_exact_match(task.reference, reply) if task.reference is not None else None
 
     kind = str(spec.get("type") or "").lower()
     if kind == "exact":
-        ref = str(spec.get("expected") or task.reference or "")
-        return score_exact_match(ref, reply)
-
+        return score_exact_match(str(spec.get("expected") or task.reference or ""), reply)
     if kind == "contains":
-        required = list(spec.get("required") or ([] if "substring" not in spec else [spec["substring"]]))
-        forbidden = list(spec.get("forbidden") or [])
-        case_sensitive = bool(spec.get("case_sensitive", False))
-        haystack = reply if case_sensitive else reply.lower()
-
-        missing = [s for s in required if (s if case_sensitive else s.lower()) not in haystack]
-        present_bad = [s for s in forbidden if (s if case_sensitive else s.lower()) in haystack]
-        total_checks = max(len(required) + len(forbidden), 1)
-        passed = total_checks - len(missing) - len(present_bad)
-        hard = 1.0 if (not missing and not present_bad) else 0.0
-        soft = round(passed / total_checks, 4)
-        parts = []
-        if missing:
-            parts.append(f"missing={missing}")
-        if present_bad:
-            parts.append(f"forbidden_found={present_bad}")
-        return EvalScore(hard, soft, "; ".join(parts) or "all substring checks passed")
-
+        return _score_contains(spec, reply)
     if kind == "regex":
-        pattern = str(spec["pattern"])
-        flags = 0 if spec.get("case_sensitive", False) else re.IGNORECASE
-        matched = bool(re.search(pattern, reply, flags))
-        return EvalScore(1.0 if matched else 0.0, 1.0 if matched else 0.0, f"regex matched={matched}")
-
+        return _score_regex(spec, reply)
     if kind == "shell":
-        shell_choice = spec.get("shell", "auto")
-        cmd = str(spec["command"])
-        # Optional PowerShell variant so one suite runs natively on POSIX (bash) and Windows (PowerShell).
-        if spec.get("command_powershell") and resolve_shell(shell_choice).is_powershell:
-            cmd = str(spec["command_powershell"])
-        timeout_s = int(spec.get("timeout_s") or 60)
-        res = run_bash_sync(cmd, workdir=workdir, timeout_s=timeout_s, shell=shell_choice)
-        passed = (not res.timed_out) and (res.exit_code == 0)
-        snippet = (res.raw_output or "").strip()[:400]
-        reason = f"shell verifier exit={res.exit_code}" + (f": {snippet}" if snippet else "")
-        return EvalScore(
-            1.0 if passed else 0.0,
-            1.0 if passed else 0.0,
-            reason,
-            details={"exit_code": res.exit_code, "timed_out": res.timed_out, "output": res.raw_output[:2000]},
-        )
-
+        return _score_shell(spec, workdir)
     if kind == "composite":
-        sub_specs = list(spec.get("checks") or [])
-        if not sub_specs:
-            return EvalScore(0.0, 0.0, "empty composite verifier")
-        scores: list[EvalScore] = []
-        for sub in sub_specs:
-            sub_task = EvalTask(id=task.id, prompt=task.prompt, reference=task.reference, verifier=sub)
-            s = score_deterministic(
-                sub_task,
-                reply=reply,
-                workdir=workdir,
-                trajectory_events=trajectory_events,
-                skills_read=skills_read,
-            )
-            if s is not None:
-                scores.append(s)
-        hard = 1.0 if all(s.hard >= 1.0 for s in scores) else 0.0
-        soft = round(sum(s.soft for s in scores) / len(scores), 4) if scores else 0.0
-        return EvalScore(hard, soft, " | ".join(s.rationale for s in scores))
-
+        return _score_composite(
+            task, spec, reply=reply, workdir=workdir,
+            trajectory_events=trajectory_events, skills_read=skills_read,
+        )
     if kind == "skill_used":
-        expected = list(spec.get("skills") or [])
-        used = set(skills_read or [])
-        missing = [s for s in expected if s not in used]
-        ok = not missing
-        return EvalScore(1.0 if ok else 0.0, 1.0 if ok else 0.0, f"skills_used={sorted(used)} missing={missing}")
-
+        return _score_skill_used(spec, skills_read)
     if kind == "tool_called":
-        expected = list(spec.get("tools") or [])
-        called = {str(e.get("tool")) for e in (trajectory_events or []) if e.get("kind") == "tool_call"}
-        # The single shell tool is "bash" on POSIX and "powershell" on Windows: treat them as one.
-        shell_tools = {"bash", "powershell"}
-        missing = [
-            t for t in expected
-            if t not in called and not (t in shell_tools and called & shell_tools)
-        ]
-        ok = not missing
-        return EvalScore(1.0 if ok else 0.0, 1.0 if ok else 0.0, f"tools_called={sorted(called)} missing={missing}")
-
+        return _score_tool_called(spec, trajectory_events)
     raise ValueError(f"Unknown deterministic verifier type: {kind!r}")
 
 
@@ -356,18 +377,8 @@ class CopilotSdkTextCaller:
         self.copilot_home = copilot_home
         self.account = account or default_account()
         self.fetch_managed_settings = fetch_managed_settings
-        self._client_factory = client_factory or self._default_client_factory
+        self._client_factory = client_factory or make_copilot_client
         self._client: Any | None = None
-
-    @staticmethod
-    def _default_client_factory(state_dir: Path) -> Any:
-        from copilot import CopilotClient, RuntimeConnection
-
-        state_dir.mkdir(parents=True, exist_ok=True)
-        return CopilotClient(
-            mode="empty",
-            runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
-        )
 
     async def start(self) -> None:
         if self._client is None:
