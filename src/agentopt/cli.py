@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import signal
 import sys
 import time
@@ -1184,6 +1185,15 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_headless(args))
         else:
             code = asyncio.run(_cmd_repl(args))
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except Exception:
+            pass
+        finally:
+            os.close(devnull)
+        code = 0
     except KeyboardInterrupt:
         code = 130
     except McpError as exc:
