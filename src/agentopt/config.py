@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -67,6 +68,41 @@ def copilot_state_dir(override: str | Path | None = None) -> Path:
 def sessions_root() -> Path:
     """Directory holding every session (created private, 0700 on POSIX)."""
     return _private_home_child("sessions")
+
+
+def is_recognized_session_dir(path: Path) -> bool:
+    """Return True when *path* already holds agentopt session state markers."""
+    return (
+        (path / "session.json").is_file()
+        or (path / "transcript.json").is_file()
+        or (path / ".state").is_dir()
+    )
+
+
+def prepare_session_dir(session_dir: Path) -> Path:
+    """Ensure *session_dir* and its ``.state`` dir are private (0700 on POSIX).
+
+    - Non-existent paths are created privately from inception.
+    - Existing recognized session directories (containing ``session.json``,
+      ``transcript.json``, or ``.state``) are tightened to 0700.
+    - Existing unrecognized directories that are group- or world-accessible on
+      POSIX are rejected without modifying their permissions so shared caller
+      directories are never silently chmod'd.
+    """
+    path = Path(session_dir)
+    if not path.exists():
+        ensure_private_dir(path)
+    elif is_recognized_session_dir(path):
+        ensure_private_dir(path)
+    elif os.name != "nt":
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            raise PermissionError(
+                f"Refusing to use existing non-private directory {path} (mode {oct(mode)}) as a session directory. "
+                "Create a private (0700) directory or pass a recognized session directory."
+            )
+    ensure_private_dir(path / ".state")
+    return path
 
 
 def make_session_dir(cwd: Path, session_id: str | None = None) -> Path:

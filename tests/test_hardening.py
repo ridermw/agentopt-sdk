@@ -251,6 +251,41 @@ def test_session_lock_contention_and_release(tmp_path: Path) -> None:
     SessionLock(sess).acquire().release()
 
 
+@pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
+def test_session_lock_enforces_private_session_dir_policy(tmp_path: Path) -> None:
+    # 1. New custom session dir is created private (0700) along with .state.
+    fresh = tmp_path / "fresh_custom_sess"
+    with SessionLock(fresh):
+        assert _mode(fresh) == 0o700
+        assert _mode(fresh / ".state") == 0o700
+
+    # 2. Existing recognized session dir (has session.json) is tightened to 0700.
+    legacy = tmp_path / "legacy_sess"
+    old_mask = os.umask(0o027)
+    try:
+        legacy.mkdir(mode=0o710)
+    finally:
+        os.umask(old_mask)
+    assert _mode(legacy) == 0o710
+    (legacy / "session.json").write_text('{"id": "legacy"}\n', encoding="utf-8")
+    with SessionLock(legacy):
+        assert _mode(legacy) == 0o700
+        assert _mode(legacy / ".state") == 0o700
+
+    # 3. Existing unrecognized non-private dir is rejected without modifying its permissions.
+    shared = tmp_path / "shared_dir"
+    old_mask = os.umask(0o027)
+    try:
+        shared.mkdir(mode=0o710)
+    finally:
+        os.umask(old_mask)
+    assert _mode(shared) == 0o710
+    with pytest.raises(PermissionError, match="non-private directory"):
+        SessionLock(shared).acquire()
+    assert _mode(shared) == 0o710
+    assert not (shared / ".state").exists()
+
+
 async def test_harness_holds_session_lock_until_close(tmp_path: Path) -> None:
     sess = tmp_path / "sess"
     client = FakeClient(scripts=[[{"reply": "one"}]])

@@ -36,7 +36,14 @@ from agentopt.bash import (
     shell_tool_schema,
     validate_bash_args,
 )
-from agentopt.config import MCP_CONFIG_ENV, MCP_MODES, RuntimeConfig, copilot_state_dir, make_session_dir
+from agentopt.config import (
+    MCP_CONFIG_ENV,
+    MCP_MODES,
+    RuntimeConfig,
+    copilot_state_dir,
+    make_session_dir,
+    prepare_session_dir,
+)
 from agentopt.locking import SessionBusyError, SessionLock
 from agentopt.meter import Meter
 from agentopt.permissions import PermissionPolicy
@@ -180,6 +187,7 @@ class AgentOptHarness:
 
     def _init_session_state(self, session_dir: Path) -> None:
         """(Re)initialize per-session state bound to session_dir."""
+        prepare_session_dir(session_dir)
         transcript = TranscriptStore(session_dir)
         transcript.load_existing()
         trajectory = TrajectoryLogger(session_dir)

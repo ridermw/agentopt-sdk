@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import IO, Any
 
+from agentopt.config import prepare_session_dir
+
 LOCK_RELPATH = Path(".state") / "session.lock"
 
 
@@ -33,7 +35,7 @@ class SessionLock:
     def acquire(self) -> "SessionLock":
         if self._fh is not None:
             return self
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_session_dir(self.session_dir)
         fh = open(self.path, "a+b")
         try:
             _lock(fh)
