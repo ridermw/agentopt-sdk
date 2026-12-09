@@ -606,3 +606,5 @@ def test_cli_parser_accepts_profile_on_all_copilot_commands(argv: list[str]) -> 
     parser = cli._build_parser()
     ns = parser.parse_args(argv)
     assert ns.profile == "work"
+    if "--skill" in argv:
+        assert ns.skill == Path("SKILL.md")

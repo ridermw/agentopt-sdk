@@ -142,6 +142,7 @@ def _mcp_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentopt",
+        allow_abbrev=False,  # Leave subcommand flags such as --skill to their own parser.
         description="Minimal Freehand-style coding agent harness built natively on the GitHub Copilot SDK.",
     )
     parser.add_argument("--version", action="version", version=f"agentopt {__version__}")
