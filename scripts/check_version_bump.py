@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 VERSION_FILE = "src/agentopt/__init__.py"
-_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
 
 def parse_semver(raw: str) -> tuple[int, int, int]:

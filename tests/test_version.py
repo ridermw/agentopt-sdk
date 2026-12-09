@@ -35,6 +35,10 @@ def test_extract_version_and_check_bump():
         checker.extract_version("VERSION = '1.2.3'\n")
     with pytest.raises(ValueError):
         checker.parse_semver("1.2")
+    with pytest.raises(ValueError):
+        checker.parse_semver("0.02.1")
+    with pytest.raises(ValueError):
+        checker.parse_semver("0.2.\u0661")
 
     assert checker.check_bump("0.1.0", "0.1.1")[0] is True
     assert checker.check_bump("0.1.9", "0.2.0")[0] is True
