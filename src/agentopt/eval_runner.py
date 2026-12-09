@@ -60,6 +60,9 @@ class SuiteReport:
     total_output_tokens: int
     outcomes: list[TaskRunOutcome]
     rollouts_k: int = 1
+    # Token-efficiency inputs (default 0 keeps older constructors and JSON readers working).
+    cache_read_tokens: int = 0
+    total_turns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +72,8 @@ class SuiteReport:
             "mean_soft": self.mean_soft,
             "total_input_tokens": self.total_input_tokens,
             "total_output_tokens": self.total_output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "total_turns": self.total_turns,
             "rollouts_k": self.rollouts_k,
             "outcomes": [o.to_dict() for o in self.outcomes],
         }
@@ -87,6 +92,7 @@ async def _run_single_rollout(
     observer: Observer | None,
     client_factory: Callable[[Path], Any] | None,
     mcp_servers: dict[str, Any] | None,
+    enable_view_media: bool = False,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -124,6 +130,7 @@ async def _run_single_rollout(
             permission_mode="auto",
             copilot_home=copilot_home,
             mcp_servers=mcp_servers,
+            enable_view_media=enable_view_media,
         )
         async with AgentOptHarness(
             cfg,
@@ -247,6 +254,7 @@ async def run_eval_suite(
     workers: int = 1,
     rollouts_k: int = 1,
     mcp_servers: dict[str, Any] | None = None,
+    enable_view_media: bool = False,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory.
 
@@ -287,6 +295,7 @@ async def run_eval_suite(
                 observer=observer,
                 client_factory=client_factory,
                 mcp_servers=mcp_servers,
+                enable_view_media=enable_view_media,
             )
 
     try:
@@ -308,6 +317,8 @@ async def run_eval_suite(
     mean_soft = round(sum(o.score.soft for o in outcomes) / total, 4) if total else 0.0
     total_in = sum(int(o.meter.get("input_tokens") or 0) for o in outcomes)
     total_out = sum(int(o.meter.get("output_tokens") or 0) for o in outcomes)
+    cache_read = sum(int(o.meter.get("cache_read_tokens") or 0) for o in outcomes)
+    total_turns = sum(int(o.meter.get("turns") or 0) for o in outcomes)
     return SuiteReport(
         total=total,
         passed=passed,
@@ -317,6 +328,8 @@ async def run_eval_suite(
         total_output_tokens=total_out,
         outcomes=outcomes,
         rollouts_k=rollouts_k,
+        cache_read_tokens=cache_read,
+        total_turns=total_turns,
     )
 
 

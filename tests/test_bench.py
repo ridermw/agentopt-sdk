@@ -14,8 +14,10 @@ from rich.console import Console
 from agentopt.bench import (
     BASELINE,
     build_variants,
+    BenchCell,
     compute_transfer_matrix,
     render_bench_table,
+    render_efficiency_table,
     run_transfer_bench,
     write_bench_result,
 )
@@ -109,6 +111,9 @@ async def test_default_is_sequential_and_backwards_compatible() -> None:
     assert all(o.rollouts == 1 for o in report.outcomes)
     assert report.outcomes[0].score.details == {}
     assert report.total_input_tokens == 30
+    assert report.total_turns == 3
+    assert report.cache_read_tokens == 0
+    assert report.to_dict()["total_turns"] == 3
 
 
 async def test_rollouts_k_averages_scores_and_sums_tokens() -> None:
@@ -212,3 +217,68 @@ def test_cli_parses_bench_and_parallel_flags() -> None:
     assert opt.workers == 4 and opt.rollouts_k == 2
     with pytest.raises(SystemExit):
         parser.parse_args(["eval", "--suite", "s", "--workers", "0"])
+
+
+def _eff_rep(*, total: int, inp: int, out: int, cache: int, turns: int, k: int = 1) -> SuiteReport:
+    return SuiteReport(total=total, passed=total, mean_hard=1.0, mean_soft=1.0, total_input_tokens=inp,
+                       total_output_tokens=out, outcomes=[], rollouts_k=k, cache_read_tokens=cache, total_turns=turns)
+
+
+def test_suite_report_efficiency_fields_default_to_zero() -> None:
+    rep = SuiteReport(total=1, passed=1, mean_hard=1.0, mean_soft=1.0, total_input_tokens=5,
+                      total_output_tokens=1, outcomes=[])
+    assert rep.cache_read_tokens == 0 and rep.total_turns == 0
+    d = rep.to_dict()
+    assert d["cache_read_tokens"] == 0 and d["total_turns"] == 0
+
+
+def test_bench_token_efficiency_metrics(tmp_path: Path) -> None:
+    reports = {
+        # baseline: 4 tasks, 4000 tokens -> 1000/task, 50% cache, 3 turns/task
+        ("m1", BASELINE): _eff_rep(total=4, inp=3000, out=1000, cache=1500, turns=12),
+        # skill: 4 tasks, 2000 tokens -> 500/task (0.5x), 75% cache, 1.5 turns/task
+        ("m1", "s1"): _eff_rep(total=4, inp=1600, out=400, cache=1200, turns=6),
+        # k=2 rollouts: 2 tasks x 2 runs, 6000 tokens -> 1500 per task run (1.5x)
+        ("m1", "s2"): _eff_rep(total=2, inp=6000, out=0, cache=0, turns=8, k=2),
+        # zero-token baseline -> ratio is None
+        ("m2", BASELINE): _eff_rep(total=2, inp=0, out=0, cache=0, turns=0),
+        ("m2", "s1"): _eff_rep(total=2, inp=100, out=0, cache=0, turns=2),
+        ("m2", "s2"): _eff_rep(total=2, inp=0, out=0, cache=0, turns=0),
+    }
+    res = compute_transfer_matrix(reports, ["m1", "m2"], ["s1", "s2"])
+    base = res.cell("m1", BASELINE)
+    assert base.avg_tokens_per_task == 1000.0
+    assert base.token_ratio_vs_baseline == 1.0
+    assert base.cache_hit_pct == 50.0
+    assert base.avg_turns_per_task == 3.0
+    s1 = res.cell("m1", "s1")
+    assert s1.avg_tokens_per_task == 500.0
+    assert s1.token_ratio_vs_baseline == 0.5
+    assert s1.cache_hit_pct == 75.0
+    assert s1.avg_turns_per_task == 1.5
+    s2 = res.cell("m1", "s2")
+    assert s2.avg_tokens_per_task == 1500.0
+    assert s2.token_ratio_vs_baseline == 1.5
+    assert s2.cache_hit_pct == 0.0
+    assert s2.avg_turns_per_task == 2.0
+    assert res.cell("m2", BASELINE).token_ratio_vs_baseline is None
+    assert res.cell("m2", "s1").token_ratio_vs_baseline is None
+    assert BenchCell("m", "s", 0.0, 0.0, 0, 0).avg_tokens_per_task == 0.0
+
+    out = tmp_path / "bench.json"
+    write_bench_result(res, out)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    cell = next(c for c in data["cells"] if c["model"] == "m1" and c["skill"] == "s1")
+    assert cell["avg_tokens_per_task"] == 500.0
+    assert cell["token_ratio_vs_baseline"] == 0.5
+    assert cell["cache_hit_pct"] == 75.0
+    assert cell["avg_turns_per_task"] == 1.5
+    assert cell["cache_read_tokens"] == 1200 and cell["total_turns"] == 6
+    m2 = next(c for c in data["cells"] if c["model"] == "m2" and c["skill"] == "s1")
+    assert m2["token_ratio_vs_baseline"] is None
+
+    console = Console(record=True, width=160)
+    console.print(render_efficiency_table(res))
+    text = console.export_text()
+    assert "Token efficiency" in text
+    assert "0.50x" in text and "1.50x" in text and "n/a" in text and "75.0" in text

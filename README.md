@@ -102,6 +102,8 @@ Pass `--mcp-config PATH` to `agentopt` (REPL or `-p`) or `agentopt eval` to atta
 
 `agentopt bench --suite tasks.jsonl --models M1,M2 [--skill-file SKILL.md ...] [--skills DIR ...] [--split dev]` evaluates a no-skill baseline plus each skill variant on every model and prints a matrix of mean hard scores with the delta vs. baseline. Cells with `delta_hard < 0` are flagged as negative transfer. The last column is each model's Target Evolvability (mean delta over skills) and the bottom row is each skill's Efficacy (mean delta over models). Full per-cell reports are written to `--out`.
 
+A second table, `Token efficiency: tokens/task, vs baseline, cache %, turns/task`, follows the matrix. Each cell reports `avg_tokens_per_task` (input + output tokens per task run; each of the K rollouts counts as one run), `token_ratio_vs_baseline` (cell average divided by the same model's baseline average, `null` when the baseline used no tokens), `cache_hit_pct` (cache-read tokens as a share of input tokens), and `avg_turns_per_task`. The same fields appear on every cell in `bench.json`, and `agentopt eval --out` reports now include `cache_read_tokens` and `total_turns`.
+
 ### Preference Mining
 
 `agentopt mine select --pool pool.json --out runs/mine` scores each candidate in a pool (`[{input_id, task, candidates: [{id, content}]}]`) with deterministic length, structure, and code-density signals plus any `--judge spec.json` evaluators, then picks the `--max-pairs` pairs whose signals disagree most, reserving `--anchor-ratio` for high-agreement anchor pairs that check rater quality. It writes `questions.jsonl` (blinded, A/B order randomized by `--seed`) for raters and a private `blind_key.json`. After rating, `agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl` reads `{question_id, rater, answer: "A"|"B"|"tie"}` records, takes the majority winner with `human_share`, drops ties, reports anchor agreement per rater, and writes pairs ready for `agentopt evalopt --pairs`.
@@ -117,6 +119,10 @@ The `examples/` directory contains small, ready-to-run inputs:
 | `examples/pairs.jsonl` | 8 preference pairs across distinct inputs: `agentopt evalopt --seed examples/seed_evaluator.json --pairs examples/pairs.jsonl --out runs/evalopt` |
 | `examples/skills/concise-coder/SKILL.md` | A sample skill: `agentopt --skills examples/skills` or `agentopt optimize --skill examples/skills/concise-coder/SKILL.md ...` |
 
+### Optional Image Viewer
+
+By default the agent has exactly one tool, `bash`. Pass `--view-media` to `agentopt` (REPL or `-p`) or `agentopt eval` (or set `RuntimeConfig(enable_view_media=True)`) to register one more tiny tool, `view_media(path, description?)`. It detects PNG, JPEG, GIF, and WebP by magic bytes, rejects other files and anything over 4 MiB, and returns the image as a native Copilot SDK `ToolBinaryResult` so the model sees it directly. The session allowlist becomes `custom:bash` plus `custom:view_media`.
+
 ### Environment Variables
 
 | Variable | Description |
@@ -128,7 +134,7 @@ The `examples/` directory contains small, ready-to-run inputs:
 ## Architecture (Phase 1)
 
 1. **System prompt (`src/agentopt/prompt.md`):** ~200 words describing only how the runtime works. All ambient Copilot SDK discovery, repository hooks, skills, and automatic compaction are disabled by default.
-2. **Single `bash` tool (`src/agentopt/bash.py`):** Runs `bash -lc` with model-selected `timeout_s`, kills the whole process group on timeout, saves full outputs to `log/outputs/`, and middle-truncates oversized results with `skip_large_output_processing=True`.
+2. **Single `bash` tool (`src/agentopt/bash.py`):** Runs `bash -lc` with model-selected `timeout_s`, kills the whole process group on timeout, saves full outputs to `log/outputs/`, and middle-truncates oversized results with `skip_large_output_processing=True`. The model may also set an optional `background_after_s`: output then goes straight to a log file (`log/outputs/tNNN_cK.log`), and if the command is still running after that many seconds it is left running instead of killed. The result starts with `[running in background pid=<pid> after <N>s; log=<path>]` plus any output so far, and the trajectory `tool_call` event records `backgrounded=true` and the `pid`. Without `background_after_s`, `timeout_s` behaves exactly as before.
 3. **Hybrid SDK loop + editable `transcript.json` (`src/agentopt/harness.py`, `src/agentopt/transcript.py`):** Normal turns stay inside one continuous Copilot SDK session for prompt-cache continuity. When the model edits `transcript.json` via `bash`, the harness adopts the edit into a fresh SDK session via `session.rpc.history.import_conversation` and rolls back automatically if validation fails.
 4. **Per-turn meter (`src/agentopt/meter.py`):** Appends a one-line status summary (turn count, context size, token totals with cached share, elapsed time) after each tool call.
 5. **Structured trajectories (`src/agentopt/trajectory.py`):** Writes `journal.jsonl` per session under `$AGENTOPT_HOME/sessions/` for offline inspection, evaluation, and skill optimization.

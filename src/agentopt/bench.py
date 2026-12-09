@@ -9,6 +9,11 @@ no-skill baseline per model, then reports:
   much that model benefits from skills in general.
 * Efficacy per skill: mean delta across all models, i.e. how well that skill
   transfers beyond the model it was written or optimized on.
+
+Each cell also carries token-efficiency metrics: average tokens (input + output)
+per task run, the ratio of that average to the same model's baseline, the cache
+hit percentage (cache-read / input tokens), and average turns per task run. A
+task run is one rollout, so ``--rollouts-k`` does not inflate the averages.
 """
 
 from __future__ import annotations
@@ -81,6 +86,30 @@ class BenchCell:
     negative_transfer: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    total_turns: int = 0
+    rollouts_k: int = 1
+    token_ratio_vs_baseline: float | None = None
+
+    @property
+    def runs(self) -> int:
+        return max(0, self.total) * max(1, self.rollouts_k)
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    @property
+    def avg_tokens_per_task(self) -> float:
+        return round(self.total_tokens / self.runs, 1) if self.runs else 0.0
+
+    @property
+    def cache_hit_pct(self) -> float:
+        return round(100.0 * self.cache_read_tokens / self.input_tokens, 1) if self.input_tokens > 0 else 0.0
+
+    @property
+    def avg_turns_per_task(self) -> float:
+        return round(self.total_turns / self.runs, 2) if self.runs else 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +124,12 @@ class BenchCell:
             "negative_transfer": self.negative_transfer,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "total_turns": self.total_turns,
+            "avg_tokens_per_task": self.avg_tokens_per_task,
+            "token_ratio_vs_baseline": self.token_ratio_vs_baseline,
+            "cache_hit_pct": self.cache_hit_pct,
+            "avg_turns_per_task": self.avg_turns_per_task,
         }
 
 
@@ -145,25 +180,32 @@ def compute_transfer_matrix(
     cells: list[BenchCell] = []
     for model in models:
         base = reports[(model, BASELINE)]
+        base_cell: BenchCell | None = None
         for skill in [BASELINE, *skills]:
             rep = reports[(model, skill)]
             d_hard = round(rep.mean_hard - base.mean_hard, 4)
             d_soft = round(rep.mean_soft - base.mean_soft, 4)
-            cells.append(
-                BenchCell(
-                    model=model,
-                    skill=skill,
-                    mean_hard=rep.mean_hard,
-                    mean_soft=rep.mean_soft,
-                    passed=rep.passed,
-                    total=rep.total,
-                    delta_hard=d_hard,
-                    delta_soft=d_soft,
-                    negative_transfer=skill != BASELINE and d_hard < 0,
-                    input_tokens=rep.total_input_tokens,
-                    output_tokens=rep.total_output_tokens,
-                )
+            cell = BenchCell(
+                model=model,
+                skill=skill,
+                mean_hard=rep.mean_hard,
+                mean_soft=rep.mean_soft,
+                passed=rep.passed,
+                total=rep.total,
+                delta_hard=d_hard,
+                delta_soft=d_soft,
+                negative_transfer=skill != BASELINE and d_hard < 0,
+                input_tokens=rep.total_input_tokens,
+                output_tokens=rep.total_output_tokens,
+                cache_read_tokens=getattr(rep, "cache_read_tokens", 0) or 0,
+                total_turns=getattr(rep, "total_turns", 0) or 0,
+                rollouts_k=getattr(rep, "rollouts_k", 1) or 1,
             )
+            if base_cell is None:
+                base_cell = cell
+            base_avg = base_cell.avg_tokens_per_task
+            cell.token_ratio_vs_baseline = round(cell.avg_tokens_per_task / base_avg, 3) if base_avg > 0 else None
+            cells.append(cell)
 
     def _deltas(pred: Callable[[BenchCell], bool]) -> dict[str, float]:
         chosen = [c for c in cells if c.skill != BASELINE and pred(c)]
@@ -275,4 +317,37 @@ def render_bench_table(result: BenchResult) -> Any:
             *[_fmt_delta(result.skill_efficacy[s]["mean_delta_hard"]) for s in result.skills],
             "",
         )
+    return table
+
+
+def _fmt_ratio(ratio: float | None) -> str:
+    return "n/a" if ratio is None else f"{ratio:.2f}x"
+
+
+def render_efficiency_table(result: BenchResult) -> Any:
+    """Build a compact Rich table of per-cell token efficiency (one row per model x skill)."""
+    from rich.table import Table
+
+    table = Table(title="Token efficiency: tokens/task, vs baseline, cache %, turns/task")
+    table.add_column("Model")
+    table.add_column("Skill")
+    table.add_column("Tokens/task", justify="right")
+    table.add_column("vs baseline", justify="right")
+    table.add_column("Cache %", justify="right")
+    table.add_column("Turns/task", justify="right")
+    for model in result.models:
+        for skill in [BASELINE, *result.skills]:
+            c = result.cell(model, skill)
+            ratio = _fmt_ratio(c.token_ratio_vs_baseline)
+            if skill != BASELINE and c.token_ratio_vs_baseline is not None:
+                color = "green" if c.token_ratio_vs_baseline < 1.0 else ("red" if c.token_ratio_vs_baseline > 1.0 else "dim")
+                ratio = f"[{color}]{ratio}[/{color}]"
+            table.add_row(
+                model,
+                skill,
+                f"{c.avg_tokens_per_task:,.0f}",
+                ratio,
+                f"{c.cache_hit_pct:.1f}",
+                f"{c.avg_turns_per_task:.2f}",
+            )
     return table

@@ -152,6 +152,7 @@ class RuntimeConfig:
     max_reloads: int = 100
     fetch_managed_settings: bool = True
     mcp_servers: dict[str, Any] | None = None
+    enable_view_media: bool = False  # opt-in second tool: native image viewer (view_media)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +164,7 @@ class RuntimeConfig:
             "reasoning_effort": self.reasoning_effort,
             "fetch_managed_settings": self.fetch_managed_settings,
             "mcp_servers": sorted(self.mcp_servers) if self.mcp_servers else [],
+            "enable_view_media": self.enable_view_media,
         }
 
 

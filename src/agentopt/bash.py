@@ -7,6 +7,7 @@ import getpass
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +30,8 @@ def bash_tool_schema(user: str | None = None, workdir: Path | None = None) -> di
         "description": (
             f"Run a bash command (bash -lc) as {account}{cwd_note}. Returns combined stdout+stderr and the "
             "exit code; the process group is killed after timeout_s seconds (default 120). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            "should keep running, set background_after_s: if still running after that many seconds it keeps "
+            "running in the background (not killed) and you get its pid and log file to read later."
         ),
         "parameters": {
             "type": "object",
@@ -38,6 +40,13 @@ def bash_tool_schema(user: str | None = None, workdir: Path | None = None) -> di
                 "timeout_s": {
                     "type": "integer",
                     "description": "Seconds before the process group is killed.",
+                },
+                "background_after_s": {
+                    "type": "integer",
+                    "description": (
+                        "Optional. Seconds to wait before handing the still-running command off to the "
+                        "background (replaces timeout_s; output goes to a log file)."
+                    ),
                 },
                 "description": {
                     "type": "string",
@@ -73,10 +82,29 @@ class BashExecution:
     llm_output: str
     output_file: Path | None
     pid: int | None = None
+    backgrounded: bool = False
 
 
-def validate_bash_args(args: Any, default_timeout_s: int = 120) -> tuple[str, str, int] | str:
-    """Validate tool arguments. Returns (command, description, timeout_s) or an error string."""
+def _parse_positive_int(raw: Any, name: str) -> int | str:
+    if isinstance(raw, bool):
+        return f"bash: {name} must be a positive integer; nothing was run"
+    if isinstance(raw, (int, float)):
+        value = int(raw)
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        value = int(raw.strip())
+    else:
+        return f"bash: {name} must be a positive integer; nothing was run"
+    if value <= 0:
+        return f"bash: {name} must be greater than 0; nothing was run"
+    return value
+
+
+def validate_bash_args(args: Any, default_timeout_s: int = 120) -> tuple[str, str, int, int | None] | str:
+    """Validate tool arguments.
+
+    Returns (command, description, timeout_s, background_after_s) or an error string.
+    ``background_after_s`` is None unless the model asked for a background handoff.
+    """
     if not isinstance(args, dict):
         return "bash: arguments must be a JSON object; nothing was run"
     command = args.get("command")
@@ -86,17 +114,19 @@ def validate_bash_args(args: Any, default_timeout_s: int = 120) -> tuple[str, st
     raw_timeout = args.get("timeout_s")
     if raw_timeout is None:
         timeout_s = default_timeout_s
-    elif isinstance(raw_timeout, bool):
-        return "bash: timeout_s must be a positive integer; nothing was run"
-    elif isinstance(raw_timeout, (int, float)):
-        timeout_s = int(raw_timeout)
-    elif isinstance(raw_timeout, str) and raw_timeout.strip().isdigit():
-        timeout_s = int(raw_timeout.strip())
     else:
-        return "bash: timeout_s must be a positive integer; nothing was run"
-    if timeout_s <= 0:
-        return "bash: timeout_s must be greater than 0; nothing was run"
-    return command, description, timeout_s
+        parsed = _parse_positive_int(raw_timeout, "timeout_s")
+        if isinstance(parsed, str):
+            return parsed
+        timeout_s = parsed
+    raw_bg = args.get("background_after_s")
+    background_after_s: int | None = None
+    if raw_bg is not None:
+        parsed = _parse_positive_int(raw_bg, "background_after_s")
+        if isinstance(parsed, str):
+            return parsed
+        background_after_s = parsed
+    return command, description, timeout_s, background_after_s
 
 
 def run_bash_sync(
@@ -108,12 +138,27 @@ def run_bash_sync(
     output_file: Path | None = None,
     description: str = "",
     on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
+    background_after_s: int | None = None,
 ) -> BashExecution:
     """Execute a bash command synchronously with process-group timeout enforcement.
 
     *on_process* (optional) receives the live Popen right after spawn so callers can
     track and kill the process group on user cancellation.
+
+    When *background_after_s* is set, output goes straight to a log file and the
+    command is never killed: if it is still running after that many seconds it is
+    left running detached and a ``backgrounded=True`` result is returned instead.
     """
+    if background_after_s is not None and background_after_s > 0:
+        return _run_bash_with_handoff(
+            command,
+            workdir=workdir,
+            background_after_s=background_after_s,
+            max_chars=max_chars,
+            output_file=output_file,
+            description=description,
+            on_process=on_process,
+        )
     t0 = time.monotonic()
     proc = subprocess.Popen(
         ["bash", "-lc", command],
@@ -174,6 +219,69 @@ def run_bash_sync(
     )
 
 
+def _run_bash_with_handoff(
+    command: str,
+    *,
+    workdir: Path,
+    background_after_s: int,
+    max_chars: int,
+    output_file: Path | None,
+    description: str,
+    on_process: Callable[[subprocess.Popen[str]], Any] | None,
+) -> BashExecution:
+    """Run with stdout+stderr in a log file; detach instead of killing after background_after_s."""
+    if output_file is None:
+        fd, tmp_name = tempfile.mkstemp(prefix="agentopt-bash-", suffix=".log")
+        os.close(fd)
+        log_path = Path(tmp_name)
+    else:
+        log_path = output_file
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.monotonic()
+    with open(log_path, "wb") as log_fh:
+        proc = subprocess.Popen(
+            ["bash", "-lc", command],
+            cwd=str(workdir),
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    if on_process is not None:
+        on_process(proc)  # type: ignore[arg-type]
+
+    backgrounded = False
+    try:
+        proc.wait(timeout=background_after_s)
+    except subprocess.TimeoutExpired:
+        backgrounded = True
+
+    elapsed_s = round(time.monotonic() - t0, 3)
+    raw_output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    body = truncate_middle(raw_output, max_chars, log_path)
+    if backgrounded:
+        header = f"[running in background pid={proc.pid} after {background_after_s}s; log={log_path}]"
+        exit_code = None
+    else:
+        exit_code = proc.returncode
+        header = f"[exit_code={exit_code} elapsed={elapsed_s:.2f}s]"
+    llm_output = f"{header}\n{body}" if body else header
+    return BashExecution(
+        command=command,
+        description=description,
+        timeout_s=background_after_s,
+        exit_code=exit_code,
+        timed_out=False,
+        elapsed_s=elapsed_s,
+        raw_output=raw_output,
+        llm_output=llm_output,
+        output_file=log_path,
+        pid=proc.pid,
+        backgrounded=backgrounded,
+    )
+
+
 async def run_bash(
     command: str,
     *,
@@ -183,6 +291,7 @@ async def run_bash(
     output_file: Path | None = None,
     description: str = "",
     on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
+    background_after_s: int | None = None,
 ) -> BashExecution:
     """Async wrapper running bash in a worker thread so the SDK event loop stays responsive."""
     return await asyncio.to_thread(
@@ -194,4 +303,5 @@ async def run_bash(
         output_file=output_file,
         description=description,
         on_process=on_process,
+        background_after_s=background_after_s,
     )

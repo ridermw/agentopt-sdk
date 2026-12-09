@@ -90,6 +90,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON result for headless -p runs.")
     parser.add_argument("--mcp-config", type=Path, help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping).")
+    parser.add_argument(
+        "--view-media", action="store_true",
+        help="Opt in to a second tool, view_media, that shows image files (PNG/JPEG/GIF/WebP) natively to the model.",
+    )
 
     sub = parser.add_subparsers(dest="subcommand")
 
@@ -122,6 +126,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--mcp-config", type=Path, default=argparse.SUPPRESS,
         help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping).",
+    )
+    p_eval.add_argument(
+        "--view-media", action="store_true", default=argparse.SUPPRESS,
+        help="Opt in to the view_media image tool for every task.",
     )
     _add_parallel_args(p_eval)
 
@@ -238,10 +246,19 @@ def _make_observer(err_console: Console, *, stream_text_to: Console | None) -> A
             stream_text_to.print(data["delta"], end="", markup=False, highlight=False)
         elif kind == "tool_start":
             desc = data.get("description") or data.get("command", "")
-            err_console.print(f"[cyan]$ {desc}[/cyan] [dim](timeout {data.get('timeout_s')}s)[/dim]")
+            if data.get("background_after_s"):
+                limit = f"background after {data['background_after_s']}s"
+            elif data.get("timeout_s"):
+                limit = f"timeout {data['timeout_s']}s"
+            else:
+                limit = str(data.get("tool") or "tool")
+            err_console.print(f"[cyan]$ {desc}[/cyan] [dim]({limit})[/dim]")
         elif kind == "tool_done":
             rc = data.get("exit_code")
-            status = "timeout" if data.get("timed_out") else f"exit {rc}"
+            if data.get("backgrounded"):
+                status = "running in background"
+            else:
+                status = "timeout" if data.get("timed_out") else f"exit {rc}"
             err_console.print(f"[dim]  -> {status} ({data.get('elapsed_s', 0):.2f}s)[/dim]")
         elif kind == "transcript_edit":
             if data.get("valid"):
@@ -385,6 +402,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         workers=args.workers,
         rollouts_k=args.rollouts_k,
         mcp_servers=_load_mcp_from_args(args),
+        enable_view_media=bool(getattr(args, "view_media", False)),
     )
 
     table = Table(title=f"agentopt eval ({report.passed}/{report.total} passed)")
@@ -611,7 +629,13 @@ async def _cmd_envgen(args: argparse.Namespace) -> int:
 
 
 async def _cmd_bench(args: argparse.Namespace) -> int:
-    from agentopt.bench import build_variants, render_bench_table, run_transfer_bench, write_bench_result
+    from agentopt.bench import (
+        build_variants,
+        render_bench_table,
+        render_efficiency_table,
+        run_transfer_bench,
+        write_bench_result,
+    )
 
     tasks = load_task_suite(args.suite, split=args.split)
     if not tasks:
@@ -637,6 +661,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         on_cell=on_cell,
     )
     out.print(render_bench_table(result))
+    out.print(render_efficiency_table(result))
     for c in result.negative_transfers:
         out.print(f"[red]negative transfer:[/red] {c.skill} on {c.model} ({c.delta_hard:+.3f} hard)")
     write_bench_result(result, args.out)
@@ -702,6 +727,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
         mcp_servers=_load_mcp_from_args(args),
+        enable_view_media=bool(getattr(args, "view_media", False)),
     )
     err = Console(stderr=True)
     async with AgentOptHarness(
@@ -991,6 +1017,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
         mcp_servers=_load_mcp_from_args(args),
+        enable_view_media=bool(getattr(args, "view_media", False)),
     )
     out = Console()
     err = Console(stderr=True)

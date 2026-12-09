@@ -83,6 +83,8 @@ class FakeSession:
             if "command" in step:
                 call_id = step.get("call_id", "call-1")
                 args = {"command": step["command"], "description": step.get("description", "Run command")}
+                if "background_after_s" in step:
+                    args["background_after_s"] = step["background_after_s"]
                 self._emit(
                     "assistant.message",
                     {
@@ -249,3 +251,45 @@ async def test_harness_resumes_existing_transcript_without_duplicating_new_promp
     # Only the prior 2 messages are imported; 'new question' is sent once via send_and_wait.
     assert [e["type"] for e in imported] == ["user.message", "assistant.message"]
     assert fake.sessions[0].prompts_received == ["new question"]
+
+
+async def test_harness_records_background_handoff_in_trajectory(tmp_path: Path) -> None:
+    import os
+    import signal
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    fake = FakeClient(
+        scripts=[
+            [
+                {"command": "echo bg-start; sleep 5", "description": "Start slow job", "call_id": "b1",
+                 "background_after_s": 1},
+                {"reply": "started"},
+            ]
+        ]
+    )
+    cfg = RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto")
+    pid = None
+    try:
+        async with AgentOptHarness(
+            cfg,
+            session_dir=tmp_path / "sess",
+            permission_policy=PermissionPolicy(mode="auto"),
+            client_factory=lambda _: fake,
+        ) as harness:
+            res = await harness.run("Start a slow job in the background.")
+            assert harness.running_process_count() == 0  # handed off, no longer tracked for cancel
+        assert res.reply == "started"
+        call = next(e for e in harness.trajectory.read_all() if e["kind"] == "tool_call")
+        assert call["backgrounded"] is True
+        pid = call["pid"]
+        assert isinstance(pid, int) and pid > 0
+        assert call["output_file"].endswith("t001_c1.log")
+        tool_items = [i for i in harness.transcript.items if i.get("role") == "tool"]
+        assert tool_items[-1]["content"].startswith(f"[running in background pid={pid} after 1s; log=")
+    finally:
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass

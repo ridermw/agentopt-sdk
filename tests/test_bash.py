@@ -2,22 +2,41 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import time
 from pathlib import Path
 
-from agentopt.bash import run_bash_sync, truncate_middle, validate_bash_args
+from agentopt.bash import bash_tool_schema, run_bash_sync, truncate_middle, validate_bash_args
 
 
 def test_validate_bash_args_defaults_and_errors() -> None:
-    assert validate_bash_args({"command": "echo hi", "description": "Print hi"}) == ("echo hi", "Print hi", 120)
+    assert validate_bash_args({"command": "echo hi", "description": "Print hi"}) == ("echo hi", "Print hi", 120, None)
     assert validate_bash_args({"command": "echo hi", "description": "Print hi", "timeout_s": 5}) == (
         "echo hi",
         "Print hi",
         5,
+        None,
     )
     assert isinstance(validate_bash_args("not a dict"), str)
     assert isinstance(validate_bash_args({"description": "missing cmd"}), str)
     assert isinstance(validate_bash_args({"command": "echo hi", "timeout_s": 0}), str)
     assert isinstance(validate_bash_args({"command": "echo hi", "timeout_s": True}), str)
+
+
+def test_validate_bash_args_background_after_s() -> None:
+    ok = validate_bash_args({"command": "make", "description": "Build", "background_after_s": 30})
+    assert ok == ("make", "Build", 120, 30)
+    assert validate_bash_args({"command": "make", "background_after_s": "7"}) == ("make", "", 120, 7)
+    for bad in (0, -1, True, "soon", 1.5j):
+        assert isinstance(validate_bash_args({"command": "make", "background_after_s": bad}), str)
+
+
+def test_bash_tool_schema_exposes_optional_background_after_s() -> None:
+    schema = bash_tool_schema(user="someone")
+    props = schema["parameters"]["properties"]
+    assert props["background_after_s"]["type"] == "integer"
+    assert "background_after_s" not in schema["parameters"]["required"]
 
 
 def test_truncate_middle_preserves_head_and_tail(tmp_path: Path) -> None:
@@ -56,3 +75,51 @@ def test_run_bash_sync_spills_oversized_output_to_file(tmp_path: Path) -> None:
     assert out_file.exists()
     assert len(out_file.read_text(encoding="utf-8")) >= 2000
     assert "chars truncated" in res.llm_output
+
+
+def test_run_bash_sync_background_fast_completion_returns_normally(tmp_path: Path) -> None:
+    log = tmp_path / "log" / "outputs" / "t001_c1.log"
+    res = run_bash_sync("echo quick; echo oops >&2; exit 4", workdir=tmp_path, background_after_s=5, output_file=log)
+    assert not res.backgrounded
+    assert not res.timed_out
+    assert res.exit_code == 4
+    assert res.llm_output.startswith("[exit_code=4")
+    assert "quick" in res.raw_output and "oops" in res.raw_output
+    assert res.output_file == log
+    assert "quick" in log.read_text(encoding="utf-8")
+
+
+def test_run_bash_sync_background_handoff_keeps_process_running(tmp_path: Path) -> None:
+    log = tmp_path / "bg.log"
+    cmd = "echo started; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.5; echo tick$i; done"
+    res = None
+    try:
+        t0 = time.monotonic()
+        res = run_bash_sync(cmd, workdir=tmp_path, timeout_s=1, background_after_s=1, output_file=log)
+        assert time.monotonic() - t0 < 4
+        assert res.backgrounded
+        assert not res.timed_out
+        assert res.exit_code is None
+        assert res.pid is not None
+        assert res.output_file == log
+        assert res.llm_output.startswith(f"[running in background pid={res.pid} after 1s; log={log}]")
+        assert "started" in res.llm_output
+        # The process was not killed: it keeps appending to the log after we returned.
+        os.kill(res.pid, 0)
+        before = log.read_text(encoding="utf-8")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and log.read_text(encoding="utf-8") == before:
+            time.sleep(0.1)
+        after = log.read_text(encoding="utf-8")
+        assert len(after) > len(before)
+        assert "tick" in after
+    finally:
+        if res is not None and res.pid is not None:
+            try:
+                os.killpg(res.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                os.waitpid(res.pid, 0)
+            except ChildProcessError:
+                pass

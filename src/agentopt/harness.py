@@ -2,7 +2,8 @@
 
 Runs inside CopilotClient(mode="empty") with:
   1. A minimal ~200-word runtime prompt (mode="replace", all ambient discovery off).
-  2. One custom bash tool with model-chosen timeout_s and middle-truncation.
+  2. One custom bash tool with model-chosen timeout_s, optional background_after_s
+     handoff, and middle-truncation (plus an opt-in view_media image tool).
   3. Policy-compliant permissions.on_request + fetch_managed_settings=True.
   4. Hybrid SDK loop: stays inside one continuous SDK session across normal turns,
      and cleanly reloads via session.rpc.history.import_conversation whenever the
@@ -263,11 +264,21 @@ class AgentOptHarness:
                     skip_large_output_processing=True,
                 )
 
-            command, description, timeout_s = validated
+            command, description, timeout_s, background_after_s = validated
             self._tool_call_seq += 1
             self.meter.tool_calls += 1
-            output_file = self.session_dir / "log" / "outputs" / f"t{self.meter.turns:03d}_c{self._tool_call_seq}.txt"
-            self._emit("tool_start", tool="bash", command=command, description=description, timeout_s=timeout_s)
+            suffix = "log" if background_after_s else "txt"
+            output_file = (
+                self.session_dir / "log" / "outputs" / f"t{self.meter.turns:03d}_c{self._tool_call_seq}.{suffix}"
+            )
+            self._emit(
+                "tool_start",
+                tool="bash",
+                command=command,
+                description=description,
+                timeout_s=timeout_s,
+                background_after_s=background_after_s,
+            )
 
             # Ensure transcript.json exists and reflects everything up to this tool call before bash runs.
             if state is not None:
@@ -282,6 +293,7 @@ class AgentOptHarness:
                 output_file=output_file,
                 description=description,
                 on_process=self._track_process,
+                background_after_s=background_after_s,
             )
             if execution.pid is not None:
                 with self._procs_lock:
@@ -306,6 +318,9 @@ class AgentOptHarness:
                 elapsed_s=execution.elapsed_s,
                 output_chars=len(execution.raw_output),
                 output_file=str(execution.output_file) if execution.output_file else None,
+                background_after_s=background_after_s,
+                backgrounded=execution.backgrounded,
+                pid=execution.pid,
             )
             self._emit(
                 "tool_done",
@@ -314,6 +329,7 @@ class AgentOptHarness:
                 exit_code=execution.exit_code,
                 timed_out=execution.timed_out,
                 elapsed_s=execution.elapsed_s,
+                backgrounded=execution.backgrounded,
             )
 
             meter_line = self.meter.format_line()
@@ -375,15 +391,70 @@ class AgentOptHarness:
             overrides_built_in_tool=True,
         )
 
+    def _build_view_media_tool(self) -> Any:
+        """Opt-in image viewer (RuntimeConfig.enable_view_media); returns a native ToolBinaryResult."""
+        from copilot.tools import Tool
+
+        from agentopt.media import view_media_result, view_media_tool_schema
+
+        schema = view_media_tool_schema()
+
+        async def handler(invocation: Any) -> Any:
+            state = self._active_state
+            raw_args = invocation.arguments if hasattr(invocation, "arguments") else invocation.get("arguments")
+            call_id = str(getattr(invocation, "tool_call_id", "") or f"call-{self._tool_call_seq + 1}")
+            self._tool_call_seq += 1
+            self.meter.tool_calls += 1
+            path = raw_args.get("path") if isinstance(raw_args, dict) else None
+            self._emit("tool_start", tool="view_media", command=str(path), description=f"View {path}")
+            if state is not None:
+                state.flush_pending_assistant_to_transcript()
+            result = await asyncio.to_thread(view_media_result, raw_args, workdir=self.config.workdir)
+            ok = result.result_type == "success"
+            binaries = result.binary_results_for_llm or []
+            self.trajectory.record(
+                "tool_call",
+                tool="view_media",
+                call_id=call_id,
+                path=path,
+                success=ok,
+                mime_type=binaries[0].mime_type if binaries else None,
+                error=result.error,
+            )
+            self._emit("tool_done", tool="view_media", exit_code=0 if ok else 1, timed_out=False, elapsed_s=0.0)
+            meter_line = self.meter.format_line()
+            result.text_result_for_llm = f"{result.text_result_for_llm}\n{meter_line}"
+            self.transcript.append_tool_result(call_id, result.text_result_for_llm, success=ok)
+            self.transcript.save(mark_good=True)
+            return result
+
+        return Tool(
+            name=schema["name"],
+            description=schema["description"],
+            parameters=schema["parameters"],
+            handler=handler,
+            defer="never",
+        )
+
+    def _tool_setup(self) -> tuple[list[Any], list[str]]:
+        """Tool definitions and allowlist. Default is strictly the single bash tool."""
+        definitions = [self._build_bash_tool()]
+        available_tools = ["custom:bash"]
+        if self.config.enable_view_media:
+            definitions.append(self._build_view_media_tool())
+            available_tools.append("custom:view_media")
+        if self.skill_provider is not None:
+            available_tools.append("skill")
+        return definitions, available_tools
+
     async def _create_sdk_session(self, *, import_items: list[dict[str, Any]] | None = None) -> Any:
         assert self._client is not None
-        bash_tool = self._build_bash_tool()
+        definitions, available_tools = self._tool_setup()
         skills_cfg: dict[str, Any] = (
             {"enabled": True, "provider": self.skill_provider}
             if self.skill_provider is not None
             else {"enabled": False}
         )
-        available_tools = ["custom:bash", "skill"] if self.skill_provider is not None else ["custom:bash"]
         mcp_servers = self.mcp_servers
         if mcp_servers:
             # In mode="empty" the allowlist covers MCP tools too; per-server "tools" lists
@@ -392,7 +463,7 @@ class AgentOptHarness:
         params: dict[str, Any] = {
             "model": self.config.model,
             "system_message": {"mode": "replace", "content": self.prompt},
-            "tools": {"definitions": [bash_tool], "available_tools": available_tools},
+            "tools": {"definitions": definitions, "available_tools": available_tools},
             "permissions": {"on_request": self.permission_policy},
             "enable_config_discovery": False,
             "instructions": {"skip_custom_instructions": True},
