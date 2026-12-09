@@ -296,6 +296,7 @@ def run_bash_sync(
     on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
     background_after_s: int | None = None,
     shell: "str | ShellSpec | None" = "auto",
+    env: dict[str, str] | None = None,
 ) -> BashExecution:
     """Execute a shell command (bash or PowerShell) synchronously with process-group timeout enforcement.
 
@@ -317,11 +318,13 @@ def run_bash_sync(
             description=description,
             on_process=on_process,
             spec=spec,
+            env=env,
         )
     t0 = time.monotonic()
     proc = subprocess.Popen(
         spec.argv(spec.wrap(command)),
         cwd=str(workdir),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -385,6 +388,7 @@ def _run_bash_with_handoff(
     description: str,
     on_process: Callable[[subprocess.Popen[str]], Any] | None,
     spec: ShellSpec | None = None,
+    env: dict[str, str] | None = None,
 ) -> BashExecution:
     """Run with stdout+stderr in a log file; detach instead of killing after background_after_s."""
     if output_file is None:
@@ -404,6 +408,7 @@ def _run_bash_with_handoff(
         proc = subprocess.Popen(
             spec.argv(spec.wrap(command)),
             cwd=str(workdir),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
@@ -465,6 +470,7 @@ async def run_bash(
     on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
     background_after_s: int | None = None,
     shell: "str | ShellSpec | None" = "auto",
+    env: dict[str, str] | None = None,
 ) -> BashExecution:
     """Async wrapper running the shell in a worker thread so the SDK event loop stays responsive."""
     return await asyncio.to_thread(
@@ -478,4 +484,5 @@ async def run_bash(
         on_process=on_process,
         background_after_s=background_after_s,
         shell=shell,
+        env=env,
     )

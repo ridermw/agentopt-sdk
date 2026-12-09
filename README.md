@@ -12,7 +12,7 @@ Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) resea
   - **Phase 1 (implemented):** Freehand-on-Copilot-SDK core CLI, editable `transcript.json` with on-edit session sync, per-turn meter, policy-compliant permissions, and structured JSONL trajectories.
   - **Phase 2 (implemented):** Pluggable Copilot SDK `SkillProvider` (`--skills`, `--skill-file`), deterministic verifiers + EvalOpt-style structured rubric judges (`agentopt eval`), and depth-first preference-driven evaluator evolution (`agentopt evalopt`).
   - **Phase 3 (implemented):** Closed-loop SkillOpt text-space skill optimizer (`agentopt optimize`) with the SkillLens meta-skill rubric, bounded edits, rejected-edit buffer, held-out validation gate, slow updates, plus local session harvesting and staged skill adoption (`agentopt sleep` / `agentopt adopt`).
-  - **Resource2Skill-style distillation:** `agentopt distill` turns local docs and source files into a SKILL.md under the SkillLens rubric, and `--mcp-config` passes MCP servers through to the agent session.
+  - **Resource2Skill-style distillation:** `agentopt distill` turns local docs and source files into a SKILL.md under the SkillLens rubric, and configured MCP servers are reachable from the single shell tool via the `agentopt mcp` bridge (or natively with `--mcp-native`).
   - **EnvOpt-lite (`agentopt envgen`):** builds a failure behavior map from eval reports or local sessions and synthesizes probed tasks with deterministic verifiers.
   - **SkillLens transfer (`agentopt bench`):** a models x skills matrix with deltas vs. a no-skill baseline, negative-transfer flags, Target Evolvability, and skill Efficacy.
   - **EvalOpt mining (`agentopt mine`):** selects high-disagreement candidate pairs for blinded human rating and turns answers into `evalopt` preference pairs.
@@ -95,11 +95,27 @@ agentopt distill --from README.md --from docs/ --name release-runbook \
 
 ### MCP Servers
 
-Pass `--mcp-config PATH` to `agentopt` (REPL or `-p`) or `agentopt eval` to attach MCP servers to the Copilot SDK session. The file may be `{"mcpServers": {...}}` or a direct `{name: config}` mapping using the SDK server fields (`command`/`args`/`env` for stdio, `type` + `url` for http/sse). A server without a `tools` list exposes all of its tools. The harness forwards servers as `create_session(mcp={"servers": ...})` and adds `mcp:*` to the session tool allowlist next to `custom:bash`.
+MCP servers are read from `--mcp-config PATH`, else `$AGENTOPT_MCP_CONFIG`, else `~/.agentopt/mcp.json` when it exists. The file may be `{"mcpServers": {...}}` or a direct `{name: config}` mapping: stdio servers use `command`/`args`/`env`/`cwd`, Streamable HTTP servers use `url`/`headers`. An optional `tools` list restricts which tools a server exposes.
 
 ```json
-{"mcpServers": {"docs": {"command": "my-docs-mcp", "args": ["--stdio"], "tools": ["*"]}}}
+{"mcpServers": {
+  "docs": {"command": "my-docs-mcp", "args": ["--stdio"]},
+  "search": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer TOKEN"}}
+}}
 ```
+
+**Default: 1-tool shell bridge.** The session keeps exactly one tool (`custom:bash` or `custom:powershell`). The system prompt gains one line naming the servers, and the shell gets `AGENTOPT_MCP_CONFIG` pointing at the same config, so the model calls MCP tools from the shell and can pipe results into `jq` or Python in the same turn:
+
+```bash
+agentopt mcp list [--json]                                   # server names and transport (stdio/http)
+agentopt mcp tools docs [--json] [--timeout 30]              # tool names, descriptions, parameter summaries
+agentopt mcp call docs search '{"query": "retry"}' [--raw]   # clean text output (--raw: full JSON result)
+agentopt mcp call docs search --args-file args.json          # or pass '-' to read the JSON from stdin
+```
+
+The bridge speaks MCP JSON-RPC 2.0 itself (Python stdlib plus httpx, no extra dependencies): stdio servers get the `initialize` / `notifications/initialized` handshake with newline or `Content-Length` framing (stray non-JSON stdout lines are ignored), and HTTP servers accept `application/json` or `text/event-stream` replies with `Mcp-Session-Id` forwarding. `call` exits 1 when the tool reports `isError`. It also runs as `python -m agentopt.mcp_bridge`.
+
+**`--mcp-native`.** Pass `--mcp-native` to `agentopt` or `agentopt eval` to instead forward servers to the Copilot SDK as `create_session(mcp={"servers": ...})` and add `mcp:*` to the tool allowlist, exposing every MCP tool as a native tool.
 
 ### EnvOpt-lite Task Generation
 

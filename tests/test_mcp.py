@@ -12,6 +12,7 @@ import pytest
 
 import shellcompat as sh
 
+from agentopt.bash import run_bash_sync
 from agentopt.cli import _build_parser, _load_mcp_from_args
 from agentopt.config import RuntimeConfig, load_mcp_config, normalize_mcp_servers
 from agentopt.harness import AgentOptHarness
@@ -59,6 +60,7 @@ class _Client:
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AGENTOPT_MCP_CONFIG", raising=False)
 
 
 def test_installed_sdk_create_session_accepts_mcp_servers_option() -> None:
@@ -93,10 +95,12 @@ def test_normalize_mcp_servers_accepts_wrapped_and_direct_layouts(tmp_path: Path
         normalize_mcp_servers({"bad": "not-an-object"})
 
 
-async def test_harness_passes_mcp_servers_and_exposes_mcp_tools(tmp_path: Path) -> None:
+async def test_harness_native_mode_passes_mcp_servers_and_exposes_mcp_tools(tmp_path: Path) -> None:
     servers = {"docs": {"command": "docs-mcp", "tools": ["*"]}}
     client = _Client()
-    cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto", mcp_servers=servers)
+    cfg = RuntimeConfig(
+        model="auto", workdir=tmp_path, permission_mode="auto", mcp_servers=servers, mcp_mode="native"
+    )
     async with AgentOptHarness(
         cfg,
         session_dir=tmp_path / "sess",
@@ -104,10 +108,59 @@ async def test_harness_passes_mcp_servers_and_exposes_mcp_tools(tmp_path: Path) 
         client_factory=lambda _: client,
     ) as harness:
         await harness.run("hi")
+        assert harness._shell_env is None
     params = client.sessions[0].params
     assert params["mcp"] == {"servers": servers}
     assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}", "mcp:*"]
+    assert "agentopt mcp" not in params["system_message"]["content"]
     assert cfg.to_dict()["mcp_servers"] == ["docs"]
+    assert cfg.to_dict()["mcp_mode"] == "native"
+
+
+async def test_harness_cli_mode_is_default_and_keeps_one_tool(tmp_path: Path) -> None:
+    servers = {"docs": {"command": "docs-mcp", "tools": ["*"]}, "web": {"url": "https://example.com/mcp"}}
+    client = _Client()
+    cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto", mcp_servers=servers)
+    assert cfg.mcp_mode == "cli"
+    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
+        await harness.run("hi")
+        env = harness._shell_env
+    params = client.sessions[0].params
+    assert "mcp" not in params
+    assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
+    assert len(params["tools"]["definitions"]) == 1
+    prompt = params["system_message"]["content"]
+    assert "`agentopt mcp`" in prompt and "docs, web." in prompt
+    # Programmatic servers are persisted so the shell bridge sees exactly the same set.
+    assert env is not None
+    written = json.loads(Path(env["AGENTOPT_MCP_CONFIG"]).read_text(encoding="utf-8"))
+    assert written == {"mcpServers": servers}
+
+
+async def test_harness_cli_mode_points_shell_at_explicit_config(tmp_path: Path) -> None:
+    path = tmp_path / "mcp.json"
+    path.write_text(json.dumps({"mcpServers": {"docs": {"command": "docs-mcp"}}}), encoding="utf-8")
+    client = _Client()
+    cfg = RuntimeConfig(
+        model="auto", workdir=tmp_path, permission_mode="auto",
+        mcp_servers=load_mcp_config(path), mcp_config_path=path,
+    )
+    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
+        await harness.run("hi")
+        env = harness._shell_env
+        spec = harness.shell_spec
+    assert env is not None and env["AGENTOPT_MCP_CONFIG"] == str(path.resolve())
+    assert "mcp" not in client.sessions[0].params
+    # A real shell command run with the harness env sees the exact config path.
+    cmd = "$env:AGENTOPT_MCP_CONFIG" if sh.IS_PS else 'echo "$AGENTOPT_MCP_CONFIG"'
+    res = run_bash_sync(cmd, workdir=tmp_path, shell=spec, env=env)
+    assert str(path.resolve()) in res.raw_output
+
+
+def test_invalid_mcp_mode_rejected(tmp_path: Path) -> None:
+    cfg = RuntimeConfig(workdir=tmp_path, mcp_mode="bogus")
+    with pytest.raises(ValueError):
+        AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: _Client())
 
 
 async def test_harness_without_mcp_keeps_bash_only(tmp_path: Path) -> None:
@@ -128,7 +181,10 @@ async def test_harness_kwarg_overrides_config(tmp_path: Path) -> None:
         cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client, mcp_servers=servers
     ) as harness:
         await harness.run("hi")
-    assert client.sessions[0].params["mcp"]["servers"] == servers
+    params = client.sessions[0].params
+    assert "mcp" not in params  # default cli mode
+    assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
+    assert "x." in params["system_message"]["content"]
 
 
 def test_cli_mcp_config_flags(tmp_path: Path) -> None:
@@ -143,3 +199,25 @@ def test_cli_mcp_config_flags(tmp_path: Path) -> None:
     ev2 = parser.parse_args(["--mcp-config", str(path), "eval", "--suite", "s.jsonl"])
     assert ev2.mcp_config == path
     assert _load_mcp_from_args(parser.parse_args(["eval", "--suite", "s.jsonl"])) is None
+
+
+def test_cli_mcp_native_flag_and_auto_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentopt.cli import _mcp_runtime_kwargs
+
+    parser = _build_parser()
+    assert _mcp_runtime_kwargs(parser.parse_args(["-p", "hi"])) == {
+        "mcp_servers": None, "mcp_mode": "cli", "mcp_config_path": None,
+    }
+    default = tmp_path / "home" / "mcp.json"
+    default.parent.mkdir(parents=True, exist_ok=True)
+    default.write_text(json.dumps({"docs": {"command": "docs-mcp"}}), encoding="utf-8")
+    kw = _mcp_runtime_kwargs(parser.parse_args(["-p", "hi"]))
+    assert kw["mcp_mode"] == "cli" and list(kw["mcp_servers"]) == ["docs"]
+    assert kw["mcp_config_path"] == default.resolve()
+
+    assert _mcp_runtime_kwargs(parser.parse_args(["--mcp-native", "-p", "hi"]))["mcp_mode"] == "native"
+    ev = parser.parse_args(["eval", "--suite", "s.jsonl", "--mcp-native"])
+    assert _mcp_runtime_kwargs(ev)["mcp_mode"] == "native"
+    ev2 = parser.parse_args(["--mcp-native", "eval", "--suite", "s.jsonl"])
+    assert _mcp_runtime_kwargs(ev2)["mcp_mode"] == "native"
+    assert _mcp_runtime_kwargs(parser.parse_args(["eval", "--suite", "s.jsonl"]))["mcp_mode"] == "cli"

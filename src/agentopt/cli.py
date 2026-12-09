@@ -23,6 +23,7 @@ from agentopt.config import (
     RuntimeConfig,
     SessionInfo,
     copilot_state_dir,
+    discover_mcp_config_path,
     find_latest_session,
     load_mcp_config,
     list_sessions,
@@ -34,6 +35,7 @@ from agentopt.eval_runner import run_eval_suite, write_suite_report
 from agentopt.evalopt import evolve_evaluator, load_preference_pairs
 from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec
 from agentopt.harness import AgentOptHarness, RunResult
+from agentopt.mcp_bridge import McpError, add_mcp_arguments, run_mcp_command
 from agentopt.permissions import PermissionPolicy
 from agentopt.skillopt import optimize_skill
 from agentopt.skills import LocalSkillProvider
@@ -81,9 +83,24 @@ def _shell_from_args(args: argparse.Namespace) -> str | None:
     return str(value) if value else None
 
 
+def _mcp_config_path_from_args(args: argparse.Namespace) -> Path | None:
+    """Explicit --mcp-config, else $AGENTOPT_MCP_CONFIG, else ~/.agentopt/mcp.json when present."""
+    return discover_mcp_config_path(getattr(args, "mcp_config", None))
+
+
 def _load_mcp_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
-    path = getattr(args, "mcp_config", None)
+    path = _mcp_config_path_from_args(args)
     return load_mcp_config(path) if path is not None else None
+
+
+def _mcp_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """RuntimeConfig MCP fields: servers, mode (cli by default, native with --mcp-native), config path."""
+    path = _mcp_config_path_from_args(args)
+    return {
+        "mcp_servers": load_mcp_config(path) if path is not None else None,
+        "mcp_mode": "native" if getattr(args, "mcp_native", False) else "cli",
+        "mcp_config_path": path.resolve() if path is not None else None,
+    }
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -108,7 +125,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skill-file", type=Path, help="Pin a single SKILL.md directly into the session prompt.")
     parser.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON result for headless -p runs.")
-    parser.add_argument("--mcp-config", type=Path, help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping).")
+    parser.add_argument(
+        "--mcp-config", type=Path,
+        help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping; default: ~/.agentopt/mcp.json if present).",
+    )
+    parser.add_argument(
+        "--mcp-native", action="store_true",
+        help="Attach MCP servers to the SDK session as native tools instead of the 1-tool `agentopt mcp` shell bridge.",
+    )
     parser.add_argument(
         "--view-media", action="store_true",
         help="Opt in to a second tool, view_media, that shows image files (PNG/JPEG/GIF/WebP) natively to the model.",
@@ -146,6 +170,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--mcp-config", type=Path, default=argparse.SUPPRESS,
         help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping).",
+    )
+    p_eval.add_argument(
+        "--mcp-native", action="store_true", default=argparse.SUPPRESS,
+        help="Attach MCP servers as native SDK tools instead of the `agentopt mcp` shell bridge.",
     )
     p_eval.add_argument(
         "--view-media", action="store_true", default=argparse.SUPPRESS,
@@ -259,6 +287,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--mining-dir", required=True, type=Path, help="Directory written by `mine select`.")
     p_ing.add_argument("--answers", required=True, type=Path, help="Rater answers JSON/JSONL ({question_id, rater, answer}).")
     p_ing.add_argument("--out", required=True, type=Path, help="Output pairs JSONL for `agentopt evalopt --pairs`.")
+
+    p_mcp = sub.add_parser(
+        "mcp", help="Shell bridge to MCP servers: list, tools <server>, call <server> <tool> <json>."
+    )
+    add_mcp_arguments(p_mcp)
 
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
@@ -429,7 +462,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         observer=_make_observer(err, stream_text_to=None),
         workers=args.workers,
         rollouts_k=args.rollouts_k,
-        mcp_servers=_load_mcp_from_args(args),
+        **_mcp_runtime_kwargs(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args),
     )
@@ -757,7 +790,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         permission_mode=args.permissions or "auto",
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
-        mcp_servers=_load_mcp_from_args(args),
+        **_mcp_runtime_kwargs(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args) or RuntimeConfig().shell,
     )
@@ -1060,7 +1093,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         permission_mode=args.permissions or "interactive",
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
-        mcp_servers=_load_mcp_from_args(args),
+        **_mcp_runtime_kwargs(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args) or RuntimeConfig().shell,
     )
@@ -1143,6 +1176,8 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_bench(args))
         elif args.subcommand == "mine":
             code = asyncio.run(_cmd_mine(args))
+        elif args.subcommand == "mcp":
+            code = run_mcp_command(args)
         elif args.subcommand == "adopt":
             code = _cmd_adopt(args)
         elif args.prompt is not None:
@@ -1151,6 +1186,9 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_repl(args))
     except KeyboardInterrupt:
         code = 130
+    except McpError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        code = 1
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         code = 1

@@ -93,6 +93,8 @@ async def _run_single_rollout(
     client_factory: Callable[[Path], Any] | None,
     mcp_servers: dict[str, Any] | None,
     enable_view_media: bool = False,
+    mcp_mode: str = "cli",
+    mcp_config_path: Path | None = None,
     shell: str | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
@@ -131,6 +133,8 @@ async def _run_single_rollout(
             permission_mode="auto",
             copilot_home=copilot_home,
             mcp_servers=mcp_servers,
+            mcp_mode=mcp_mode,
+            mcp_config_path=mcp_config_path,
             enable_view_media=enable_view_media,
             **({"shell": shell} if shell else {}),
         )
@@ -258,6 +262,8 @@ async def run_eval_suite(
     mcp_servers: dict[str, Any] | None = None,
     enable_view_media: bool = False,
     shell: str | None = None,
+    mcp_mode: str = "cli",
+    mcp_config_path: Path | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory.
 
@@ -300,6 +306,8 @@ async def run_eval_suite(
                 mcp_servers=mcp_servers,
                 enable_view_media=enable_view_media,
                 shell=shell,
+                mcp_mode=mcp_mode,
+                mcp_config_path=mcp_config_path,
             )
 
     try:

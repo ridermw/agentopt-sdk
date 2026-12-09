@@ -152,6 +152,10 @@ class RuntimeConfig:
     max_reloads: int = 100
     fetch_managed_settings: bool = True
     mcp_servers: dict[str, Any] | None = None
+    # How configured MCP servers reach the model: "cli" (default) keeps the single shell tool and
+    # points the model at the `agentopt mcp` shell bridge; "native" passes servers to the SDK session.
+    mcp_mode: str = "cli"
+    mcp_config_path: Path | None = None  # config file the `agentopt mcp` bridge should read in cli mode
     enable_view_media: bool = False  # opt-in second tool: native image viewer (view_media)
     # Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere) | bash | pwsh | powershell.
     shell: str = field(default_factory=lambda: os.environ.get("AGENTOPT_SHELL") or "auto")
@@ -166,6 +170,7 @@ class RuntimeConfig:
             "reasoning_effort": self.reasoning_effort,
             "fetch_managed_settings": self.fetch_managed_settings,
             "mcp_servers": sorted(self.mcp_servers) if self.mcp_servers else [],
+            "mcp_mode": self.mcp_mode,
             "enable_view_media": self.enable_view_media,
             "shell": self.shell,
         }
@@ -201,3 +206,33 @@ def normalize_mcp_servers(data: Any) -> dict[str, Any]:
 def load_mcp_config(path: Path) -> dict[str, Any]:
     """Load and normalize an MCP server config JSON file (see normalize_mcp_servers)."""
     return normalize_mcp_servers(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
+
+
+MCP_CONFIG_ENV = "AGENTOPT_MCP_CONFIG"
+MCP_MODES = ("cli", "native")
+
+
+def default_mcp_config_path() -> Path:
+    """Default MCP config location: <AGENTOPT_HOME or ~/.agentopt>/mcp.json."""
+    return agentopt_home() / "mcp.json"
+
+
+def discover_mcp_config_path(explicit: str | Path | None = None) -> Path | None:
+    """Resolve the MCP config file: *explicit*, then $AGENTOPT_MCP_CONFIG, then the default if it exists."""
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ.get(MCP_CONFIG_ENV)
+    if env:
+        return Path(env).expanduser()
+    default = default_mcp_config_path()
+    return default if default.is_file() else None
+
+
+def load_mcp_servers(path: str | Path | None = None) -> dict[str, Any]:
+    """Load normalized MCP servers from *path* or the discovered config; ``{}`` when none is configured."""
+    resolved = discover_mcp_config_path(path)
+    if resolved is None:
+        return {}
+    if not resolved.is_file():
+        raise FileNotFoundError(f"MCP config not found: {resolved}")
+    return load_mcp_config(resolved)

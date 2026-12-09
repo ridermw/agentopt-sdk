@@ -16,7 +16,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +33,7 @@ from agentopt.bash import (
     shell_tool_schema,
     validate_bash_args,
 )
-from agentopt.config import RuntimeConfig, copilot_state_dir, make_session_dir
+from agentopt.config import MCP_CONFIG_ENV, MCP_MODES, RuntimeConfig, copilot_state_dir, make_session_dir
 from agentopt.meter import Meter
 from agentopt.permissions import PermissionPolicy
 from agentopt.trajectory import TrajectoryLogger
@@ -60,6 +62,15 @@ def render_system_prompt(
     if active_skill_markdown and active_skill_markdown.strip():
         prompt = f"{prompt.rstrip()}\n\n## Active Skill\n{active_skill_markdown.strip()}\n"
     return prompt
+
+
+def mcp_cli_prompt_line(server_names: list[str]) -> str:
+    """One compact system-prompt line pointing the model at the `agentopt mcp` shell bridge."""
+    return (
+        "MCP servers reachable from the shell via `agentopt mcp` (list, tools <server>, "
+        "call <server> <tool> '<json>' or --args-file F; stdout pipes to jq/python): "
+        f"{', '.join(server_names)}."
+    )
 
 
 @dataclass
@@ -107,6 +118,10 @@ class AgentOptHarness:
         self._running_procs: set[subprocess.Popen[str]] = set()
         self._cancel_epoch = 0
         self.shell_spec: ShellSpec = resolve_shell(getattr(config, "shell", "auto"))
+        mode = getattr(config, "mcp_mode", "cli") or "cli"
+        if mode not in MCP_MODES:
+            raise ValueError(f"unknown mcp_mode {mode!r}; expected one of: {', '.join(MCP_MODES)}")
+        self._shell_env: dict[str, str] | None = self._build_mcp_shell_env()
         self._init_session_state()
 
     def _init_session_state(self) -> None:
@@ -126,6 +141,8 @@ class AgentOptHarness:
             active_skill_markdown=self.active_skill_markdown,
             shell_tool=self.shell_spec.tool_name,
         )
+        if self.mcp_cli_enabled:
+            self.prompt = f"{self.prompt.rstrip()}\n\n{mcp_cli_prompt_line(sorted(self.mcp_servers or {}))}\n"
         self._tool_call_seq = 0
 
     @staticmethod
@@ -141,6 +158,32 @@ class AgentOptHarness:
     @property
     def mcp_servers(self) -> dict[str, Any] | None:
         return self.config.mcp_servers or None
+
+    @property
+    def mcp_native_enabled(self) -> bool:
+        return bool(self.mcp_servers) and getattr(self.config, "mcp_mode", "cli") == "native"
+
+    @property
+    def mcp_cli_enabled(self) -> bool:
+        return bool(self.mcp_servers) and getattr(self.config, "mcp_mode", "cli") != "native"
+
+    def _build_mcp_shell_env(self) -> dict[str, str] | None:
+        """Shell env for cli-mode MCP: AGENTOPT_MCP_CONFIG -> the exact config, agentopt on PATH."""
+        if not self.mcp_cli_enabled:
+            return None
+        path = getattr(self.config, "mcp_config_path", None)
+        if path is None:
+            # Servers were passed programmatically; persist them so the shell bridge sees the same set.
+            path = self.session_dir / ".state" / "mcp.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"mcpServers": self.mcp_servers}, indent=2) + "\n", encoding="utf-8")
+        env = os.environ.copy()
+        env[MCP_CONFIG_ENV] = str(Path(path).expanduser().resolve())
+        scripts_dir = str(Path(sys.executable).parent)
+        parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+        if scripts_dir not in parts:
+            env["PATH"] = os.pathsep.join([scripts_dir, *parts])
+        return env
 
     def _emit(self, kind: str, **data: Any) -> None:
         if self.observer is not None:
@@ -305,6 +348,7 @@ class AgentOptHarness:
                 on_process=self._track_process,
                 background_after_s=background_after_s,
                 shell=self.shell_spec,
+                env=self._shell_env,
             )
             if execution.pid is not None:
                 with self._procs_lock:
@@ -466,7 +510,8 @@ class AgentOptHarness:
             if self.skill_provider is not None
             else {"enabled": False}
         )
-        mcp_servers = self.mcp_servers
+        # Default cli mode keeps the strict 1-tool allowlist; MCP is reached via `agentopt mcp`.
+        mcp_servers = self.mcp_servers if self.mcp_native_enabled else None
         if mcp_servers:
             # In mode="empty" the allowlist covers MCP tools too; per-server "tools" lists
             # still narrow which tools each server exposes.
