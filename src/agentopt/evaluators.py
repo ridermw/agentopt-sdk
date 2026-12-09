@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -164,6 +166,15 @@ def score_deterministic(
 # EvalOpt-style structured evaluator spec (observations -> preference program)
 # --------------------------------------------------------------------------- #
 
+def object_schema(**properties: dict[str, Any]) -> dict[str, Any]:
+    """A closed JSON object with required properties, as expected by strict providers."""
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+def array_schema(items: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "array", "items": items}
+
+
 @dataclass
 class ObservationField:
     """One observable quality dimension recorded about a single candidate output."""
@@ -262,6 +273,13 @@ class EvaluatorSpec:
                 total += float(rule.weights[str(val)])
         return round(total, 6)
 
+    def build_observation_schema(self) -> dict[str, Any]:
+        levels = {o.name: {"type": "string", "enum": list(o.levels)} for o in self.observations}
+        return object_schema(
+            observations=object_schema(**levels),
+            evidence=object_schema(**{o.name: {"type": "string"} for o in self.observations}),
+        )
+
     def build_observation_prompt(self, task_text: str, candidate_text: str) -> str:
         """Build a strict JSON-only prompt asking a judge model to record each observation."""
         field_lines = []
@@ -296,6 +314,27 @@ def extract_json_object(raw: str) -> dict[str, Any]:
         if isinstance(obj, dict):
             return obj
     raise ValueError(f"Model reply did not contain a valid JSON object: {text[:240]!r}")
+
+
+async def _call_compatible(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Drop unsupported optional keywords at binding time. Never replay a started turn."""
+    while True:
+        try:
+            pending = method(*args, **kwargs)
+        except TypeError as exc:
+            key = next((k for k in kwargs if f"unexpected keyword argument '{k}'" in str(exc)), None)
+            if key not in ("response_schema", "timeout") and not (key == "model" and kwargs[key] is None):
+                raise
+            del kwargs[key]
+        else:
+            return await pending
+
+
+async def complete_with_schema(
+    caller: Any, system_prompt: str, user_prompt: str, *, schema: dict[str, Any], model: str | None = None,
+) -> str:
+    """Request structured text while retaining support for plain text callers."""
+    return await _call_compatible(caller.complete, system_prompt, user_prompt, model=model, response_schema=schema)
 
 
 class CopilotSdkTextCaller:
@@ -347,7 +386,8 @@ class CopilotSdkTextCaller:
     async def __aexit__(self, *_: Any) -> None:
         await self.close()
 
-    async def complete(self, system_prompt: str, user_prompt: str, *, model: str | None = None) -> str:
+    @asynccontextmanager
+    async def _session(self, system_prompt: str, model: str | None) -> AsyncIterator[Any]:
         from copilot.rpc import PermissionDecisionReject
 
         await self.start()
@@ -366,14 +406,39 @@ class CopilotSdkTextCaller:
         )
         try:
             await configure_session_account(self._client, session, self.account)
-            try:
-                res = await session.send_and_wait(user_prompt, timeout=300.0)
-            except TypeError:
-                res = await session.send_and_wait(user_prompt)
-            return str(getattr(getattr(res, "data", None), "content", "") or "")
+            yield session
         finally:
             await session.disconnect()
             await self._client.delete_session(session.session_id)
+
+    @staticmethod
+    async def _send_text(session: Any, prompt: str, schema: dict[str, Any] | type[Any] | None) -> str:
+        res = await _call_compatible(session.send_and_wait, prompt, response_schema=schema, timeout=300.0)
+        return str(getattr(getattr(res, "data", None), "content", "") or "")
+
+    async def complete(
+        self, system_prompt: str, user_prompt: str, *, model: str | None = None,
+        response_schema: dict[str, Any] | type[Any] | None = None,
+    ) -> str:
+        async with self._session(system_prompt, model) as session:
+            return await self._send_text(session, user_prompt, response_schema)
+
+    async def complete_json(
+        self, system_prompt: str, user_prompt: str, *, schema: dict[str, Any] | type[Any], model: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a JSON object, using SDK validation for typed responses when available."""
+        from pydantic import BaseModel
+
+        if isinstance(schema, type) and issubclass(schema, BaseModel):
+            async with self._session(system_prompt, model) as session:
+                typed = getattr(session, "send_and_wait_typed", None)
+                if callable(typed):
+                    result = await typed(user_prompt, schema, timeout=300.0)
+                    return result.model_dump()
+                raw = await self._send_text(session, user_prompt, schema)
+        else:
+            raw = await self.complete(system_prompt, user_prompt, model=model, response_schema=schema)
+        return extract_json_object(raw)
 
 
 class CopilotJudge:
@@ -390,9 +455,11 @@ class CopilotJudge:
             return self._cache[key]
 
         prompt = self.spec.build_observation_prompt(task_text, candidate_text)
-        raw = await self.caller.complete(
+        raw = await complete_with_schema(
+            self.caller,
             "You are a precise structured evaluator. Output only valid JSON.",
             prompt,
+            schema=self.spec.build_observation_schema(),
             model=self.spec.model,
         )
         parsed = extract_json_object(raw)

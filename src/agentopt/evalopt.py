@@ -23,7 +23,10 @@ from agentopt.evaluators import (
     EvaluatorSpec,
     ObservationField,
     ScoringRule,
+    array_schema,
+    complete_with_schema,
     extract_json_object,
+    object_schema,
 )
 
 
@@ -188,6 +191,29 @@ class EvolutionResult:
     history: list[EvolutionRecord] = field(default_factory=list)
 
 
+_TEXT = {"type": "string"}
+_REVISION_SCHEMA = object_schema(
+    direction=_TEXT,
+    lesson=_TEXT,
+    observations=array_schema(object_schema(name=_TEXT, description=_TEXT, levels=array_schema(_TEXT))),
+    scoring_rules=array_schema(object_schema(
+        field=_TEXT,
+        # Strict JSON schemas need closed objects, but level names are proposed at runtime.
+        weights=array_schema(object_schema(level=_TEXT, weight={"type": "number"})),
+        when_tag={"type": ["string", "null"]},
+    )),
+    instructions=_TEXT,
+    pass_threshold={"type": "number"},
+)
+
+
+def _revision_rule(data: dict[str, Any]) -> ScoringRule:
+    weights = data.get("weights")
+    if isinstance(weights, list):
+        data = {**data, "weights": {entry["level"]: entry["weight"] for entry in weights}}
+    return ScoringRule.from_dict(data)
+
+
 def _apply_revision(base: EvaluatorSpec, proposal: dict[str, Any]) -> EvaluatorSpec:
     """Apply a proposed EvaluatorSpec JSON update safely."""
     obs_list = proposal.get("observations")
@@ -197,7 +223,7 @@ def _apply_revision(base: EvaluatorSpec, proposal: dict[str, Any]) -> EvaluatorS
     return EvaluatorSpec(
         domain=base.domain,
         observations=[ObservationField.from_dict(o) for o in obs_list],
-        scoring_rules=[ScoringRule.from_dict(r) for r in rules_list],
+        scoring_rules=[_revision_rule(r) for r in rules_list],
         pass_threshold=float(proposal.get("pass_threshold", base.pass_threshold)),
         model=base.model,
         instructions=str(proposal.get("instructions", base.instructions)),
@@ -280,9 +306,11 @@ async def evolve_evaluator(
 
     for step in range(1, steps + 1):
         prompt = _build_evolution_prompt(working_spec, fit, working_fit, lessons, current_direction)
-        raw = await caller.complete(
+        raw = await complete_with_schema(
+            caller,
             "You are an expert evaluator designer. Return only valid JSON.",
             prompt,
+            schema=_REVISION_SCHEMA,
         )
         try:
             proposal = extract_json_object(raw)

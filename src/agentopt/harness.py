@@ -23,9 +23,10 @@ import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, cast
 
 from agentopt.auth import (
     AccountSummary, configure_session_account, session_accounts, switch_session_account, temporary_session,
@@ -55,6 +56,9 @@ from agentopt.trajectory import TrajectoryLogger
 from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
 
 
+# Shell commands can occupy every default executor worker while waiting for termination.
+_TERMINATION_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shell-termination")
+_UNSET = object()
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
 BUDGET_ABORT_GRACE_S = 10.0
 
@@ -313,18 +317,27 @@ class AgentOptHarness:
         """Kill the process tree of every shell command still running. Returns the number killed."""
         with self._procs_lock:
             procs = list(self._running_procs)
-        killed = 0
+        signalled = []
         for proc in procs:
             if proc.poll() is not None:
                 continue
             kill_process_tree(proc)
-            killed += 1
+            signalled.append(proc)
+        # Sending the signal does not guarantee the shell has exited yet.
+        killed = 0
+        for proc in signalled:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
+                killed += 1
         return killed
 
     def _interrupt_shell(self) -> int:
         with self._procs_lock:
             self._cancel_epoch += 1
         return self.kill_running_processes()
+
+    async def terminate_running_processes(self) -> int:
+        return await asyncio.get_running_loop().run_in_executor(_TERMINATION_EXECUTOR, self.kill_running_processes)
 
     async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).", *, failed: bool = False) -> int:
         """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
@@ -336,7 +349,9 @@ class AgentOptHarness:
         if self._client is None:
             # Startup did not complete: we do not own the session lock.
             return 0
-        killed = self._interrupt_shell()
+        with self._procs_lock:
+            self._cancel_epoch += 1
+        killed = await self.terminate_running_processes()
         state = self._active_state
         if state is not None:
             state.flush_pending_assistant_to_transcript()
@@ -352,6 +367,31 @@ class AgentOptHarness:
         self.trajectory.record("turn_failed" if failed else "user_interrupt", killed_processes=killed)
         self._emit("interrupted", killed_processes=killed)
         return killed
+
+    async def set_model(
+        self, model: str | None = None, *, reasoning_effort: str | None | object = _UNSET
+    ) -> bool:
+        """Update the next turn's settings. Return True if the session switched in place.
+
+        Omit effort to keep the configured value; pass None for no explicit SDK override.
+        """
+        if model is not None:
+            self.config.model = model
+        if reasoning_effort is not _UNSET:
+            self.config.reasoning_effort = cast(str | None, reasoning_effort)
+        if self._session is None:
+            return False
+        if reasoning_effort is None:
+            # The switch RPC omits null effort and would retain the previous override.
+            await self.reset_sdk_session()
+            return False
+        try:
+            await self._session.set_model(self.config.model, reasoning_effort=self.config.reasoning_effort)
+        except Exception:
+            # Older sessions may not support switching. Re-import history on the next turn.
+            await self.reset_sdk_session()
+            return False
+        return True
 
     async def reset_sdk_session(self) -> None:
         """Drop the live SDK session; the next turn recreates it (importing transcript.json)."""

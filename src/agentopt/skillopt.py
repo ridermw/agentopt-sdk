@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agentopt.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
-from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec, extract_json_object
+from agentopt.evaluators import (
+    CopilotSdkTextCaller, EvaluatorSpec, array_schema, complete_with_schema, extract_json_object, object_schema,
+)
 from agentopt.skills import LocalSkillProvider, SkillEntry, parse_frontmatter
 from agentopt.tasks import EvalTask
 
@@ -37,6 +39,14 @@ Keep every rule concise (1-2 sentences) and general across tasks in the domain r
 
 LEARNED_START = "<!-- agentopt-learned:start -->"
 LEARNED_END = "<!-- agentopt-learned:end -->"
+
+
+_EDIT_SCHEMA = object_schema(edits=array_schema(object_schema(
+    op={"type": "string", "enum": ["add", "replace", "delete"]},
+    target={"type": "string"},
+    content={"type": "string"},
+    rationale={"type": "string"},
+)))
 
 
 @dataclass(frozen=True)
@@ -372,7 +382,7 @@ async def _propose_edits(caller: Any, prompt: str, *, retries: int = DEFAULT_PAR
     """Ask the optimizer for edits, re-asking up to *retries* times when the reply is malformed."""
     current = prompt
     for attempt in range(retries + 1):
-        raw = await caller.complete(OPTIMIZER_SYSTEM, current)
+        raw = await complete_with_schema(caller, OPTIMIZER_SYSTEM, current, schema=_EDIT_SCHEMA)
         try:
             return parse_edit_proposal(raw)
         except ValueError as exc:

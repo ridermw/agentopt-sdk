@@ -7,6 +7,7 @@ import io
 import json
 import signal
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -213,6 +214,8 @@ async def test_repl_model_picker_by_number(tmp_path: Path) -> None:
 
 
 async def test_harness_cancel_kills_bash_and_repairs_transcript(tmp_path: Path) -> None:
+    # The sleeping command occupies the only default worker; cancellation must not queue behind it.
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
     h, fake = _harness(tmp_path, [[{"command": sh.sleep(30), "call_id": "c1"}, {"reply": "never"}], [{"reply": "after"}]])
     async with h:
         task = asyncio.ensure_future(h.run("long job"))
@@ -245,6 +248,7 @@ async def test_harness_cancel_kills_bash_and_repairs_transcript(tmp_path: Path) 
 
 
 async def test_run_turn_interruptible_handles_sigint(tmp_path: Path) -> None:
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
     h, fake = _harness(tmp_path, [[{"command": sh.sleep(30), "call_id": "c1"}, {"reply": "never"}]])
     loop = asyncio.get_running_loop()
     previous = signal.getsignal(signal.SIGINT)
