@@ -76,7 +76,8 @@ def run_cli(args):
     assert exc.value.code == 0
 
 
-def test_quota_cli(sdk_client, tmp_path, capsys):
+def test_quota_cli(sdk_client, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("AGENTOPT_ACCOUNT", raising=False)
     request, factory = sdk_client
     snapshot = {
         "remainingPercentage": 87.5, "usedRequests": 1, "entitlementRequests": 8,
@@ -97,6 +98,7 @@ def test_quota_cli(sdk_client, tmp_path, capsys):
 
 
 def test_normalize_github_host(monkeypatch):
+    monkeypatch.delenv("GH_HOST", raising=False)
     monkeypatch.delenv("AGENTOPT_GITHUB_HOST", raising=False)
     assert auth.normalize_github_host(None) == "https://github.com"
     monkeypatch.setenv("AGENTOPT_GITHUB_HOST", "example.ghe.com/")
@@ -159,7 +161,7 @@ def test_auth_source_priority(monkeypatch, tmp_path):
 
 def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "dummy-value")
-    monkeypatch.setattr(cli, "get_auth_status", AsyncMock(return_value=auth.AuthStatus(True, "example")))
+    monkeypatch.setattr(cli, "get_auth_status", AsyncMock(return_value=auth.AuthStatus(True, "example", "https://github.com", "id-1")))
     monkeypatch.setattr(cli, "list_models", AsyncMock(return_value=[]))
     harness = MagicMock()
     harness.__aenter__.return_value = harness
@@ -171,4 +173,5 @@ def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):
     run_cli(["check", "--copilot-home", str(tmp_path)])
     output = capsys.readouterr().out
     assert "auth: signed in as example (via COPILOT_GITHUB_TOKEN)" in output
+    assert "https://github.com" in output and "id-1" in output
     assert "dummy-value" not in output

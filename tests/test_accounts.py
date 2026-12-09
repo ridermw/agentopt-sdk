@@ -1,0 +1,179 @@
+"""Offline tests for native Copilot account inventory and per-session selection."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, call
+
+import pytest
+from copilot.rpc import SessionRpc
+from rich.console import Console
+
+from agentopt import auth, cli
+from agentopt.config import RuntimeConfig
+from agentopt.evaluators import CopilotSdkTextCaller
+from agentopt.harness import AgentOptHarness
+from test_harness import FakeClient
+
+
+_SWITCH_METHOD = (
+    "session.accounts.setActive"
+    if hasattr(SessionRpc(SimpleNamespace(), "s").accounts, "set_active")
+    else "session.accounts.switchActive"
+)
+
+ROWS = [
+    {"accountId": "id-1", "host": "https://github.com", "login": "example", "active": True,
+     "kind": "gitHub", "supportsInference": True},
+    {"accountId": "id-2", "host": "https://example.ghe.com", "login": "example", "active": False,
+     "kind": "entraEmu", "supportsInference": True, "health": "available", "label": "Example", "switchable": True},
+]
+
+
+@pytest.fixture
+def sdk(monkeypatch, tmp_path):
+    """Real typed session RPCs over an in-memory transport with opaque account IDs."""
+    monkeypatch.delenv("AGENTOPT_ACCOUNT", raising=False)
+    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
+    transport = SimpleNamespace(request=AsyncMock())
+    responses = {
+        "session.accounts.list": ROWS,
+        "session.accounts.getActive": {"account": ROWS[0]},
+        "session.accounts.switchActive": None,
+        "session.accounts.setActive": None,
+        "session.accounts.logout": True,
+        "session.gitHubAuth.getStatus": {"isAuthenticated": True, "login": "example"},
+        "session.model.list": {"list": [{"id": "example-model", "name": "Example Model"}]},
+    }
+    transport.request.side_effect = lambda method, params: responses[method]
+    session = SimpleNamespace(rpc=SessionRpc(transport, "s"), session_id="s", disconnect=AsyncMock())
+    client = MagicMock()
+    client.start = client.stop = AsyncMock()
+    client.create_session = AsyncMock(return_value=session)
+    client.delete_session = AsyncMock()
+    client.get_auth_status = AsyncMock(return_value=SimpleNamespace(is_authenticated=True, login="example", host=None))
+    client.__aenter__.return_value = client
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(auth, "_make_client", factory)
+    return SimpleNamespace(client=client, session=session, factory=factory, request=transport.request, responses=responses)
+
+
+def test_resolve_account_id():
+    first = auth.AccountSummary("id-1", "https://github.com", "Example", True)
+    second = auth.AccountSummary("id-2", "https://example.ghe.com", "example", False)
+    assert auth.resolve_account_id("EXAMPLE", [first]) == "id-1"
+    assert auth.resolve_account_id("id-2", [first, second]) == "id-2"
+    assert auth.resolve_account_id("example.ghe.com:EXAMPLE", [first, second]) == "id-2"
+    with pytest.raises(ValueError, match="Ambiguous.*id-1.*id-2"):
+        auth.resolve_account_id("example", [first, second])
+    with pytest.raises(ValueError, match="Unknown"):
+        auth.resolve_account_id("missing", [first, second])
+
+
+async def test_account_projection_and_cleanup(sdk, tmp_path):
+    rows = await auth.list_accounts(tmp_path, client_factory=sdk.factory)
+    assert rows[1].to_dict() == {"account_id": "id-2", "host": ROWS[1]["host"], "login": "example",
+                                 "active": False, "health": "available", "switchable": True,
+                                 "label": "Example", "kind": "entraEmu"}
+    assert rows[0].health is rows[0].switchable is None
+    sdk.factory.assert_called_once_with(tmp_path)
+    sdk.request.assert_awaited_once_with("session.accounts.list", {"sessionId": "s"})
+    with pytest.raises(ValueError, match="Ambiguous"):
+        await auth.switch_account("example", tmp_path, client_factory=sdk.factory)
+    assert sdk.session.disconnect.await_count == sdk.client.delete_session.await_count == 2
+    selected = await auth.switch_account("example.ghe.com:Example", tmp_path, client_factory=sdk.factory)
+    assert selected.account_id == "id-2" and selected.active
+    sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
+
+
+@pytest.mark.parametrize("selector", [None, "github.com:example"])
+async def test_logout(sdk, selector):
+    await auth.logout_copilot(account=selector, client_factory=sdk.factory)
+    assert sdk.request.await_args_list[:-1] == ([call("session.accounts.list", {"sessionId": "s"})] if selector else []) + [
+        call("session.accounts.logout", {"sessionId": "s", **({"accountId": "id-1"} if selector else {})})]
+
+
+def test_environment_and_flags(monkeypatch):
+    monkeypatch.delenv("AGENTOPT_GITHUB_HOST", raising=False)
+    monkeypatch.setenv("GH_HOST", "example.ghe.com")
+    assert auth.normalize_github_host(None) == "https://example.ghe.com"
+    monkeypatch.setenv("AGENTOPT_GITHUB_HOST", "github.com")
+    assert auth.normalize_github_host(None) == "https://github.com"
+    assert auth.normalize_github_host("example.org") == "https://example.org"
+    monkeypatch.setenv("AGENTOPT_ACCOUNT", "id-1")
+    assert RuntimeConfig().account == "id-1"
+    parser = cli._build_parser()
+    for args in ([], ["check"], ["quota"], ["models"], ["eval", "--suite", "suite.json"], ["logout"]):
+        assert parser.parse_args(args).account == "id-1"
+        assert parser.parse_args([*args, "--account", "id-2"]).account == "id-2"
+        assert parser.parse_args(["--account", "id-2", *args]).account == "id-2"
+
+
+def run_cli(*args):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(list(args))
+    assert exc.value.code == 0
+
+
+def test_accounts_cli(sdk, tmp_path, capsys):
+    run_cli("accounts", "--copilot-home", str(tmp_path))
+    sdk.factory.assert_called_once_with(tmp_path)
+    output = capsys.readouterr().out
+    assert all(word in output for word in ("accountId", "id-1", "id-2", "host", "login", "health", "*"))
+    run_cli("accounts", "list", "--json")
+    assert [row["account_id"] for row in json.loads(capsys.readouterr().out)] == ["id-1", "id-2"]
+    run_cli("accounts", "use", "example.ghe.com:Example", "--json")
+    assert json.loads(capsys.readouterr().out)["active"]
+    sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
+    run_cli("logout", "--account", "id-2")
+    assert call("session.accounts.logout", {"sessionId": "s", "accountId": "id-2"}) in sdk.request.await_args_list
+
+
+async def test_diagnostics_use_selected_session(sdk):
+    status = await auth.get_auth_status()
+    assert status == auth.AuthStatus(True, "example", ROWS[0]["host"], "id-1")
+    status = await auth.get_auth_status(account="id-2")
+    assert status == auth.AuthStatus(True, "example", ROWS[1]["host"], "id-2")
+    models = await auth.list_models(account="id-2")
+    assert models == [auth.ModelEntry("example-model", "Example Model")]
+    sdk.session.rpc.quota.refresh = AsyncMock(return_value=SimpleNamespace(snapshots={}))
+    assert await auth.get_quota(account="id-2") == {}
+    sdk.session.rpc.quota.refresh.assert_awaited_once()
+    assert sdk.request.await_args_list.count(call(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})) == 3
+
+
+async def test_repl_picker_switches_and_reimports(sdk, tmp_path, capsys):
+    class AccountClient(FakeClient):
+        async def create_session(self, **params):
+            session = await super().create_session(**params)
+            session.rpc.accounts = sdk.session.rpc.accounts
+            return session
+
+    client = AccountClient([[{"reply": "first"}], [{"reply": "second"}]])
+    config = RuntimeConfig(workdir=tmp_path, account="github.com:example")
+    async with AgentOptHarness(config, client_factory=lambda _: client) as harness:
+        await harness.run("hello")
+        sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-1"})
+        path = harness.transcript.path
+        transcript = path.read_bytes()
+        prompt = SimpleNamespace(prompt=lambda _: "2")
+        await cli.handle_repl_command(harness, "account", "", out=Console(), prompt_session=prompt)
+        assert "2. id-2" in capsys.readouterr().out
+        assert config.account == "id-2" and client.sessions[0].disconnected
+        assert path.read_bytes() == transcript
+        await harness.run("continue")
+        assert client.sessions[1].rpc.history.imported
+        sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
+        await cli.handle_repl_command(harness, "account", "github.com:example", out=Console())
+        assert config.account == "id-1" and client.sessions[1].disconnected
+
+
+async def test_text_caller_switches_before_sending(sdk, monkeypatch):
+    monkeypatch.setenv("AGENTOPT_ACCOUNT", "example.ghe.com:example")
+
+    async def send(prompt, **kwargs):
+        sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
+        return SimpleNamespace(data=SimpleNamespace(content="ok"))
+
+    sdk.session.send_and_wait = send
+    async with CopilotSdkTextCaller(client_factory=sdk.factory) as caller:
+        assert await caller.complete("instructions", "task") == "ok"
