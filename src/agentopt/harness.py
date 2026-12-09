@@ -568,10 +568,12 @@ class AgentOptHarness:
             if edit.edited:
                 if edit.valid:
                     self.meter.transcript_edits += 1
+                    archive_note = f" Pre-edit history archived at {edit.archive_path}." if edit.archive_path else ""
                     note = (
                         f"[harness] loaded your edited transcript.json "
                         f"({edit.items_before} -> {edit.items_after} items"
                         f"{f'; kept {edit.tail_kept} current-turn items' if edit.tail_kept else ''})."
+                        f"{archive_note} Native reasoning resets on reload; keep derived facts in notes or transcript."
                     )
                     self.trajectory.record(
                         "transcript_edit",
@@ -579,12 +581,14 @@ class AgentOptHarness:
                         items_before=edit.items_before,
                         items_after=edit.items_after,
                         tail_kept=edit.tail_kept,
+                        **({"archive_path": str(edit.archive_path)} if edit.archive_path else {}),
                     )
                     self._emit(
                         "transcript_edit",
                         valid=True,
                         items_before=edit.items_before,
                         items_after=edit.items_after,
+                        **({"archive_path": str(edit.archive_path)} if edit.archive_path else {}),
                     )
                     self.transcript.save(mark_good=False)
                     if state is not None:

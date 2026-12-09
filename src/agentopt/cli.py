@@ -647,7 +647,12 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         f"tokens_in={report.total_input_tokens:,}  tokens_out={report.total_output_tokens:,}"
     )
     if args.out is not None:
-        write_suite_report(report, args.out)
+        write_suite_report(
+            report,
+            args.out,
+            model=args.model,
+            config={"suite": str(args.suite), "split": args.split, "rollouts_k": args.rollouts_k},
+        )
         out.print(f"Wrote report to {args.out}")
     return 0 if report.passed == report.total else 1
 

@@ -23,6 +23,7 @@ from agentopt.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
 from agentopt.evaluators import (
     CopilotSdkTextCaller, EvaluatorSpec, array_schema, complete_with_schema, extract_json_object, object_schema,
 )
+from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from agentopt.skills import LocalSkillProvider, SkillEntry, parse_frontmatter
 from agentopt.tasks import EvalTask
 
@@ -635,6 +636,45 @@ async def optimize_skill(
             "test_report": test_report.to_dict() if test_report is not None else None,
         }
         (out_dir / "history.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        meta = collect_run_metadata(
+            "optimize",
+            skill_name=skill_name,
+            executor_model=executor_model,
+            optimizer_model=optimizer_model,
+            epochs=epochs,
+            edit_budget=edit_budget,
+            rollouts_k=rollouts_k,
+            config_hash=config_digest(
+                {
+                    "skill_name": skill_name,
+                    "executor_model": executor_model,
+                    "optimizer_model": optimizer_model,
+                    "epochs": epochs,
+                    "edit_budget": edit_budget,
+                    "rollouts_k": rollouts_k,
+                    "no_regression": no_regression,
+                }
+            ),
+        )
+        write_run_meta(out_dir / "meta.json", meta)
+        append_cost_row(
+            out_dir / "costs.csv",
+            {
+                "timestamp_utc": meta["timestamp_utc"],
+                "kind": "optimize",
+                "label": skill_name,
+                "model": executor_model,
+                "passed": best_dev.passed,
+                "total": best_dev.total,
+                "mean_hard": best_dev.mean_hard,
+                "mean_soft": best_dev.mean_soft,
+                "input_tokens": best_dev.total_input_tokens,
+                "output_tokens": best_dev.total_output_tokens,
+                "cache_read_tokens": best_dev.cache_read_tokens,
+                "premium_cost": round(best_dev.total_premium_cost, 6),
+                "nano_aiu": round(best_dev.total_nano_aiu, 2),
+            },
+        )
 
     return OptimizationResult(
         best_skill=best_skill,
