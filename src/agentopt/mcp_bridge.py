@@ -30,10 +30,11 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from agentopt import __version__
 from agentopt.config import discover_mcp_config_path, load_mcp_servers
 
 PROTOCOL_VERSION = "2025-06-18"
-CLIENT_INFO = {"name": "agentopt-mcp-bridge", "version": "0.1.0"}
+CLIENT_INFO = {"name": "agentopt-mcp-bridge", "version": __version__}
 
 
 class McpError(RuntimeError):
