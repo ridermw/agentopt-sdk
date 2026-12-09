@@ -99,6 +99,8 @@ async def _run_single_rollout(
     enable_view_media: bool = False,
     mcp_mode: str = "cli",
     mcp_config_path: Path | None = None,
+    max_turns: int | None = None,
+    max_tokens: int | None = None,
     shell: str | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
@@ -140,6 +142,8 @@ async def _run_single_rollout(
             mcp_mode=mcp_mode,
             mcp_config_path=mcp_config_path,
             enable_view_media=enable_view_media,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
             **({"shell": shell} if shell else {}),
         )
         async with AgentOptHarness(
@@ -268,6 +272,8 @@ async def run_eval_suite(
     shell: str | None = None,
     mcp_mode: str = "cli",
     mcp_config_path: Path | None = None,
+    max_turns: int | None = None,
+    max_tokens: int | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory.
 
@@ -312,6 +318,8 @@ async def run_eval_suite(
                 shell=shell,
                 mcp_mode=mcp_mode,
                 mcp_config_path=mcp_config_path,
+                max_turns=max_turns,
+                max_tokens=max_tokens,
             )
 
     try:

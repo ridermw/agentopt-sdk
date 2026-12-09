@@ -124,11 +124,11 @@ async def evaluate_pairs(spec: EvaluatorSpec, pairs: list[PreferencePair], calle
     total_agree = 0.0
     for pair in pairs:
         w = await judge.score(pair.task, pair.winner, tags=list(pair.tags))
-        l = await judge.score(pair.task, pair.loser, tags=list(pair.tags))
-        if w.soft > l.soft:
+        lose = await judge.score(pair.task, pair.loser, tags=list(pair.tags))
+        if w.soft > lose.soft:
             wins += 1
             agree = 1.0
-        elif w.soft < l.soft:
+        elif w.soft < lose.soft:
             losses += 1
             agree = 0.0
         else:
@@ -139,10 +139,10 @@ async def evaluate_pairs(spec: EvaluatorSpec, pairs: list[PreferencePair], calle
             PairOutcome(
                 pair_id=pair.pair_id,
                 winner_score=w.soft,
-                loser_score=l.soft,
+                loser_score=lose.soft,
                 agreement=agree,
                 winner_obs=w.observations,
-                loser_obs=l.observations,
+                loser_obs=lose.observations,
             )
         )
     return SplitMetrics(

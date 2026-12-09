@@ -7,13 +7,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agentopt.config import ensure_private_dir
+
 
 class TrajectoryLogger:
     """Appends structured events to log/journal.jsonl inside a session directory."""
 
     def __init__(self, session_dir: Path) -> None:
         self.path = session_dir / "log" / "journal.jsonl"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.path.parent)
 
     def record(self, kind: str, **fields: Any) -> None:
         entry = {"ts": round(time.time(), 3), "kind": kind, **fields}

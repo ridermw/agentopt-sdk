@@ -117,7 +117,7 @@ async def test_select_writes_blinded_questions_and_ingest_round_trip(tmp_path: P
     res = await run_select(pool, mining, max_pairs=4, anchor_ratio=0.25, seed=3)
     assert res.disagreement_pairs + res.anchor_pairs == 4
 
-    questions = [json.loads(l) for l in (mining / "questions.jsonl").read_text().splitlines()]
+    questions = [json.loads(line) for line in (mining / "questions.jsonl").read_text().splitlines()]
     key = json.loads((mining / "blind_key.json").read_text())
     assert len(questions) == 4
     for q in questions:

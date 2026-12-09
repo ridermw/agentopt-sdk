@@ -6,6 +6,13 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from agentopt.terminal import sanitize_terminal_text
+
+
+def _prompt_stderr(prompt: str) -> str:
+    print(prompt, file=sys.stderr, end="", flush=True)
+    return input()
+
 
 @dataclass
 class PermissionPolicy:
@@ -17,7 +24,7 @@ class PermissionPolicy:
     """
 
     mode: str = "interactive"  # "interactive" | "auto" | "deny"
-    input_fn: Callable[[str], str] = input
+    input_fn: Callable[[str], str] = _prompt_stderr
     output_fn: Callable[[str], None] = lambda msg: print(msg, file=sys.stderr, flush=True)
     session_approved_tools: set[str] = field(default_factory=set)
 
@@ -46,7 +53,7 @@ class PermissionPolicy:
                 return PermissionNoResult()
             return PermissionDecisionReject(feedback="Non-interactive session cannot prompt for approval.")
 
-        self.output_fn(f"\n[permission] {summary}")
+        self.output_fn(f"\n[permission] {sanitize_terminal_text(summary)}")
         prompt = "Approve? [y]es once / [s]ession / [n]o: " if not managed_required else "Approve? [y]es once / [n]o: "
         try:
             answer = self.input_fn(prompt).strip().lower()
@@ -62,7 +69,7 @@ class PermissionPolicy:
 
 
 def _is_interactive_stdin(input_fn: Callable[[str], str]) -> bool:
-    if input_fn is not input:
+    if input_fn is not _prompt_stderr and input_fn is not input:
         return True
     try:
         return sys.stdin.isatty()

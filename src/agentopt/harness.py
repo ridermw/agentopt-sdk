@@ -17,6 +17,9 @@ import asyncio
 import contextlib
 import json
 import os
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -33,14 +36,32 @@ from agentopt.bash import (
     shell_tool_schema,
     validate_bash_args,
 )
-from agentopt.config import MCP_CONFIG_ENV, MCP_MODES, RuntimeConfig, copilot_state_dir, make_session_dir
+from agentopt.config import (
+    MCP_CONFIG_ENV,
+    MCP_MODES,
+    RuntimeConfig,
+    copilot_state_dir,
+    make_session_dir,
+    prepare_session_dir,
+)
+from agentopt.locking import SessionBusyError, SessionLock
 from agentopt.meter import Meter
 from agentopt.permissions import PermissionPolicy
 from agentopt.trajectory import TrajectoryLogger
-from agentopt.transcript import IMAGE_PART_DOC, TranscriptError, TranscriptStore, items_to_sdk_events
+from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
 
 
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
+BUDGET_ABORT_GRACE_S = 10.0
+
+__all__ = [
+    "AgentOptHarness",
+    "RunResult",
+    "SessionBusyError",
+    "mcp_bridge_command",
+    "mcp_cli_prompt_line",
+    "render_system_prompt",
+]
 
 
 def render_system_prompt(
@@ -64,10 +85,41 @@ def render_system_prompt(
     return prompt
 
 
-def mcp_cli_prompt_line(server_names: list[str]) -> str:
+def _quote_for_shell(arg: str, *, powershell: bool) -> str:
+    if powershell:
+        # PowerShell also treats typographic single quotes as delimiters.
+        escaped = re.sub(r"(['\u2018\u2019\u201a\u201b])", r"'\1", arg)
+        return f"'{escaped}'"
+    return shlex.quote(arg)
+
+
+def mcp_bridge_command(*, powershell: bool = False) -> str:
+    """Absolute command prefix that replaces ``agentopt mcp`` in the model's shell.
+
+    Login shells (macOS ``bash -lc``) rebuild PATH from profile files, so a bare ``agentopt``
+    may resolve to nothing or to a different install. Prefer the ``agentopt`` script that sits
+    next to the running interpreter, then one on PATH, then ``<python> -m agentopt.mcp_bridge``.
+    """
+    scripts_dir = Path(sys.executable).parent
+    names = ("agentopt.exe", "agentopt") if os.name == "nt" else ("agentopt",)
+    exe: str | None = next((str(scripts_dir / n) for n in names if (scripts_dir / n).is_file()), None)
+    if exe is None:
+        found = shutil.which("agentopt")
+        exe = str(Path(found).resolve()) if found else None
+    if exe is not None:
+        parts = [_quote_for_shell(exe, powershell=powershell), "mcp"]
+    else:
+        parts = [_quote_for_shell(sys.executable, powershell=powershell), "-m", "agentopt.mcp_bridge"]
+    if powershell:
+        parts.insert(0, "&")  # PowerShell needs the call operator to run a quoted path
+    return " ".join(parts)
+
+
+def mcp_cli_prompt_line(server_names: list[str], command: str | None = None) -> str:
     """One compact system-prompt line pointing the model at the `agentopt mcp` shell bridge."""
+    run_as = f"run as `{command}`; " if command and command != "agentopt mcp" else ""
     return (
-        "MCP servers reachable from the shell via `agentopt mcp` (list, tools <server>, "
+        f"MCP servers reachable from the shell via `agentopt mcp` ({run_as}list, tools <server>, "
         "call <server> <tool> '<json>' or --args-file F; stdout pipes to jq/python): "
         f"{', '.join(server_names)}."
     )
@@ -81,6 +133,7 @@ class RunResult:
     reloads: int = 0
     skills_read: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    budget_exceeded: str | None = None  # set when --max-turns/--max-tokens stopped the run early
 
 
 Observer = Callable[[str, dict[str, Any]], Any]
@@ -100,10 +153,16 @@ class AgentOptHarness:
         active_skill_markdown: str | None = None,
         client_factory: Callable[[Path], Any] | None = None,
         mcp_servers: dict[str, Any] | None = None,
+        max_turns: int | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         self.config = config
         if mcp_servers is not None:
             config.mcp_servers = mcp_servers
+        if max_turns is not None:
+            config.max_turns = max_turns
+        if max_tokens is not None:
+            config.max_tokens = max_tokens
         self.session_dir = session_dir or make_session_dir(config.workdir)
         self.observer = observer
         self.permission_policy = permission_policy or PermissionPolicy(mode=config.permission_mode)
@@ -121,28 +180,38 @@ class AgentOptHarness:
         mode = getattr(config, "mcp_mode", "cli") or "cli"
         if mode not in MCP_MODES:
             raise ValueError(f"unknown mcp_mode {mode!r}; expected one of: {', '.join(MCP_MODES)}")
-        self._shell_env: dict[str, str] | None = self._build_mcp_shell_env()
-        self._init_session_state()
+        self._shell_env: dict[str, str] | None = None
+        self._lock = SessionLock(self.session_dir)
+        self._budget_base = (0, 0)
+        self._init_session_state(self.session_dir)
 
-    def _init_session_state(self) -> None:
-        """(Re)initialize per-session state bound to self.session_dir."""
-        self.transcript = TranscriptStore(self.session_dir)
-        self.transcript.load_existing()
-        self.meter = Meter()
-        self.trajectory = TrajectoryLogger(self.session_dir)
+    def _init_session_state(self, session_dir: Path) -> None:
+        """(Re)initialize per-session state bound to session_dir."""
+        prepare_session_dir(session_dir)
+        transcript = TranscriptStore(session_dir)
+        transcript.load_existing()
+        trajectory = TrajectoryLogger(session_dir)
         catalog_block = (
             self.skill_provider.format_catalog_prompt()
             if self.skill_provider is not None and hasattr(self.skill_provider, "format_catalog_prompt")
             else ""
         )
-        self.prompt = render_system_prompt(
-            self.transcript.path,
+        prompt = render_system_prompt(
+            transcript.path,
             skill_catalog_block=catalog_block,
             active_skill_markdown=self.active_skill_markdown,
             shell_tool=self.shell_spec.tool_name,
         )
         if self.mcp_cli_enabled:
-            self.prompt = f"{self.prompt.rstrip()}\n\n{mcp_cli_prompt_line(sorted(self.mcp_servers or {}))}\n"
+            hint = mcp_cli_prompt_line(
+                sorted(self.mcp_servers or {}),
+                command=mcp_bridge_command(powershell=self.shell_spec.is_powershell),
+            )
+            prompt = f"{prompt.rstrip()}\n\n{hint}\n"
+        self.transcript = transcript
+        self.trajectory = trajectory
+        self.prompt = prompt
+        self.meter = Meter()
         self._tool_call_seq = 0
 
     @staticmethod
@@ -167,16 +236,15 @@ class AgentOptHarness:
     def mcp_cli_enabled(self) -> bool:
         return bool(self.mcp_servers) and getattr(self.config, "mcp_mode", "cli") != "native"
 
-    def _build_mcp_shell_env(self) -> dict[str, str] | None:
+    def _build_mcp_shell_env(self, session_dir: Path) -> dict[str, str] | None:
         """Shell env for cli-mode MCP: AGENTOPT_MCP_CONFIG -> the exact config, agentopt on PATH."""
         if not self.mcp_cli_enabled:
             return None
         path = getattr(self.config, "mcp_config_path", None)
         if path is None:
             # Servers were passed programmatically; persist them so the shell bridge sees the same set.
-            path = self.session_dir / ".state" / "mcp.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"mcpServers": self.mcp_servers}, indent=2) + "\n", encoding="utf-8")
+            path = session_dir / ".state" / "mcp.json"
+            write_json_atomic(path, {"mcpServers": self.mcp_servers})
         env = os.environ.copy()
         env[MCP_CONFIG_ENV] = str(Path(path).expanduser().resolve())
         scripts_dir = str(Path(sys.executable).parent)
@@ -193,22 +261,40 @@ class AgentOptHarness:
     async def start(self) -> None:
         if self._client is not None:
             return
-        state_dir = copilot_state_dir(self.config.copilot_home)
-        self._client = self._client_factory(state_dir)
-        await self._client.start()
-        self.trajectory.record(
-            "session_start",
-            session_dir=str(self.session_dir),
-            config=self.config.to_dict(),
-        )
+        # Advisory lock: a second process driving the same session fails fast with SessionBusyError.
+        self._lock.acquire()
+        try:
+            self._shell_env = self._build_mcp_shell_env(self.session_dir)
+            state_dir = copilot_state_dir(self.config.copilot_home)
+            self._client = self._client_factory(state_dir)
+            await self._client.start()
+            self.trajectory.record(
+                "session_start",
+                session_dir=str(self.session_dir),
+                config=self.config.to_dict(),
+            )
+        except BaseException:
+            try:
+                if self._client is not None:
+                    with contextlib.suppress(Exception):
+                        await self._client.stop()
+            finally:
+                self._client = None
+                self._shell_env = None
+                self._lock.release()
+            raise
 
     # ------------------------------------------------------------------ #
     # Interactive controls (cancel, reset, switch session, list models)
     # ------------------------------------------------------------------ #
 
-    def _track_process(self, proc: subprocess.Popen[str]) -> None:
+    def _track_process(self, proc: subprocess.Popen[str], epoch: int) -> None:
         with self._procs_lock:
-            self._running_procs.add(proc)
+            if epoch == self._cancel_epoch:
+                self._running_procs.add(proc)
+                return
+        # The worker spawned its child after cancellation took the process snapshot.
+        kill_process_tree(proc)
 
     def _untrack_process(self, proc: subprocess.Popen[str]) -> None:
         with self._procs_lock:
@@ -230,6 +316,11 @@ class AgentOptHarness:
             killed += 1
         return killed
 
+    def _interrupt_shell(self) -> int:
+        with self._procs_lock:
+            self._cancel_epoch += 1
+        return self.kill_running_processes()
+
     async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).") -> int:
         """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
 
@@ -237,8 +328,7 @@ class AgentOptHarness:
         transcript.json and stays consistent with what is on disk. Returns the number of
         killed bash processes.
         """
-        self._cancel_epoch += 1
-        killed = self.kill_running_processes()
+        killed = self._interrupt_shell()
         state = self._active_state
         if state is not None:
             state.flush_pending_assistant_to_transcript()
@@ -261,9 +351,24 @@ class AgentOptHarness:
 
     async def switch_session(self, session_dir: Path) -> None:
         """Start using a different (typically brand-new) session directory."""
-        await self._destroy_session()
+        old_lock = self._lock
+        same = Path(session_dir).resolve() == self.session_dir.resolve()
+        new_lock = old_lock if same else SessionLock(session_dir)
+        if self._client is not None and not same:
+            new_lock.acquire()  # raises SessionBusyError before anything changes
+        try:
+            env = self._build_mcp_shell_env(session_dir) if self._client is not None else None
+            await self._destroy_session()
+            self._init_session_state(session_dir)
+        except BaseException:
+            if not same:
+                new_lock.release()
+            raise
+        self._shell_env = env
         self.session_dir = session_dir
-        self._init_session_state()
+        self._lock = new_lock
+        if not same:
+            old_lock.release()
         if self._client is not None:
             self.trajectory.record("session_start", session_dir=str(self.session_dir), config=self.config.to_dict())
 
@@ -276,17 +381,16 @@ class AgentOptHarness:
         return await _list_models(copilot_state_dir(self.config.copilot_home))
 
     async def close(self) -> None:
-        if self._session is not None:
-            with contextlib.suppress(Exception):
-                await self._session.disconnect()
-            with contextlib.suppress(Exception):
+        try:
+            await self._destroy_session()
+        finally:
+            try:
                 if self._client is not None:
-                    await self._client.delete_session(self._session.session_id)
-            self._session = None
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.stop()
-            self._client = None
+                    with contextlib.suppress(Exception):
+                        await self._client.stop()
+            finally:
+                self._client = None
+                self._lock.release()
 
     async def __aenter__(self) -> "AgentOptHarness":
         await self.start()
@@ -308,6 +412,9 @@ class AgentOptHarness:
             call_id = str(
                 getattr(invocation, "tool_call_id", "") or f"call-{self._tool_call_seq + 1}"
             )
+            skipped = self._skip_tool_for_budget(state, call_id)
+            if skipped is not None:
+                return skipped
             validated = validate_bash_args(raw_args, default_timeout_s=self.config.bash_timeout_s)
             if isinstance(validated, str):
                 self.trajectory.record("tool_error", tool=tool_name, error=validated)
@@ -345,7 +452,7 @@ class AgentOptHarness:
                 max_chars=self.config.tool_output_max_chars,
                 output_file=output_file,
                 description=description,
-                on_process=self._track_process,
+                on_process=lambda proc: self._track_process(proc, epoch),
                 background_after_s=background_after_s,
                 shell=self.shell_spec,
                 env=self._shell_env,
@@ -354,10 +461,9 @@ class AgentOptHarness:
                 with self._procs_lock:
                     self._running_procs = {p for p in self._running_procs if p.pid != execution.pid}
             if epoch != self._cancel_epoch:
-                # The user cancelled this turn while bash was running; the transcript was
-                # already repaired by cancel(), so do not append a stale tool result.
+                # Cancellation or a budget stop owns transcript repair for this turn.
                 return ToolResult(
-                    text_result_for_llm="[cancelled by user]",
+                    text_result_for_llm="[turn cancelled]",
                     result_type="failure",
                     skip_large_output_processing=True,
                 )
@@ -387,6 +493,7 @@ class AgentOptHarness:
                 backgrounded=execution.backgrounded,
             )
 
+            self._refresh_transcript_stats()
             meter_line = self.meter.format_line()
             result_text = f"{execution.llm_output}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result_text, success=not execution.timed_out)
@@ -458,6 +565,9 @@ class AgentOptHarness:
             state = self._active_state
             raw_args = invocation.arguments if hasattr(invocation, "arguments") else invocation.get("arguments")
             call_id = str(getattr(invocation, "tool_call_id", "") or f"call-{self._tool_call_seq + 1}")
+            skipped = self._skip_tool_for_budget(state, call_id)
+            if skipped is not None:
+                return skipped
             self._tool_call_seq += 1
             self.meter.tool_calls += 1
             path = raw_args.get("path") if isinstance(raw_args, dict) else None
@@ -477,6 +587,7 @@ class AgentOptHarness:
                 error=result.error,
             )
             self._emit("tool_done", tool="view_media", exit_code=0 if ok else 1, timed_out=False, elapsed_s=0.0)
+            self._refresh_transcript_stats()
             meter_line = self.meter.format_line()
             result.text_result_for_llm = f"{result.text_result_for_llm}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result.text_result_for_llm, success=ok)
@@ -490,6 +601,70 @@ class AgentOptHarness:
             handler=handler,
             defer="never",
         )
+
+    # ------------------------------------------------------------------ #
+    # Headless worker budgets (--max-turns / --max-tokens) and meter stats
+    # ------------------------------------------------------------------ #
+
+    def _refresh_transcript_stats(self) -> None:
+        try:
+            size = self.transcript.path.stat().st_size
+        except OSError:
+            size = 0
+        self.meter.update_transcript_stats(len(self.transcript.items), size)
+
+    @property
+    def budgets_enabled(self) -> bool:
+        return self.config.max_turns is not None or self.config.max_tokens is not None
+
+    def _budget_exceeded(self) -> str | None:
+        """Describe the first exhausted per-prompt budget, or None while within budget."""
+        turns = self.meter.turns - self._budget_base[0]
+        tokens = self.meter.input_tokens + self.meter.output_tokens - self._budget_base[1]
+        max_turns, max_tokens = self.config.max_turns, self.config.max_tokens
+        if max_turns is not None and turns >= max_turns:
+            return f"max_turns={max_turns} reached after {turns} turns"
+        if max_tokens is not None and tokens >= max_tokens:
+            return f"max_tokens={max_tokens} reached after {tokens} tokens"
+        return None
+
+    def _skip_tool_for_budget(self, state: "_TurnState | None", call_id: str) -> Any:
+        """When the budget is spent, answer the tool call without running it and stop the turn."""
+        if state is None or not state.budget_reason:
+            return None
+        from copilot.tools import ToolResult
+
+        state.request_budget_stop()
+        state.flush_pending_assistant_to_transcript()
+        text = f"[harness] not run: budget exceeded ({state.budget_reason})."
+        self.transcript.append_tool_result(call_id, text, success=False)
+        self.transcript.save(mark_good=True)
+        return ToolResult(text_result_for_llm=text, result_type="failure", skip_large_output_processing=True)
+
+    async def _send_and_wait(self, state: "_TurnState", prompt: str) -> Any:
+        async def send() -> Any:
+            try:
+                return await self._session.send_and_wait(prompt, timeout=self.config.turn_timeout_s)
+            except TypeError:
+                return await self._session.send_and_wait(prompt)
+
+        if not self.budgets_enabled:
+            return await send()
+        # With a budget, never wait on an aborted SDK call forever: race it against the stop signal.
+        task = asyncio.ensure_future(send())
+        stop = asyncio.ensure_future(state.stop_event.wait())
+        try:
+            done, _ = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return task.result()
+            try:
+                return await asyncio.wait_for(task, timeout=BUDGET_ABORT_GRACE_S)
+            except asyncio.TimeoutError:
+                return None
+        finally:
+            stop.cancel()
+            if not task.done():
+                task.cancel()
 
     def _tool_setup(self) -> tuple[list[Any], list[str]]:
         """Tool definitions and allowlist. Default is strictly the single shell tool (bash or powershell)."""
@@ -556,17 +731,21 @@ class AgentOptHarness:
             return
         old = self._session
         self._session = None
-        with contextlib.suppress(Exception):
-            await old.disconnect()
-        with contextlib.suppress(Exception):
-            if self._client is not None:
-                await self._client.delete_session(old.session_id)
+        try:
+            with contextlib.suppress(Exception):
+                await old.disconnect()
+        finally:
+            with contextlib.suppress(Exception):
+                if self._client is not None:
+                    await self._client.delete_session(old.session_id)
 
     async def run(self, user_prompt: str) -> RunResult:
         """Run one user prompt through the native Copilot SDK agent loop."""
         await self.start()
         reloads = 0
         errors: list[str] = []
+        budget_reason: str | None = None
+        self._budget_base = (self.meter.turns, self.meter.input_tokens + self.meter.output_tokens)
 
         # Adopt any external/manual edit made between user prompts.
         pre_edit = self.transcript.detect_and_adopt_edit()
@@ -607,12 +786,9 @@ class AgentOptHarness:
             unsubscribe = self._session.on(state.on_event)
             res = None
             try:
-                try:
-                    res = await self._session.send_and_wait(pending_prompt, timeout=self.config.turn_timeout_s)
-                except TypeError:
-                    res = await self._session.send_and_wait(pending_prompt)
+                res = await self._send_and_wait(state, pending_prompt)
             except Exception:
-                if not state.reload_requested:
+                if not (state.reload_requested or state.budget_stop):
                     raise
             finally:
                 unsubscribe()
@@ -620,6 +796,11 @@ class AgentOptHarness:
             state.flush_pending_assistant_to_transcript()
             if state.errors:
                 errors.extend(state.errors)
+
+            if state.budget_stop:
+                budget_reason = state.budget_reason or "budget exceeded"
+                await self._stop_for_budget(budget_reason, errors)
+                break
 
             if state.reload_requested:
                 reloads += 1
@@ -645,6 +826,7 @@ class AgentOptHarness:
             break
 
         self._active_state = None
+        self._refresh_transcript_stats()
         skills_read = (
             self.skill_provider.skills_read()
             if self.skill_provider is not None and hasattr(self.skill_provider, "skills_read")
@@ -664,7 +846,27 @@ class AgentOptHarness:
             reloads=reloads,
             skills_read=skills_read,
             errors=errors,
+            budget_exceeded=budget_reason,
         )
+
+    async def _stop_for_budget(self, reason: str, errors: list[str]) -> None:
+        """Record a clean budget stop: repair the transcript, log it, and drop the aborted SDK session."""
+        await self._destroy_session()
+        self.transcript.close_dangling_tool_calls("[harness] not run: budget exceeded.")
+        self.transcript.append_assistant(f"[harness] stopped early: budget exceeded ({reason}).")
+        if self.transcript.edited_pending:
+            self.transcript.mark_edit_accepted()
+        self.transcript.save(mark_good=True)
+        message = f"budget_exceeded: {reason}"
+        errors.append(message)
+        self.trajectory.record(
+            "budget_exceeded",
+            reason=reason,
+            max_turns=self.config.max_turns,
+            max_tokens=self.config.max_tokens,
+            meter=self.meter.to_dict(),
+        )
+        self._emit("error", message=message, error_kind="budget_exceeded")
 
 
 class _TurnState:
@@ -678,6 +880,30 @@ class _TurnState:
         self.errors: list[str] = []
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None
         self._abort_scheduled = False
+        self.budget_reason: str | None = None
+        self._message_requested_tools = False
+        self.budget_stop = False
+        self.stop_event = asyncio.Event()
+
+    def _schedule_abort(self) -> None:
+        if self._abort_scheduled or self.harness._session is None:
+            return
+        self._abort_scheduled = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No running loop to schedule the SDK abort; the budget stop still takes effect.
+            return
+        loop.create_task(self.harness._session.abort())
+
+    def request_budget_stop(self) -> None:
+        """Stop the turn: the budget is spent and the model asked for more work."""
+        if self.budget_stop:
+            return
+        self.budget_stop = True
+        self.harness._interrupt_shell()
+        self._schedule_abort()
+        self.stop_event.set()
 
     def flush_pending_assistant_to_transcript(self) -> None:
         if self._pending_assistant is None:
@@ -693,7 +919,10 @@ class _TurnState:
         if ev.get("agentId") or data.get("agentId"):
             return
 
-        if kind == "assistant.message_delta":
+        if kind == "assistant.turn_start":
+            self.harness._emit("turn_start")
+            self._message_requested_tools = False
+        elif kind == "assistant.message_delta":
             delta = str(data.get("deltaContent") or "")
             if delta:
                 self.harness._emit("text_delta", delta=delta)
@@ -704,6 +933,12 @@ class _TurnState:
         elif kind == "assistant.usage":
             self.harness.meter.record_usage(data)
             nano_aiu = (data.get("copilotUsage") or {}).get("totalNanoAiu")
+            if self.budget_reason is None:
+                budget_fn = getattr(self.harness, "_budget_exceeded", None)
+                if callable(budget_fn):
+                    self.budget_reason = budget_fn()
+            if self.budget_reason and self._message_requested_tools:
+                self.request_budget_stop()
             self.harness.trajectory.record(
                 "usage",
                 model=data.get("responseModel") or data.get("model"),
@@ -716,6 +951,9 @@ class _TurnState:
                 **({"total_nano_aiu": nano_aiu} if nano_aiu is not None else {}),
                 **({"cost": data.get("cost")} if data.get("cost") is not None else {}),
             )
+            refresh_fn = getattr(self.harness, "_refresh_transcript_stats", None)
+            if callable(refresh_fn):
+                refresh_fn()
             self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())
         elif kind == "assistant.message":
             content = str(data.get("content") or "")
@@ -731,6 +969,7 @@ class _TurnState:
                 }
                 for c in raw_calls
             ]
+            self._message_requested_tools = bool(tool_calls)
             self._pending_assistant = (content, tool_calls)
             if not tool_calls and content:
                 self.final_text = content
@@ -739,19 +978,16 @@ class _TurnState:
                 text=content,
                 tool_calls=[c["function"]["name"] for c in tool_calls],
             )
+            if tool_calls and self.budget_reason:
+                self.request_budget_stop()
         elif kind == "tool.execution_complete":
-            if self.reload_requested and not self._abort_scheduled and self.harness._session is not None:
-                self._abort_scheduled = True
+            if self.reload_requested:
                 # Abort the current SDK session after the tool completes so the outer loop
                 # can reload the edited transcript.json before the next LLM call.
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(self.harness._session.abort())
-                except RuntimeError:
-                    pass
+                self._schedule_abort()
         elif kind == "session.error":
             # Ignore abort errors triggered intentionally by our own transcript-reload handoff.
-            if self.reload_requested:
+            if self.reload_requested or self.budget_stop:
                 return
             msg = str(data.get("message") or data.get("errorType") or "Unknown SDK session error")
             self.errors.append(msg)
