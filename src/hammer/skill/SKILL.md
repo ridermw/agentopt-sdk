@@ -27,7 +27,7 @@ hammer check
 hammer accounts [--json]
 hammer quota [--json] [--account <selector>]
 
-# Headless 1-tool worker (auto permissions by default)
+# Headless 1-tool worker (auto permissions by default; --stream-json emits reasoning_delta, tool_start/done, text_delta, meter, result)
 hammer -p "<task>" --model <id> --max-turns 20 --max-tokens 200000 --json
 hammer -p "<task>" --stream-json
 

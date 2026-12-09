@@ -102,6 +102,7 @@ def test_observer_streams_and_toggles_reasoning_delta():
     )
     obs2("reasoning_delta", {"delta": "hidden"})
     assert err_buf2.getvalue() == ""
+    assert "reasoning_delta" in cli.STREAM_JSON_EVENTS
 
 
 async def test_repl_yolo_thinking_and_background_jobs_commands(tmp_path: Path):

@@ -407,7 +407,7 @@ def _safe(value: Any) -> str:
 
 
 STREAM_JSON_EVENTS = frozenset(
-    {"text_delta", "tool_start", "tool_done", "meter", "transcript_edit", "transcript_rollback", "error"}
+    {"reasoning_delta", "text_delta", "tool_start", "tool_done", "meter", "transcript_edit", "transcript_rollback", "error"}
 )
 
 
