@@ -1,0 +1,116 @@
+"""Configuration and session directory layout for agentopt-sdk."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def agentopt_home() -> Path:
+    """Root state directory (AGENTOPT_HOME or ~/.agentopt)."""
+    env = os.environ.get("AGENTOPT_HOME")
+    return Path(env).expanduser() if env else Path.home() / ".agentopt"
+
+
+def copilot_state_dir(override: str | Path | None = None) -> Path:
+    """State directory for the isolated Copilot SDK runtime."""
+    if override is not None:
+        return Path(override).expanduser()
+    env = os.environ.get("AGENTOPT_COPILOT_HOME")
+    if env:
+        return Path(env).expanduser()
+    return agentopt_home() / "copilot-sdk"
+
+
+def sessions_root() -> Path:
+    return agentopt_home() / "sessions"
+
+
+def make_session_dir(cwd: Path, session_id: str | None = None) -> Path:
+    """Create and initialize a new session directory under ~/.agentopt/sessions/."""
+    sid = session_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    root = sessions_root() / sid
+    (root / "log" / "outputs").mkdir(parents=True, exist_ok=True)
+    (root / ".state").mkdir(parents=True, exist_ok=True)
+    meta = {
+        "id": sid,
+        "cwd": str(cwd.resolve()),
+        "created_at": round(time.time(), 3),
+    }
+    (root / "session.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return root
+
+
+def find_latest_session(cwd: Path) -> Path | None:
+    """Return the most recent session directory whose cwd matches *cwd*."""
+    root = sessions_root()
+    if not root.exists():
+        return None
+    target = str(cwd.resolve())
+    matches: list[tuple[float, Path]] = []
+    for entry in root.iterdir():
+        if not entry.is_dir():
+            continue
+        meta_path = entry / "session.json"
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if meta.get("cwd") == target:
+            matches.append((float(meta.get("created_at") or entry.stat().st_mtime), entry))
+    if not matches:
+        return None
+    matches.sort(key=lambda pair: pair[0], reverse=True)
+    return matches[0][1]
+
+
+def resolve_session_dir(session_id: str) -> Path:
+    """Locate an existing session by full ID, prefix, or path."""
+    direct = Path(session_id).expanduser()
+    if direct.is_dir() and (direct / "session.json").exists():
+        return direct
+    root = sessions_root()
+    exact = root / session_id
+    if exact.is_dir():
+        return exact
+    if root.exists():
+        candidates = sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith(session_id))
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            names = ", ".join(p.name for p in candidates[:5])
+            raise ValueError(f"Ambiguous session prefix {session_id!r}: matches {names}")
+    raise FileNotFoundError(f"Session not found: {session_id}")
+
+
+@dataclass
+class RuntimeConfig:
+    """Settings for a Freehand-on-Copilot-SDK run."""
+
+    model: str = field(default_factory=lambda: os.environ.get("AGENTOPT_MODEL", "auto"))
+    workdir: Path = field(default_factory=Path.cwd)
+    bash_timeout_s: int = 120
+    tool_output_max_chars: int = 40_000
+    permission_mode: str = "interactive"
+    reasoning_effort: str | None = None
+    copilot_home: Path | None = None
+    max_reloads: int = 100
+    fetch_managed_settings: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "workdir": str(self.workdir.resolve()),
+            "bash_timeout_s": self.bash_timeout_s,
+            "tool_output_max_chars": self.tool_output_max_chars,
+            "permission_mode": self.permission_mode,
+            "reasoning_effort": self.reasoning_effort,
+            "fetch_managed_settings": self.fetch_managed_settings,
+        }

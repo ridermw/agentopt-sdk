@@ -1,0 +1,471 @@
+"""Core Copilot-SDK-native Freehand harness.
+
+Runs inside CopilotClient(mode="empty") with:
+  1. A minimal ~200-word runtime prompt (mode="replace", all ambient discovery off).
+  2. One custom bash tool with model-chosen timeout_s and middle-truncation.
+  3. Policy-compliant permissions.on_request + fetch_managed_settings=True.
+  4. Hybrid SDK loop: stays inside one continuous SDK session across normal turns,
+     and cleanly reloads via session.rpc.history.import_conversation whenever the
+     model edits transcript.json on disk.
+  5. Per-turn resource meter and structured JSONL trajectory logging.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from agentopt.bash import bash_tool_schema, current_user, run_bash, validate_bash_args
+from agentopt.config import RuntimeConfig, copilot_state_dir, make_session_dir
+from agentopt.meter import Meter
+from agentopt.permissions import PermissionPolicy
+from agentopt.trajectory import TrajectoryLogger
+from agentopt.transcript import IMAGE_PART_DOC, TranscriptError, TranscriptStore, items_to_sdk_events
+
+
+PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
+
+
+def render_system_prompt(transcript_path: Path, template_path: Path = PROMPT_TEMPLATE_PATH) -> str:
+    raw = template_path.read_text(encoding="utf-8")
+    return raw.replace("{transcript_path}", str(transcript_path)).replace("{image_part}", IMAGE_PART_DOC)
+
+
+@dataclass
+class RunResult:
+    session_dir: Path
+    reply: str
+    meter: dict[str, Any]
+    reloads: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+Observer = Callable[[str, dict[str, Any]], Any]
+
+
+class AgentOptHarness:
+    """Freehand-style coding agent running natively inside the GitHub Copilot SDK."""
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        *,
+        session_dir: Path | None = None,
+        observer: Observer | None = None,
+        permission_policy: PermissionPolicy | None = None,
+        skill_provider: Any | None = None,
+        client_factory: Callable[[Path], Any] | None = None,
+    ) -> None:
+        self.config = config
+        self.session_dir = session_dir or make_session_dir(config.workdir)
+        self.observer = observer
+        self.permission_policy = permission_policy or PermissionPolicy(mode=config.permission_mode)
+        self.skill_provider = skill_provider
+        self._client_factory = client_factory or self._default_client_factory
+
+        self.transcript = TranscriptStore(self.session_dir)
+        self.transcript.load_existing()
+        self.meter = Meter()
+        self.trajectory = TrajectoryLogger(self.session_dir)
+        self.prompt = render_system_prompt(self.transcript.path)
+        self._tool_call_seq = 0
+        self._client: Any | None = None
+        self._session: Any | None = None
+        self._active_state: _TurnState | None = None
+
+    @staticmethod
+    def _default_client_factory(state_dir: Path) -> Any:
+        from copilot import CopilotClient, RuntimeConnection
+
+        state_dir.mkdir(parents=True, exist_ok=True)
+        return CopilotClient(
+            mode="empty",
+            runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
+        )
+
+    def _emit(self, kind: str, **data: Any) -> None:
+        if self.observer is not None:
+            with contextlib.suppress(Exception):
+                self.observer(kind, data)
+
+    async def start(self) -> None:
+        if self._client is not None:
+            return
+        state_dir = copilot_state_dir(self.config.copilot_home)
+        self._client = self._client_factory(state_dir)
+        await self._client.start()
+        self.trajectory.record(
+            "session_start",
+            session_dir=str(self.session_dir),
+            config=self.config.to_dict(),
+        )
+
+    async def close(self) -> None:
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                await self._session.disconnect()
+            with contextlib.suppress(Exception):
+                if self._client is not None:
+                    await self._client.delete_session(self._session.session_id)
+            self._session = None
+        if self._client is not None:
+            with contextlib.suppress(Exception):
+                await self._client.stop()
+            self._client = None
+
+    async def __aenter__(self) -> "AgentOptHarness":
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.close()
+
+    def _build_bash_tool(self) -> Any:
+        from copilot.tools import Tool, ToolResult
+
+        schema = bash_tool_schema(user=current_user(), workdir=self.config.workdir)
+
+        async def handler(invocation: Any) -> Any:
+            state = self._active_state
+            raw_args = invocation.arguments if hasattr(invocation, "arguments") else invocation.get("arguments")
+            call_id = str(
+                getattr(invocation, "tool_call_id", "") or f"call-{self._tool_call_seq + 1}"
+            )
+            validated = validate_bash_args(raw_args, default_timeout_s=self.config.bash_timeout_s)
+            if isinstance(validated, str):
+                self.trajectory.record("tool_error", tool="bash", error=validated)
+                return ToolResult(
+                    text_result_for_llm=validated,
+                    result_type="failure",
+                    skip_large_output_processing=True,
+                )
+
+            command, description, timeout_s = validated
+            self._tool_call_seq += 1
+            self.meter.tool_calls += 1
+            output_file = self.session_dir / "log" / "outputs" / f"t{self.meter.turns:03d}_c{self._tool_call_seq}.txt"
+            self._emit("tool_start", tool="bash", command=command, description=description, timeout_s=timeout_s)
+
+            # Ensure transcript.json exists and reflects everything up to this tool call before bash runs.
+            if state is not None:
+                state.flush_pending_assistant_to_transcript()
+            self.transcript.save(mark_good=True)
+
+            execution = await run_bash(
+                command,
+                workdir=self.config.workdir,
+                timeout_s=timeout_s,
+                max_chars=self.config.tool_output_max_chars,
+                output_file=output_file,
+                description=description,
+            )
+            self.trajectory.record(
+                "tool_call",
+                tool="bash",
+                call_id=call_id,
+                command=command,
+                description=description,
+                timeout_s=timeout_s,
+                exit_code=execution.exit_code,
+                timed_out=execution.timed_out,
+                elapsed_s=execution.elapsed_s,
+                output_chars=len(execution.raw_output),
+                output_file=str(execution.output_file) if execution.output_file else None,
+            )
+            self._emit(
+                "tool_done",
+                tool="bash",
+                description=description,
+                exit_code=execution.exit_code,
+                timed_out=execution.timed_out,
+                elapsed_s=execution.elapsed_s,
+            )
+
+            meter_line = self.meter.format_line()
+            result_text = f"{execution.llm_output}\n{meter_line}"
+            self.transcript.append_tool_result(call_id, result_text, success=not execution.timed_out)
+
+            edit = self.transcript.detect_and_adopt_edit()
+            if edit.edited:
+                if edit.valid:
+                    self.meter.transcript_edits += 1
+                    note = (
+                        f"[harness] loaded your edited transcript.json "
+                        f"({edit.items_before} -> {edit.items_after} items"
+                        f"{f'; kept {edit.tail_kept} current-turn items' if edit.tail_kept else ''})."
+                    )
+                    self.trajectory.record(
+                        "transcript_edit",
+                        valid=True,
+                        items_before=edit.items_before,
+                        items_after=edit.items_after,
+                        tail_kept=edit.tail_kept,
+                    )
+                    self._emit(
+                        "transcript_edit",
+                        valid=True,
+                        items_before=edit.items_before,
+                        items_after=edit.items_after,
+                    )
+                    self.transcript.save(mark_good=False)
+                    if state is not None:
+                        state.reload_note = f"{note}\n{meter_line}"
+                        state.reload_requested = True
+                else:
+                    err_note = (
+                        f"[harness] transcript.json was edited but could not be loaded ({edit.error}); "
+                        "keeping the previous transcript."
+                    )
+                    self.trajectory.record("transcript_edit", valid=False, error=edit.error)
+                    self._emit("transcript_edit", valid=False, error=edit.error)
+                    result_text = f"{result_text}\n{err_note}"
+                    self.transcript.items[-1]["content"] = result_text
+                    self.transcript.save(mark_good=True)
+            else:
+                self.transcript.save(mark_good=True)
+
+            result_type = "timeout" if execution.timed_out else "success"
+            return ToolResult(
+                text_result_for_llm=result_text,
+                result_type=result_type,
+                skip_large_output_processing=True,
+            )
+
+        return Tool(
+            name=schema["name"],
+            description=schema["description"],
+            parameters=schema["parameters"],
+            handler=handler,
+            defer="never",
+            overrides_built_in_tool=True,
+        )
+
+    async def _create_sdk_session(self, *, import_items: list[dict[str, Any]] | None = None) -> Any:
+        assert self._client is not None
+        bash_tool = self._build_bash_tool()
+        skills_cfg: dict[str, Any] = (
+            {"enabled": True, "provider": self.skill_provider}
+            if self.skill_provider is not None
+            else {"enabled": False}
+        )
+        params: dict[str, Any] = {
+            "model": self.config.model,
+            "system_message": {"mode": "replace", "content": self.prompt},
+            "tools": {"definitions": [bash_tool], "available_tools": ["custom:bash"]},
+            "permissions": {"on_request": self.permission_policy},
+            "enable_config_discovery": False,
+            "instructions": {"skip_custom_instructions": True},
+            "hooks": {"enable_repository_hooks": False, "enable_host_hooks": False},
+            "state": {
+                "infinite_sessions": {"enabled": False},
+                "memory": {"enabled": False},
+                "enable_cross_session_store": False,
+                "skip_embedding_retrieval": True,
+            },
+            "skills": skills_cfg,
+            "github": {"fetch_managed_settings": self.config.fetch_managed_settings},
+            "events": {"streaming": True},
+        }
+        if self.config.reasoning_effort:
+            params["inference"] = {"reasoning_effort": self.config.reasoning_effort}
+
+        session = await self._client.create_session(**params)
+        if import_items:
+            await self._import_transcript(session, import_items)
+        return session
+
+    async def _import_transcript(self, session: Any, items: list[dict[str, Any]]) -> None:
+        import copilot.rpc as sdk
+
+        events = items_to_sdk_events(items)
+        req = sdk.SessionHistoryImportConversationRequest.from_dict({"events": events})
+        await session.rpc.history.import_conversation(req)
+
+    async def _destroy_session(self) -> None:
+        if self._session is None:
+            return
+        old = self._session
+        self._session = None
+        with contextlib.suppress(Exception):
+            await old.disconnect()
+        with contextlib.suppress(Exception):
+            if self._client is not None:
+                await self._client.delete_session(old.session_id)
+
+    async def run(self, user_prompt: str) -> RunResult:
+        """Run one user prompt through the native Copilot SDK agent loop."""
+        await self.start()
+        reloads = 0
+        errors: list[str] = []
+
+        # Adopt any external/manual edit made between user prompts.
+        pre_edit = self.transcript.detect_and_adopt_edit()
+        prior_items = list(self.transcript.items)
+        need_import = bool(prior_items) and (self._session is None or pre_edit.edited)
+        if pre_edit.edited and not pre_edit.valid:
+            errors.append(f"Ignored invalid pre-turn transcript.json edit: {pre_edit.error}")
+
+        self.transcript.append_user(user_prompt)
+        self.transcript.save(mark_good=not self.transcript.edited_pending)
+        self.trajectory.record("user", text=user_prompt)
+
+        pending_prompt = user_prompt
+        items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
+        final_reply = ""
+
+        while True:
+            state = _TurnState(self)
+            self._active_state = state
+            if self._session is None or items_to_import is not None:
+                await self._destroy_session()
+                try:
+                    self._session = await self._create_sdk_session(import_items=items_to_import)
+                except Exception as exc:
+                    if self.transcript.edited_pending and self.transcript.rollback_last_good():
+                        errors.append(f"Edited transcript rejected by SDK ({exc}); rolled back to last good state.")
+                        self.trajectory.record("transcript_rollback", error=str(exc))
+                        self._emit("transcript_rollback", error=str(exc))
+                        self._session = await self._create_sdk_session(import_items=list(self.transcript.items))
+                        pending_prompt = (
+                            f"[harness] Your edited transcript.json was rejected ({exc}); "
+                            "restored the previous transcript. Please continue."
+                        )
+                    else:
+                        raise
+                items_to_import = None
+
+            unsubscribe = self._session.on(state.on_event)
+            try:
+                res = await self._session.send_and_wait(pending_prompt)
+            finally:
+                unsubscribe()
+
+            state.flush_pending_assistant_to_transcript()
+            if state.errors:
+                errors.extend(state.errors)
+
+            if state.reload_requested:
+                reloads += 1
+                if reloads > self.config.max_reloads:
+                    errors.append(f"Exceeded max transcript reloads ({self.config.max_reloads}).")
+                    break
+                # Next loop creates a fresh SDK session importing the edited transcript.json,
+                # then sends the harness reload note as the continuation trigger.
+                items_to_import = list(self.transcript.items)
+                pending_prompt = state.reload_note or "[harness] loaded your edited transcript.json. Continue."
+                self.transcript.append_user(pending_prompt)
+                continue
+
+            if self.transcript.edited_pending:
+                self.transcript.mark_edit_accepted()
+            else:
+                self.transcript.save(mark_good=True)
+
+            if state.final_text:
+                final_reply = state.final_text
+            elif res is not None and hasattr(res, "data") and getattr(res.data, "content", None):
+                final_reply = str(res.data.content)
+            break
+
+        self._active_state = None
+        self.trajectory.record("run_complete", reply_chars=len(final_reply), meter=self.meter.to_dict(), reloads=reloads)
+        return RunResult(
+            session_dir=self.session_dir,
+            reply=final_reply,
+            meter=self.meter.to_dict(),
+            reloads=reloads,
+            errors=errors,
+        )
+
+
+class _TurnState:
+    """Per-send_and_wait event state bridging SDK callbacks to the harness."""
+
+    def __init__(self, harness: AgentOptHarness) -> None:
+        self.harness = harness
+        self.reload_requested = False
+        self.reload_note = ""
+        self.final_text = ""
+        self.errors: list[str] = []
+        self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None
+        self._abort_scheduled = False
+
+    def flush_pending_assistant_to_transcript(self) -> None:
+        if self._pending_assistant is None:
+            return
+        text, tool_calls = self._pending_assistant
+        self._pending_assistant = None
+        self.harness.transcript.append_assistant(text, tool_calls or None)
+
+    def on_event(self, event: Any) -> None:
+        ev = event if isinstance(event, dict) else event.to_dict()
+        kind = ev.get("type")
+        data = ev.get("data") or {}
+        if ev.get("agentId") or data.get("agentId"):
+            return
+
+        if kind == "assistant.message_delta":
+            delta = str(data.get("deltaContent") or "")
+            if delta:
+                self.harness._emit("text_delta", delta=delta)
+        elif kind == "assistant.reasoning_delta":
+            delta = str(data.get("deltaContent") or "")
+            if delta:
+                self.harness._emit("reasoning_delta", delta=delta)
+        elif kind == "assistant.usage":
+            self.harness.meter.record_usage(data)
+            self.harness.trajectory.record(
+                "usage",
+                model=data.get("responseModel") or data.get("model"),
+                input_tokens=data.get("inputTokens") or 0,
+                output_tokens=data.get("outputTokens") or 0,
+                cache_read_tokens=data.get("cacheReadTokens") or 0,
+                cache_write_tokens=data.get("cacheWriteTokens") or 0,
+                max_prompt_tokens=data.get("maxPromptTokens") or 0,
+                finish_reason=data.get("finishReason"),
+            )
+            self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())
+        elif kind == "assistant.message":
+            content = str(data.get("content") or "")
+            raw_calls = data.get("toolRequests") or []
+            tool_calls = [
+                {
+                    "id": str(c.get("toolCallId") or ""),
+                    "type": "function",
+                    "function": {
+                        "name": str(c.get("name") or ""),
+                        "arguments": json.dumps(c.get("arguments") or {}),
+                    },
+                }
+                for c in raw_calls
+            ]
+            self._pending_assistant = (content, tool_calls)
+            if not tool_calls and content:
+                self.final_text = content
+            self.harness.trajectory.record(
+                "assistant",
+                text=content,
+                tool_calls=[c["function"]["name"] for c in tool_calls],
+            )
+        elif kind == "tool.execution_complete":
+            if self.reload_requested and not self._abort_scheduled and self.harness._session is not None:
+                self._abort_scheduled = True
+                # Abort the current SDK session after the tool completes so the outer loop
+                # can reload the edited transcript.json before the next LLM call.
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self.harness._session.abort())
+                except RuntimeError:
+                    pass
+        elif kind == "session.error":
+            # Ignore abort errors triggered intentionally by our own transcript-reload handoff.
+            if self.reload_requested:
+                return
+            msg = str(data.get("message") or data.get("errorType") or "Unknown SDK session error")
+            self.errors.append(msg)
+            self.harness.trajectory.record("error", message=msg, error_type=data.get("errorType"))
+            self.harness._emit("error", message=msg)
