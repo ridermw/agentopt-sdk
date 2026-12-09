@@ -7,7 +7,9 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,7 +56,7 @@ def validate_profile_name(name: str) -> str:
         raise ValueError(
             f"Invalid profile name {name!r}: must be 1-64 characters using only A-Z, a-z, 0-9, '-', or '_'."
         )
-    return name
+    return name.lower()
 
 
 def ensure_secure_dir(path: Path) -> Path:
@@ -120,7 +122,7 @@ def load_profiles_store() -> dict[str, Any]:
         if not isinstance(k, str) or not isinstance(v, dict):
             continue
         try:
-            validate_profile_name(k)
+            k = validate_profile_name(k)
         except ValueError:
             continue
         clean_profiles[k] = {
@@ -133,7 +135,7 @@ def load_profiles_store() -> dict[str, Any]:
         active = None
     else:
         try:
-            validate_profile_name(active)
+            active = validate_profile_name(active)
         except ValueError:
             active = None
         if active not in clean_profiles:
@@ -149,10 +151,14 @@ def save_profiles_store(store: dict[str, Any]) -> Path:
         "active": store.get("active"),
         "profiles": store.get("profiles") or {},
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            path.chmod(0o600)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".profiles-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+            stream.write("\n")
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
     return path
 
 
@@ -199,6 +205,24 @@ def get_active_profile() -> ProfileEntry | None:
     return _entry_from_store(active, meta, active)
 
 
+@contextlib.contextmanager
+def _store_lock() -> Iterator[None]:
+    """Serialize registry mutations using a stable lock file (released on close)."""
+    path = profiles_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def save_profile(
     name: str,
     *,
@@ -215,60 +239,63 @@ def save_profile(
 
     valid = validate_profile_name(name)
     normalized_host = normalize_github_host(host)
-    sdir = profile_state_dir(valid, create=True)
-    store = load_profiles_store()
-    existing = store["profiles"].get(valid)
-    created_at = float(existing["created_at"]) if existing and existing.get("created_at") else round(time.time(), 3)
-    saved_login = str(login) if login else str((existing or {}).get("login") or "")
-    store["profiles"][valid] = {
-        "host": normalized_host,
-        "login": saved_login,
-        "created_at": created_at,
-    }
-    if set_active is True or (set_active is None and not store.get("active")):
-        store["active"] = valid
-    elif set_active is False and store.get("active") == valid:
-        store["active"] = None
-    save_profiles_store(store)
-    return ProfileEntry(
-        name=valid,
-        host=normalized_host,
-        login=saved_login,
-        created_at=created_at,
-        state_dir=sdir,
-        active=(store.get("active") == valid),
-    )
+    with _store_lock():
+        sdir = profile_state_dir(valid, create=True)
+        store = load_profiles_store()
+        existing = store["profiles"].get(valid)
+        created_at = float(existing["created_at"]) if existing and existing.get("created_at") else round(time.time(), 3)
+        saved_login = str(login) if login else str((existing or {}).get("login") or "")
+        store["profiles"][valid] = {
+            "host": normalized_host,
+            "login": saved_login,
+            "created_at": created_at,
+        }
+        if set_active is True or (set_active is None and not store.get("active")):
+            store["active"] = valid
+        elif set_active is False and store.get("active") == valid:
+            store["active"] = None
+        save_profiles_store(store)
+        return ProfileEntry(
+            name=valid,
+            host=normalized_host,
+            login=saved_login,
+            created_at=created_at,
+            state_dir=sdir,
+            active=(store.get("active") == valid),
+        )
 
 
 def use_profile(name: str) -> ProfileEntry:
     """Switch the active default profile in profiles.json to *name*."""
     valid = validate_profile_name(name)
-    store = load_profiles_store()
-    if valid not in store["profiles"]:
-        raise ProfileNotFoundError(f"Profile {valid!r} not found. Run 'agentopt accounts list' to see saved profiles.")
-    store["active"] = valid
-    save_profiles_store(store)
-    profile_state_dir(valid, create=True)
-    return _entry_from_store(valid, store["profiles"][valid], valid)
+    with _store_lock():
+        store = load_profiles_store()
+        if valid not in store["profiles"]:
+            raise ProfileNotFoundError(f"Profile {valid!r} not found. Run 'agentopt accounts list' to see saved profiles.")
+        store["active"] = valid
+        save_profiles_store(store)
+        profile_state_dir(valid, create=True)
+        return _entry_from_store(valid, store["profiles"][valid], valid)
 
 
 def remove_profile(name: str, *, purge: bool = False) -> ProfileEntry:
     """Remove *name* from profiles.json (and delete its state dir when *purge* is True)."""
     valid = validate_profile_name(name)
-    store = load_profiles_store()
-    meta = store["profiles"].get(valid)
-    if meta is None:
-        raise ProfileNotFoundError(f"Profile {valid!r} not found.")
-    entry = _entry_from_store(valid, meta, store.get("active"))
-    del store["profiles"][valid]
-    if store.get("active") == valid:
-        store["active"] = None
-    save_profiles_store(store)
-    if purge:
-        pdir = profile_dir(valid)
-        if pdir.exists():
-            shutil.rmtree(pdir)
-    return entry
+    with _store_lock():
+        store = load_profiles_store()
+        meta = store["profiles"].get(valid)
+        if meta is None:
+            raise ProfileNotFoundError(f"Profile {valid!r} not found.")
+        entry = _entry_from_store(valid, meta, store.get("active"))
+        del store["profiles"][valid]
+        if store.get("active") == valid:
+            store["active"] = None
+        save_profiles_store(store)
+        if purge:
+            pdir = profile_dir(valid)
+            if pdir.exists():
+                shutil.rmtree(pdir)
+        return entry
 
 
 def resolve_effective_profile(

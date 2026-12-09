@@ -107,6 +107,8 @@ agentopt --profile personal -p "summarize recent commits"
 AGENTOPT_PROFILE=work agentopt check
 ```
 
+Profile names are case-insensitive and stored in lowercase.
+
 If an enterprise or multi-account OAuth flow returns multiple eligible accounts, `agentopt login` prompts interactively to pick which account to activate. When `--host` is omitted on `agentopt login`, host resolution follows `--host` > `AGENTOPT_GITHUB_HOST` > saved profile host > `GH_HOST` > `https://github.com`. Copilot state directory resolution follows `--copilot-home` > `--profile` > `AGENTOPT_COPILOT_HOME` > `AGENTOPT_PROFILE` > active profile in `~/.agentopt/profiles.json` > `~/.agentopt/copilot-sdk`.
 
 ### CLI Overview

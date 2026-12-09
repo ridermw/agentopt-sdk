@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from copilot.rpc import ServerRpc
+from copilot.rpc import PermissionDecisionReject, ServerRpc
 
 from agentopt import auth, cli, config, profiles
 from agentopt.auth import (
@@ -69,6 +72,10 @@ def _mock_copilot_client(
     client = MagicMock()
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=False)
+    session = SimpleNamespace(rpc=SimpleNamespace(accounts=SimpleNamespace(switch_active=AsyncMock())),
+                              disconnect=AsyncMock(), session_id="login-test")
+    client.create_session = AsyncMock(return_value=session)
+    client.delete_session = AsyncMock()
     client._started_client = AsyncMock(return_value="conn")
     client.get_auth_status = AsyncMock(
         return_value=SimpleNamespace(is_authenticated=authenticated, login=login, host=host)
@@ -100,9 +107,9 @@ def _mock_copilot_client(
 )
 def test_validate_profile_name_accepts_safe_names(valid_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
-    assert validate_profile_name(valid_name) == valid_name
+    assert validate_profile_name(valid_name) == valid_name.lower()
     pdir = profile_dir(valid_name)
-    assert pdir == tmp_path / "profiles" / valid_name
+    assert pdir == tmp_path / "profiles" / valid_name.lower()
 
 
 @pytest.mark.parametrize(
@@ -301,7 +308,7 @@ async def test_login_copilot_ghe_query_uri_and_needs_account_selection(
     monkeypatch.delenv("AGENTOPT_GITHUB_HOST", raising=False)
     monkeypatch.delenv("GH_HOST", raising=False)
 
-    _, api, seen_dirs = _mock_copilot_client(monkeypatch, login="fallback_user")
+    client, api, seen_dirs = _mock_copilot_client(monkeypatch, login="user_emu")
     api._begin.return_value = SimpleNamespace(
         flow_id="flow-emu-1",
         step=_step(
@@ -345,6 +352,12 @@ async def test_login_copilot_ghe_query_uri_and_needs_account_selection(
     assert seen_dirs == [profile_state_dir("emu")]
     api._cancel.assert_not_awaited()
 
+    options = client.create_session.await_args.kwargs
+    assert set(options) == {"permissions"}
+    assert isinstance(options["permissions"]["on_request"](None, None), PermissionDecisionReject)
+    switch = client.create_session.return_value.rpc.accounts.switch_active
+    assert switch.await_args.args[0].account_id == "acc-2"
+    client.delete_session.assert_awaited_once_with("login-test")
     saved = get_profile("emu")
     assert saved is not None
     assert saved.active is True
@@ -608,3 +621,68 @@ def test_cli_parser_accepts_profile_on_all_copilot_commands(argv: list[str]) -> 
     assert ns.profile == "work"
     if "--skill" in argv:
         assert ns.skill == Path("SKILL.md")
+
+
+@pytest.mark.parametrize("failure", ["session", "switch", "unauthenticated", "wrong-login", "wrong-host"])
+async def test_account_activation_failure_does_not_register_profile(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
+    client, api, _ = _mock_copilot_client(
+        monkeypatch, authenticated=failure != "unauthenticated",
+        login="other" if failure == "wrong-login" else "octocat",
+        host="other.example" if failure == "wrong-host" else "github.com",
+    )
+    if failure == "session":
+        client.create_session.side_effect = RuntimeError("session failed")
+    elif failure == "switch":
+        client.create_session.return_value.rpc.accounts.switch_active.side_effect = RuntimeError("switch failed")
+    api._begin.return_value = SimpleNamespace(step=_step(
+        "completed", status="needs-account-selection",
+        accounts=[{"accountId": "a", "login": "octocat", "host": "github.com"}],
+    ))
+    with pytest.raises(RuntimeError, match="failed|not the authenticated account"):
+        await login_copilot(profile="work", open_browser=False)
+    assert get_profile("work") is None
+
+
+async def test_explicit_login_home_leaves_profile_untouched(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
+    monkeypatch.delenv("AGENTOPT_GITHUB_HOST", raising=False)
+    monkeypatch.delenv("GH_HOST", raising=False)
+    old = save_profile("work", host="work.example", login="original")
+    _, api, dirs = _mock_copilot_client(monkeypatch)
+    api._begin.return_value = SimpleNamespace(step=_step("completed", status="completed"))
+    await login_copilot(state_dir=tmp_path / "explicit", profile="work", set_default=True)
+    assert dirs == [tmp_path / "explicit"]
+    assert api._begin.await_args.args[0].host == "https://github.com"
+    assert get_profile("work") == old
+
+
+def test_case_variants_share_one_registry_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
+    original = save_profile("WORK")
+    assert save_profile("Work").state_dir == original.state_dir
+    assert [p.name for p in list_profiles()] == ["work"]
+    assert use_profile("wOrK").active
+    remove_profile("WORK", purge=True)
+    assert list_profiles() == [] and not original.state_dir.exists()
+
+
+def test_concurrent_writers_preserve_each_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
+    load = profiles.load_profiles_store
+
+    def slow_load():
+        snapshot = load()
+        time.sleep(0.03)  # Widen the read-modify-write window for competing writers.
+        return snapshot
+
+    monkeypatch.setattr(profiles, "load_profiles_store", slow_load)
+    start = threading.Barrier(4)
+
+    def writer(i):
+        start.wait(timeout=5)
+        save_profile(f"p{i}")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(writer, range(4)))
+    assert sorted(p.name for p in list_profiles()) == ["p0", "p1", "p2", "p3"]

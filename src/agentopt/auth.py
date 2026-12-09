@@ -174,7 +174,7 @@ def resolve_login_target(
     """Determine (state_dir, target_profile_name, normalized_host) for a login flow."""
     has_home_override = state_dir is not None or bool(os.environ.get("AGENTOPT_COPILOT_HOME"))
     target_profile: str | None = None
-    if profile:
+    if state_dir is None and profile:
         target_profile = validate_profile_name(profile)
     elif not has_home_override:
         env_profile = os.environ.get(PROFILE_ENV)
@@ -318,30 +318,21 @@ async def logout_copilot(state_dir: Path | None = None, *, profile: str | None =
         return AuthStatus(authenticated=bool(info.is_authenticated), login=str(info.login or ""))
 
 
-async def _try_switch_active_account(client: Any, account_id: str) -> None:
-    """Best-effort switch of the active account in a live CopilotClient runtime."""
-    if not account_id or not type(client).__module__.startswith("copilot"):
-        return
-    create_session = getattr(client, "create_session", None)
-    if not inspect.iscoroutinefunction(create_session):
-        return
-    import copilot.rpc as sdk
-    from copilot.types import PermissionRequestResult
+async def _switch_active_account(client: Any, account_id: str) -> None:
+    from copilot.rpc import AccountsSwitchActiveRequest, PermissionDecisionReject
 
-    session = None
+    if not account_id:
+        raise RuntimeError("Selected Copilot account has no account ID.")
+    session = await client.create_session(
+        permissions={"on_request": lambda *_: PermissionDecisionReject(feedback="Login requires no tools.")},
+    )
     try:
-        session = await create_session(
-            on_permission_request=lambda *_: PermissionRequestResult(kind="denied-by-rules"),
-        )
-        await session.rpc.accounts.switch_active(sdk.AccountsSwitchActiveRequest(account_id=account_id))
-    except Exception:
-        pass
+        await session.rpc.accounts.switch_active(AccountsSwitchActiveRequest(account_id=account_id))
     finally:
-        if session is not None:
-            with contextlib.suppress(Exception):
-                await session.disconnect()
-            with contextlib.suppress(Exception):
-                await client.delete_session(session.session_id)
+        with contextlib.suppress(Exception):
+            await session.disconnect()
+        with contextlib.suppress(Exception):
+            await client.delete_session(session.session_id)
 
 
 async def login_copilot(
@@ -385,6 +376,8 @@ async def login_copilot(
                 if kind == "completed" and outcome == "completed":
                     flow = None
                     info = await client.get_auth_status()
+                    if not info.is_authenticated:
+                        raise RuntimeError("Copilot sign-in completed without an authenticated account.")
                     login = str(getattr(info, "login", "") or res_data.get("login") or "")
                     raw_host = str(res_data.get("host") or getattr(info, "host", "") or normalized_host)
                     try:
@@ -399,7 +392,7 @@ async def login_copilot(
                             set_active=True if set_default else None,
                         )
                     return AuthStatus(
-                        authenticated=bool(getattr(info, "is_authenticated", False)) or bool(login),
+                        authenticated=True,
                         login=login,
                         host=resolved_host,
                     )
@@ -427,14 +420,14 @@ async def login_copilot(
                         raise RuntimeError(
                             f"Multiple Copilot accounts matched ({summary}); run interactively or pass on_select_account."
                         )
-                    await _try_switch_active_account(client, chosen.account_id)
+                    await _switch_active_account(client, chosen.account_id)
                     info = await client.get_auth_status()
-                    login = chosen.login or str(getattr(info, "login", "") or "")
-                    resolved_host = chosen.host or normalized_host
-                    try:
-                        resolved_host = normalize_github_host(resolved_host)
-                    except ValueError:
-                        resolved_host = normalized_host
+                    login = str(info.login or "")
+                    resolved_host = normalize_github_host(getattr(info, "host", None) or chosen.host or normalized_host)
+                    if (not info.is_authenticated or not login
+                            or (chosen.login and login.casefold() != chosen.login.casefold())
+                            or (chosen.host and resolved_host != chosen.host)):
+                        raise RuntimeError("Selected Copilot account is not the authenticated account.")
                     if target_profile is not None:
                         save_profile(
                             target_profile,
