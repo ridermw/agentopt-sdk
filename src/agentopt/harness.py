@@ -712,6 +712,7 @@ class _TurnState:
                 cache_write_tokens=data.get("cacheWriteTokens") or 0,
                 max_prompt_tokens=data.get("maxPromptTokens") or 0,
                 finish_reason=data.get("finishReason"),
+                **({"cost": data.get("cost")} if data.get("cost") is not None else {}),
             )
             self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())
         elif kind == "assistant.message":

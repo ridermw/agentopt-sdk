@@ -22,6 +22,8 @@ class Meter:
     max_prompt_tokens: int = 0
     last_model: str = ""
     transcript_edits: int = 0
+    premium_cost: float = 0.0
+    total_nano_aiu: float = 0.0
 
     def record_usage(self, data: dict[str, Any]) -> None:
         """Update counters from a Copilot SDK assistant.usage event payload."""
@@ -33,6 +35,8 @@ class Meter:
         max_prompt = int(data.get("maxPromptTokens") or 0)
         model = str(data.get("responseModel") or data.get("model") or "")
 
+        self.premium_cost += float(data.get("cost") or 0)
+        self.total_nano_aiu += float((data.get("copilotUsage") or {}).get("totalNanoAiu") or 0)
         self.input_tokens += inp
         self.output_tokens += out
         self.cache_read_tokens += cache_read
@@ -70,12 +74,16 @@ class Meter:
         ]
         if self.last_model:
             parts.append(f"model {self.last_model}")
+        if self.premium_cost > 0:
+            parts.append(f"cost={self.premium_cost:g}x")
         return "[meter] " + " | ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "turns": self.turns,
             "tool_calls": self.tool_calls,
+            "premium_cost": self.premium_cost,
+            "total_nano_aiu": self.total_nano_aiu,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,

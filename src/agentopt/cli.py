@@ -18,8 +18,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from agentopt import __version__
-from agentopt.auth import get_auth_status, list_models, login_copilot, logout_copilot
-from agentopt.auth import ModelEntry
+from agentopt.auth import ModelEntry, detect_auth_source, get_auth_status, get_quota, list_models, login_copilot, logout_copilot
 from agentopt.config import (
     RuntimeConfig,
     SessionInfo,
@@ -144,6 +143,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Sign in to GitHub Copilot using device-code OAuth.")
     p_login.add_argument("--allow-plaintext", action="store_true", help="Consent in advance to storing the sign-in file.")
+    p_login.add_argument("--host", help="GitHub host (default: AGENTOPT_GITHUB_HOST or https://github.com).")
     p_login.add_argument("--no-browser", action="store_true", help="Print the verification URL without opening a browser.")
     p_login.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
 
@@ -152,6 +152,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_models = sub.add_parser("models", help="List models available on your GitHub Copilot subscription.")
     p_models.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_quota = sub.add_parser("quota", help="Show current GitHub Copilot quota usage.")
+    p_quota.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Print raw quota JSON.")
+    p_quota.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
 
     p_check = sub.add_parser("check", help="Run a live end-to-end check (auth, models, bash tool, meter).")
     p_check.add_argument("--model", default="auto", help="Model ID to test (default: auto).")
@@ -361,6 +365,7 @@ async def _cmd_login(args: argparse.Namespace) -> int:
 
     status = await login_copilot(
         state_dir=state_dir,
+        host=args.host,
         allow_plaintext=allow,
         open_browser=not args.no_browser,
         on_device_code=show_code,
@@ -383,6 +388,22 @@ async def _cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_quota(args: argparse.Namespace) -> int:
+    snapshots = await get_quota(copilot_state_dir(args.copilot_home))
+    if args.as_json:
+        print(json.dumps(snapshots, indent=2))
+    else:
+        table = Table("Quota", "Remaining %", "Used / Entitlement", "Reset Date")
+        for name, snapshot in sorted(snapshots.items()):
+            entitlement = "unlimited" if snapshot["isUnlimitedEntitlement"] else snapshot["entitlementRequests"]
+            table.add_row(
+                escape(name), f"{snapshot['remainingPercentage']:g}%",
+                f"{snapshot['usedRequests']} / {entitlement}", escape(snapshot.get("resetDate") or "-"),
+            )
+        Console().print(table)
+    return 0
+
+
 async def _cmd_check(args: argparse.Namespace) -> int:
     state_dir = copilot_state_dir(args.copilot_home)
     console = Console()
@@ -392,7 +413,7 @@ async def _cmd_check(args: argparse.Namespace) -> int:
     if not status.authenticated:
         console.print("[red]✗ auth:[/red] not signed in. Run `agentopt login` (or set AGENTOPT_COPILOT_HOME).")
         return 1
-    console.print(f"[green]✓ auth:[/green] signed in as {status.login}")
+    console.print(f"[green]✓ auth:[/green] signed in as {escape(status.login)} (via {escape(detect_auth_source(state_dir))})")
 
     models = await list_models(state_dir)
     sample = ", ".join(m.id for m in models[:6])
@@ -1159,6 +1180,8 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_logout(args))
         elif args.subcommand == "models":
             code = asyncio.run(_cmd_models(args))
+        elif args.subcommand == "quota":
+            code = asyncio.run(_cmd_quota(args))
         elif args.subcommand == "check":
             code = asyncio.run(_cmd_check(args))
         elif args.subcommand == "eval":

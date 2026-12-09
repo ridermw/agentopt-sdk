@@ -63,6 +63,7 @@ class SuiteReport:
     # Token-efficiency inputs (default 0 keeps older constructors and JSON readers working).
     cache_read_tokens: int = 0
     total_turns: int = 0
+    total_premium_cost: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +75,7 @@ class SuiteReport:
             "total_output_tokens": self.total_output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "total_turns": self.total_turns,
+            "total_premium_cost": self.total_premium_cost,
             "rollouts_k": self.rollouts_k,
             "outcomes": [o.to_dict() for o in self.outcomes],
         }
@@ -342,6 +344,7 @@ async def run_eval_suite(
         rollouts_k=rollouts_k,
         cache_read_tokens=cache_read,
         total_turns=total_turns,
+        total_premium_cost=sum((o.meter.get("premium_cost", 0.0) for o in outcomes), 0.0),
     )
 
 

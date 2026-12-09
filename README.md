@@ -88,6 +88,9 @@ agentopt -p "inspect this repo and summarize the test suite"
 agentopt -c                                      # resume last session in cwd
 ```
 
+For GitHub Enterprise, use `agentopt login --host example.ghe.com` or set
+`AGENTOPT_GITHUB_HOST` to make it the default login host. Otherwise, login uses `https://github.com`.
+
 ### CLI Overview
 
 | Command | Purpose |
@@ -95,6 +98,7 @@ agentopt -c                                      # resume last session in cwd
 | `agentopt` | Start an interactive REPL in the current directory |
 | `agentopt -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` for structured output) |
 | `agentopt login` / `logout` | Sign in or out using the isolated Copilot SDK runtime |
+| `agentopt quota [--json] [--copilot-home PATH]` | Show remaining quota, usage, entitlement, and reset dates |
 | `agentopt models` / `check` | List available Copilot models / run a live auth, shell, and meter check |
 | `agentopt mcp list\|tools\|call` | Call configured stdio or HTTP MCP servers from the shell (1-tool mode) |
 | `agentopt distill` | Distill local docs or source files into a `SKILL.md` under the SkillLens rubric |

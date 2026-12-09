@@ -90,6 +90,7 @@ class BenchCell:
     total_turns: int = 0
     rollouts_k: int = 1
     token_ratio_vs_baseline: float | None = None
+    total_premium_cost: float = 0.0
 
     @property
     def runs(self) -> int:
@@ -102,6 +103,10 @@ class BenchCell:
     @property
     def avg_tokens_per_task(self) -> float:
         return round(self.total_tokens / self.runs, 1) if self.runs else 0.0
+
+    @property
+    def avg_cost_per_task(self) -> float:
+        return self.total_premium_cost / self.runs if self.runs else 0.0
 
     @property
     def cache_hit_pct(self) -> float:
@@ -126,6 +131,8 @@ class BenchCell:
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "total_turns": self.total_turns,
+            "total_premium_cost": self.total_premium_cost,
+            "avg_cost_per_task": self.avg_cost_per_task,
             "avg_tokens_per_task": self.avg_tokens_per_task,
             "token_ratio_vs_baseline": self.token_ratio_vs_baseline,
             "cache_hit_pct": self.cache_hit_pct,
@@ -195,6 +202,7 @@ def compute_transfer_matrix(
                 delta_hard=d_hard,
                 delta_soft=d_soft,
                 negative_transfer=skill != BASELINE and d_hard < 0,
+                total_premium_cost=rep.total_premium_cost,
                 input_tokens=rep.total_input_tokens,
                 output_tokens=rep.total_output_tokens,
                 cache_read_tokens=getattr(rep, "cache_read_tokens", 0) or 0,
@@ -337,6 +345,9 @@ def render_efficiency_table(result: BenchResult) -> Any:
     table.add_column("vs baseline", justify="right")
     table.add_column("Cache %", justify="right")
     table.add_column("Turns/task", justify="right")
+    show_cost = any(c.avg_cost_per_task for c in result.cells)
+    if show_cost:
+        table.add_column("Cost/task", justify="right")
     for model in result.models:
         for skill in [BASELINE, *result.skills]:
             c = result.cell(model, skill)
@@ -351,5 +362,6 @@ def render_efficiency_table(result: BenchResult) -> Any:
                 ratio,
                 f"{c.cache_hit_pct:.1f}",
                 f"{c.avg_turns_per_task:.2f}",
+                *([f"{c.avg_cost_per_task:g}x"] if show_cost else []),
             )
     return table
