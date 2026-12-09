@@ -226,3 +226,19 @@ async def test_text_caller_switches_before_sending(sdk, monkeypatch):
     sdk.session.send_and_wait = send
     async with CopilotSdkTextCaller(client_factory=sdk.factory) as caller:
         assert await caller.complete("instructions", "task") == "ok"
+
+
+async def test_acp_forwards_explicit_account_override(monkeypatch):
+    from agentopt import acp as acp_mod
+
+    monkeypatch.setenv("AGENTOPT_ACCOUNT", "id-1")
+    captured = []
+
+    async def fake_serve(server):
+        captured.append(server.config.account)
+
+    monkeypatch.setattr(acp_mod, "serve_stdio", fake_serve)
+    parser = cli._build_parser()
+    for argv in (["--account", "id-2", "acp"], ["acp", "--account", "id-2"]):
+        assert await cli._cmd_acp(parser.parse_args(argv)) == 0
+    assert captured == ["id-2", "id-2"]

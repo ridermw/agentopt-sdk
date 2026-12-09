@@ -372,7 +372,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
 
-    for p in (parser, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
+    for p in (parser, p_acp, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
         p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
                        help="Copilot account ID, unique login, or host:login (default: AGENTOPT_ACCOUNT).")
 
@@ -946,7 +946,7 @@ def _wants_json(args: argparse.Namespace) -> bool:
 async def _cmd_acp(args: argparse.Namespace) -> int:
     from agentopt.acp import AcpServer, serve_stdio
 
-    cfg = RuntimeConfig(copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
+    cfg = RuntimeConfig(account=args.account, copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
                         reasoning_effort=args.effort, **_budget_kwargs(args))
     cfg.model = args.model or cfg.model
     cfg.shell = args.shell or cfg.shell
