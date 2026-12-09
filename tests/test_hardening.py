@@ -69,8 +69,12 @@ def _harness(cfg: RuntimeConfig, session_dir: Path, client: Any, **kw: Any) -> h
 @pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
 def test_state_dirs_are_private_on_posix(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    os.chmod(home, 0o710)  # Existing directory with an extra group permission.
+    # Simulate an existing directory with a group permission, inside pytest's private tmp_path.
+    old_mask = os.umask(0o027)
+    try:
+        home.mkdir(mode=0o710)
+    finally:
+        os.umask(old_mask)
     assert _mode(home) == 0o710
     assert agentopt_home() == home
     assert _mode(home) == 0o700
