@@ -204,6 +204,28 @@ class TranscriptStore:
             }
         )
 
+    def close_dangling_tool_calls(self, content: str) -> int:
+        """Append a failed tool result for every assistant tool call that has no result yet.
+
+        Used after a user interrupt so the transcript stays a valid tool-call sequence.
+        Returns the number of synthetic results appended.
+        """
+        answered = {str(it.get("tool_call_id")) for it in self.items if it.get("role") == "tool"}
+        added = 0
+        for idx in range(len(self.items) - 1, -1, -1):
+            item = self.items[idx]
+            if item.get("role") == "user":
+                break
+            if item.get("role") != "assistant":
+                continue
+            for call in item.get("tool_calls") or []:
+                cid = str(call.get("id") or "")
+                if cid and cid not in answered:
+                    self.append_tool_result(cid, content, success=False)
+                    answered.add(cid)
+                    added += 1
+        return added
+
     def detect_and_adopt_edit(self) -> EditCheck:
         """Check if transcript.json changed on disk; adopt valid edits while keeping in-turn tail."""
         if not self.path.exists():

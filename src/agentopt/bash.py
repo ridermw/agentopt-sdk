@@ -10,7 +10,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def current_user() -> str:
@@ -72,6 +72,7 @@ class BashExecution:
     raw_output: str
     llm_output: str
     output_file: Path | None
+    pid: int | None = None
 
 
 def validate_bash_args(args: Any, default_timeout_s: int = 120) -> tuple[str, str, int] | str:
@@ -106,8 +107,13 @@ def run_bash_sync(
     max_chars: int = 40_000,
     output_file: Path | None = None,
     description: str = "",
+    on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
 ) -> BashExecution:
-    """Execute a bash command synchronously with process-group timeout enforcement."""
+    """Execute a bash command synchronously with process-group timeout enforcement.
+
+    *on_process* (optional) receives the live Popen right after spawn so callers can
+    track and kill the process group on user cancellation.
+    """
     t0 = time.monotonic()
     proc = subprocess.Popen(
         ["bash", "-lc", command],
@@ -120,6 +126,8 @@ def run_bash_sync(
         errors="replace",
         start_new_session=True,
     )
+    if on_process is not None:
+        on_process(proc)
     timed_out = False
     try:
         stdout, _ = proc.communicate(timeout=timeout_s)
@@ -162,6 +170,7 @@ def run_bash_sync(
         raw_output=raw_output,
         llm_output=llm_output,
         output_file=saved_path,
+        pid=proc.pid,
     )
 
 
@@ -173,6 +182,7 @@ async def run_bash(
     max_chars: int = 40_000,
     output_file: Path | None = None,
     description: str = "",
+    on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
 ) -> BashExecution:
     """Async wrapper running bash in a worker thread so the SDK event loop stays responsive."""
     return await asyncio.to_thread(
@@ -183,4 +193,5 @@ async def run_bash(
         max_chars=max_chars,
         output_file=output_file,
         description=description,
+        on_process=on_process,
     )

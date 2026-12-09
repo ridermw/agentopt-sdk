@@ -49,13 +49,20 @@ async def list_models(state_dir: Path | None = None) -> list[ModelEntry]:
         info = await client.get_auth_status()
         if not info.is_authenticated:
             raise RuntimeError("Not signed in with GitHub Copilot. Run `agentopt login` first.")
-        models = await client.list_models()
-        result: list[ModelEntry] = []
-        for m in models:
-            supports = getattr(getattr(m, "capabilities", None), "supports", None)
-            reasoning = bool(getattr(supports, "reasoning_effort", False)) if supports is not None else False
-            result.append(ModelEntry(id=str(m.id), name=str(getattr(m, "name", m.id)), supports_reasoning_effort=reasoning))
-        return result
+        return to_model_entries(await client.list_models())
+
+
+def to_model_entries(models: Any) -> list[ModelEntry]:
+    """Convert SDK model info objects into ModelEntry records."""
+    result: list[ModelEntry] = []
+    for m in models or []:
+        if isinstance(m, ModelEntry):
+            result.append(m)
+            continue
+        supports = getattr(getattr(m, "capabilities", None), "supports", None)
+        reasoning = bool(getattr(supports, "reasoning_effort", False)) if supports is not None else False
+        result.append(ModelEntry(id=str(m.id), name=str(getattr(m, "name", m.id)), supports_reasoning_effort=reasoning))
+    return result
 
 
 async def logout_copilot(state_dir: Path | None = None) -> AuthStatus:

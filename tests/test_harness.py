@@ -101,6 +101,8 @@ class FakeSession:
                 import asyncio
 
                 await asyncio.sleep(0)
+                if self.aborted:
+                    raise RuntimeError("Session aborted before response completed")
             else:
                 text = step["reply"]
                 self._emit("assistant.message_delta", {"deltaContent": text})

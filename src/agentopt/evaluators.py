@@ -353,7 +353,10 @@ class CopilotSdkTextCaller:
             github={"fetch_managed_settings": self.fetch_managed_settings},
         )
         try:
-            res = await session.send_and_wait(user_prompt)
+            try:
+                res = await session.send_and_wait(user_prompt, timeout=300.0)
+            except TypeError:
+                res = await session.send_and_wait(user_prompt)
             return str(getattr(getattr(res, "data", None), "content", "") or "")
         finally:
             await session.disconnect()

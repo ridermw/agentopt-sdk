@@ -46,13 +46,44 @@ def make_session_dir(cwd: Path, session_id: str | None = None) -> Path:
     return root
 
 
-def find_latest_session(cwd: Path) -> Path | None:
-    """Return the most recent session directory whose cwd matches *cwd*."""
+@dataclass
+class SessionInfo:
+    """Lightweight metadata for one stored session."""
+
+    id: str
+    path: Path
+    cwd: str
+    created_at: float
+    items: int = 0
+    preview: str = ""
+
+
+def _session_preview(session_dir: Path) -> tuple[int, str]:
+    path = session_dir / "transcript.json"
+    if not path.exists():
+        return 0, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0, ""
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return 0, ""
+    preview = ""
+    for item in items:
+        if isinstance(item, dict) and item.get("role") == "user" and isinstance(item.get("content"), str):
+            preview = " ".join(item["content"].split())[:80]
+            break
+    return len(items), preview
+
+
+def list_sessions(cwd: Path | None = None, *, limit: int | None = None) -> list[SessionInfo]:
+    """Return stored sessions (newest first), optionally filtered to those started in *cwd*."""
     root = sessions_root()
     if not root.exists():
-        return None
-    target = str(cwd.resolve())
-    matches: list[tuple[float, Path]] = []
+        return []
+    target = str(cwd.resolve()) if cwd is not None else None
+    found: list[SessionInfo] = []
     for entry in root.iterdir():
         if not entry.is_dir():
             continue
@@ -63,12 +94,28 @@ def find_latest_session(cwd: Path) -> Path | None:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if meta.get("cwd") == target:
-            matches.append((float(meta.get("created_at") or entry.stat().st_mtime), entry))
-    if not matches:
-        return None
-    matches.sort(key=lambda pair: pair[0], reverse=True)
-    return matches[0][1]
+        if target is not None and meta.get("cwd") != target:
+            continue
+        found.append(
+            SessionInfo(
+                id=str(meta.get("id") or entry.name),
+                path=entry,
+                cwd=str(meta.get("cwd") or ""),
+                created_at=float(meta.get("created_at") or entry.stat().st_mtime),
+            )
+        )
+    found.sort(key=lambda info: info.created_at, reverse=True)
+    if limit is not None:
+        found = found[:limit]
+    for info in found:
+        info.items, info.preview = _session_preview(info.path)
+    return found
+
+
+def find_latest_session(cwd: Path) -> Path | None:
+    """Return the most recent session directory whose cwd matches *cwd*."""
+    matches = list_sessions(cwd, limit=1)
+    return matches[0].path if matches else None
 
 
 def resolve_session_dir(session_id: str) -> Path:
@@ -97,6 +144,7 @@ class RuntimeConfig:
     model: str = field(default_factory=lambda: os.environ.get("AGENTOPT_MODEL", "auto"))
     workdir: Path = field(default_factory=Path.cwd)
     bash_timeout_s: int = 120
+    turn_timeout_s: float = 3600.0
     tool_output_max_chars: int = 40_000
     permission_mode: str = "interactive"
     reasoning_effort: str | None = None

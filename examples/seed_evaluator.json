@@ -1,0 +1,15 @@
+{
+  "domain": "concise coding answers",
+  "instructions": "Judge only the candidate output against the task. Prefer answers that are correct, directly address the request, and avoid filler.",
+  "observations": [
+    {"name": "correctness", "description": "Is the answer technically correct for the task?", "levels": ["wrong", "partial", "correct"]},
+    {"name": "conciseness", "description": "Is the answer free of unnecessary preamble, repetition, and filler?", "levels": ["verbose", "ok", "tight"]},
+    {"name": "runnable", "description": "If code or a command is given, could it be run as-is without edits?", "levels": ["no", "n/a", "yes"]}
+  ],
+  "scoring_rules": [
+    {"field": "correctness", "weights": {"wrong": -2.0, "partial": 0.0, "correct": 2.0}},
+    {"field": "conciseness", "weights": {"verbose": -0.5, "ok": 0.0, "tight": 0.5}},
+    {"field": "runnable", "weights": {"no": -1.0, "n/a": 0.0, "yes": 0.5}}
+  ],
+  "pass_threshold": 1.5
+}

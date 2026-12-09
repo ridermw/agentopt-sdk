@@ -12,6 +12,7 @@ Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) resea
   - **Phase 1 (implemented):** Freehand-on-Copilot-SDK core CLI, editable `transcript.json` with on-edit session sync, per-turn meter, policy-compliant permissions, and structured JSONL trajectories.
   - **Phase 2 (implemented):** Pluggable Copilot SDK `SkillProvider` (`--skills`, `--skill-file`), deterministic verifiers + EvalOpt-style structured rubric judges (`agentopt eval`), and depth-first preference-driven evaluator evolution (`agentopt evalopt`).
   - **Phase 3 (implemented):** Closed-loop SkillOpt text-space skill optimizer (`agentopt optimize`) with the SkillLens meta-skill rubric, bounded edits, rejected-edit buffer, held-out validation gate, slow updates, plus local session harvesting and staged skill adoption (`agentopt sleep` / `agentopt adopt`).
+  - **Resource2Skill-style distillation:** `agentopt distill` turns local docs and source files into a SKILL.md under the SkillLens rubric.
 
 ## Requirements
 
@@ -46,7 +47,44 @@ agentopt evalopt --seed seed.json --pairs pairs.jsonl --out runs/evalopt
 agentopt optimize --suite tasks.jsonl --out runs/opt --executor auto --optimizer auto
 agentopt sleep --project . --skill ./skills/local/SKILL.md
 agentopt adopt
+agentopt distill --from ./docs --from ./src --name my-project --out ./skills/my-project
 ```
+
+### Interactive REPL
+
+Run `agentopt` with no arguments to start a session in the current directory. Slash commands:
+
+| Command | Description |
+|---|---|
+| `/model` | List available models (numbered, current marked with `*`, `[reasoning_effort]` shown where supported) and pick one by number or ID |
+| `/model <id>` | Switch model directly |
+| `/effort <low\|medium\|high\|off>` | Change reasoning effort; the SDK session is recreated and the conversation is kept |
+| `/skills` | List loaded skills (`--skills`) and any pinned `--skill-file` |
+| `/sessions` | List recent sessions for this directory (resume with `agentopt --resume <id>`) |
+| `/clear` | Start a new, empty session |
+| `/status`, `/transcript`, `/help`, `/exit` | Meter and session info, transcript path, help, quit |
+
+Press **Ctrl+C** during a turn to interrupt it: the harness aborts the SDK turn, kills any running `bash` process group, records the interrupt in `transcript.json`, and returns to the `>` prompt. Press **Ctrl+D** (or `/exit`) to quit.
+
+### Distill Skills from Resources
+
+`agentopt distill` reads local markdown, text, and source files or directories (skipping `.git`, `.venv`, `__pycache__`, `node_modules`, and binary files, bounded by `--max-chars` and `--max-file-chars`) and asks a Copilot model to write a single SKILL.md following the SkillLens rubric: concrete failure mechanisms, actionable specificity, and a high-risk action blacklist. The output always has valid YAML frontmatter (`name`, `description`). `--out` may be a `.md` file or a directory (SKILL.md is written inside it); pass `--force` to overwrite.
+
+```bash
+agentopt distill --from README.md --from docs/ --name release-runbook \
+  --goal "cut and verify a release" --out skills/release-runbook --model auto
+```
+
+### Examples Starter Kit
+
+The `examples/` directory contains small, ready-to-run inputs:
+
+| File | Use with |
+|---|---|
+| `examples/tasks.jsonl` | 4 train/dev/test tasks with deterministic verifiers: `agentopt eval --suite examples/tasks.jsonl` or `agentopt optimize --suite examples/tasks.jsonl --out runs/opt` |
+| `examples/seed_evaluator.json` | A valid `EvaluatorSpec`: `agentopt eval --suite examples/tasks.jsonl --judge examples/seed_evaluator.json` |
+| `examples/pairs.jsonl` | 8 preference pairs across distinct inputs: `agentopt evalopt --seed examples/seed_evaluator.json --pairs examples/pairs.jsonl --out runs/evalopt` |
+| `examples/skills/concise-coder/SKILL.md` | A sample skill: `agentopt --skills examples/skills` or `agentopt optimize --skill examples/skills/concise-coder/SKILL.md ...` |
 
 ### Environment Variables
 
@@ -69,6 +107,8 @@ agentopt adopt
 ```bash
 uv run pytest -q
 ```
+
+Tests run fully offline with fake Copilot clients. CI (`.github/workflows/ci.yml`) runs `pytest` on Python 3.11 and 3.12 for every push and pull request.
 
 ## Credits & Citations
 

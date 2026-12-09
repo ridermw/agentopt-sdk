@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import signal
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,17 +17,21 @@ from rich.table import Table
 
 from agentopt import __version__
 from agentopt.auth import get_auth_status, list_models, login_copilot, logout_copilot
+from agentopt.auth import ModelEntry
 from agentopt.config import (
     RuntimeConfig,
+    SessionInfo,
     copilot_state_dir,
     find_latest_session,
+    list_sessions,
     make_session_dir,
     resolve_session_dir,
 )
+from agentopt.distill import DEFAULT_MAX_FILE_CHARS, DEFAULT_MAX_TOTAL_CHARS, distill_skill, resolve_out_path
 from agentopt.eval_runner import run_eval_suite, write_suite_report
 from agentopt.evalopt import evolve_evaluator, load_preference_pairs
 from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec
-from agentopt.harness import AgentOptHarness
+from agentopt.harness import AgentOptHarness, RunResult
 from agentopt.permissions import PermissionPolicy
 from agentopt.skillopt import optimize_skill
 from agentopt.skills import LocalSkillProvider
@@ -129,6 +136,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sleep.add_argument("--dry-run", action="store_true", help="Harvest and print mined tasks without running optimization.")
     p_sleep.add_argument("--export-tasks", type=Path, help="Write harvested tasks to a reviewable JSONL file.")
     p_sleep.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_distill = sub.add_parser(
+        "distill", help="Distill local docs/source files into a SKILL.md (Resource2Skill-style)."
+    )
+    p_distill.add_argument(
+        "--from", dest="sources", action="append", type=Path, required=True,
+        help="File or directory to distill (repeatable).",
+    )
+    p_distill.add_argument("--name", required=True, help="Skill name (normalized to kebab-case).")
+    p_distill.add_argument("--out", required=True, type=Path, help="Output SKILL.md path, or a directory to write SKILL.md into.")
+    p_distill.add_argument("--goal", default="", help="Optional one-line description of what the skill should help with.")
+    p_distill.add_argument("--model", default="auto", help="Model ID used for distillation (default: auto).")
+    p_distill.add_argument("--max-chars", type=int, default=DEFAULT_MAX_TOTAL_CHARS, help=f"Total character budget across resources (default: {DEFAULT_MAX_TOTAL_CHARS}).")
+    p_distill.add_argument("--max-file-chars", type=int, default=DEFAULT_MAX_FILE_CHARS, help=f"Per-file character cap (default: {DEFAULT_MAX_FILE_CHARS}).")
+    p_distill.add_argument("--force", action="store_true", help="Overwrite --out if it already exists.")
+    p_distill.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
 
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
@@ -447,6 +470,30 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_distill(args: argparse.Namespace) -> int:
+    out_path = resolve_out_path(args.out)
+    if out_path.exists() and not args.force:
+        print(f"{out_path} already exists; pass --force to overwrite.", file=sys.stderr)
+        return 1
+    out = Console()
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+        res = await distill_skill(
+            list(args.sources),
+            args.name,
+            caller,
+            goal=args.goal,
+            out=args.out,
+            max_total_chars=args.max_chars,
+            max_file_chars=args.max_file_chars,
+        )
+    out.print(f"Distilled {len(res.sources)} files ({res.total_chars:,} chars) into skill [bold]{res.name}[/bold]")
+    out.print(f"description: {res.description}")
+    if res.skipped:
+        out.print(f"[dim]skipped {len(res.skipped)} files (see --max-chars / --max-file-chars)[/dim]")
+    out.print(f"Wrote {res.out_path}")
+    return 0
+
+
 def _cmd_adopt(args: argparse.Namespace) -> int:
     proposal_dir = args.staged or find_latest_staged_proposal()
     if proposal_dir is None:
@@ -501,6 +548,250 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
     return 0 if not res.errors else 1
 
 
+REPL_HELP = (
+    "Commands: /model [id], /effort <low|medium|high|off>, /skills, /sessions, /clear, "
+    "/status, /transcript, /help, /exit"
+)
+EFFORT_CHOICES = ("low", "medium", "high", "off")
+
+
+def parse_repl_command(text: str) -> tuple[str, str] | None:
+    """Split '/cmd args' into (cmd, args). Returns None for normal prompts."""
+    stripped = text.strip()
+    if not stripped.startswith("/") or stripped.startswith("//"):
+        return None
+    head, _, rest = stripped.partition(" ")
+    return head[1:].lower(), rest.strip()
+
+
+def parse_effort(arg: str) -> str | None:
+    """Validate an /effort argument. Returns the effort, or None for 'off'. Raises ValueError otherwise."""
+    val = arg.strip().lower()
+    if val in ("off", "none", "default"):
+        return None
+    if val in ("low", "medium", "high"):
+        return val
+    raise ValueError(f"Usage: /effort <{'|'.join(EFFORT_CHOICES)}>")
+
+
+def format_model_choices(models: list[ModelEntry], current: str) -> list[str]:
+    """Render a numbered model list, marking the current model and reasoning_effort support."""
+    width = max((len(m.id) for m in models), default=0)
+    lines = []
+    for idx, m in enumerate(models, start=1):
+        marker = "*" if m.id == current else " "
+        tag = " [reasoning_effort]" if m.supports_reasoning_effort else ""
+        name = f"  {m.name}" if m.name and m.name != m.id else ""
+        lines.append(f"{marker}{idx:>3}. {m.id:<{width}}{name}{tag}")
+    return lines
+
+
+def resolve_model_choice(answer: str, models: list[ModelEntry]) -> str | None:
+    """Map a picker answer (number or model ID) to a model ID. Returns None for blank/cancel."""
+    val = answer.strip()
+    if not val or val.lower() in ("q", "quit", "cancel"):
+        return None
+    if val.isdigit():
+        idx = int(val)
+        if 1 <= idx <= len(models):
+            return models[idx - 1].id
+        raise ValueError(f"Pick a number between 1 and {len(models)}.")
+    for m in models:
+        if m.id == val:
+            return m.id
+    lowered = val.lower()
+    for m in models:
+        if m.id.lower() == lowered:
+            return m.id
+    if val == "auto":
+        return "auto"
+    raise ValueError(f"Unknown model {val!r}.")
+
+
+def format_skill_lines(provider: LocalSkillProvider | None, active_md: str | None) -> list[str]:
+    lines: list[str] = []
+    if provider is not None:
+        for entry in sorted(provider.skills.values(), key=lambda e: e.name):
+            src = f" ({entry.source_path})" if entry.source_path else ""
+            lines.append(f"- {entry.name}: {entry.description}{src}")
+    if active_md:
+        from agentopt.skills import parse_frontmatter
+
+        meta, _ = parse_frontmatter(active_md)
+        lines.append(f"- [pinned] {meta.get('name') or 'skill-file'}: {meta.get('description') or ''}".rstrip(": "))
+    return lines
+
+
+def format_session_lines(sessions: list[SessionInfo], current: Path | None = None) -> list[str]:
+    lines = []
+    for info in sessions:
+        marker = "*" if current is not None and info.path == current else " "
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(info.created_at))
+        preview = f"  {info.preview}" if info.preview else ""
+        lines.append(f"{marker} {info.id}  {when}  {info.items:>3} items{preview}")
+    return lines
+
+
+async def _cancel_turn(harness: AgentOptHarness, task: "asyncio.Future[Any]") -> None:
+    if not task.done():
+        task.cancel()
+    # Kill bash first so a worker thread blocked on the subprocess can finish promptly.
+    harness.kill_running_processes()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+    await harness.cancel()
+
+
+async def run_turn_interruptible(
+    harness: AgentOptHarness,
+    text: str,
+    *,
+    install_sigint: bool = True,
+) -> RunResult | None:
+    """Run one turn; Ctrl+C cancels the turn via harness.cancel() and returns None instead of exiting."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(harness.run(text))
+    interrupted = False
+
+    def on_sigint() -> None:
+        nonlocal interrupted
+        interrupted = True
+        task.cancel()
+
+    installed = False
+    previous_handler: Any = None
+    if install_sigint:
+        try:
+            previous_handler = signal.getsignal(signal.SIGINT)
+            loop.add_signal_handler(signal.SIGINT, on_sigint)
+            installed = True
+        except (NotImplementedError, RuntimeError, ValueError):
+            installed = False
+    try:
+        return await task
+    except asyncio.CancelledError:
+        await _cancel_turn(harness, task)
+        if not interrupted:
+            raise  # cancelled from outside (not Ctrl+C): clean up, then propagate
+        return None
+    except KeyboardInterrupt:
+        # Fallback path when no loop signal handler could be installed (e.g. Windows).
+        await _cancel_turn(harness, task)
+        return None
+    finally:
+        if installed:
+            with contextlib.suppress(Exception):
+                loop.remove_signal_handler(signal.SIGINT)
+            if previous_handler is not None:
+                with contextlib.suppress(Exception):
+                    signal.signal(signal.SIGINT, previous_handler)
+
+
+async def _repl_pick_model(harness: AgentOptHarness, prompt_session: Any, out: Console) -> None:
+    try:
+        models = await harness.list_models()
+    except Exception as exc:
+        out.print(f"[red]Could not list models: {exc}[/red]")
+        return
+    if not models:
+        out.print("No models available.")
+        return
+    out.print(f"Current model: [bold]{harness.config.model}[/bold]")
+    for line in format_model_choices(models, harness.config.model):
+        out.print(line, markup=False, highlight=False)
+    try:
+        answer = await asyncio.to_thread(prompt_session.prompt, "Pick a model (number or ID, Enter to cancel): ")
+    except (EOFError, KeyboardInterrupt):
+        out.print("Cancelled.")
+        return
+    try:
+        choice = resolve_model_choice(answer, models)
+    except ValueError as exc:
+        out.print(f"[red]{exc}[/red]")
+        return
+    if choice is None:
+        out.print("Model unchanged.")
+        return
+    await _repl_set_model(harness, choice, out, models=models)
+
+
+async def _repl_set_model(
+    harness: AgentOptHarness, model_id: str, out: Console, *, models: list[ModelEntry] | None = None
+) -> None:
+    harness.config.model = model_id
+    await harness.reset_sdk_session()
+    out.print(f"Switched model to {model_id} (applies on next turn).")
+    if harness.config.reasoning_effort and models is not None:
+        entry = next((m for m in models if m.id == model_id), None)
+        if entry is not None and not entry.supports_reasoning_effort:
+            out.print(f"[yellow]{model_id} does not advertise reasoning_effort; consider /effort off.[/yellow]")
+
+
+async def handle_repl_command(
+    harness: AgentOptHarness,
+    cmd: str,
+    arg: str,
+    *,
+    out: Console,
+    prompt_session: Any = None,
+    provider: LocalSkillProvider | None = None,
+    active_md: str | None = None,
+) -> bool:
+    """Execute one slash command. Returns False when the REPL should exit."""
+    if cmd in ("exit", "quit"):
+        return False
+    if cmd == "help":
+        out.print(REPL_HELP)
+    elif cmd == "status":
+        out.print(harness.meter.format_line())
+        out.print(
+            f"model: {harness.config.model}  effort: {harness.config.reasoning_effort or 'off'}  "
+            f"session: {harness.session_dir}"
+        )
+    elif cmd == "transcript":
+        out.print(str(harness.transcript.path))
+    elif cmd == "model":
+        if arg:
+            await _repl_set_model(harness, arg, out)
+        elif prompt_session is not None:
+            await _repl_pick_model(harness, prompt_session, out)
+        else:
+            out.print(f"Current model: {harness.config.model}")
+    elif cmd == "effort":
+        if not arg:
+            out.print(f"Current effort: {harness.config.reasoning_effort or 'off'}. Usage: /effort <{'|'.join(EFFORT_CHOICES)}>")
+            return True
+        try:
+            effort = parse_effort(arg)
+        except ValueError as exc:
+            out.print(f"[red]{exc}[/red]")
+            return True
+        harness.config.reasoning_effort = effort
+        await harness.reset_sdk_session()
+        out.print(f"Reasoning effort set to {effort or 'off'} (applies on next turn; conversation kept).")
+    elif cmd == "skills":
+        lines = format_skill_lines(provider, active_md)
+        if not lines:
+            out.print("No skills loaded. Start with --skills PATH or --skill-file SKILL.md.")
+        for line in lines:
+            out.print(line, markup=False, highlight=False)
+    elif cmd == "sessions":
+        sessions = list_sessions(harness.config.workdir, limit=10)
+        if not sessions:
+            out.print("No sessions recorded for this directory.")
+        for line in format_session_lines(sessions, current=harness.session_dir):
+            out.print(line, markup=False, highlight=False)
+        if sessions:
+            out.print("[dim]Resume one later with: agentopt --resume <id>[/dim]")
+    elif cmd == "clear":
+        new_dir = make_session_dir(harness.config.workdir)
+        await harness.switch_session(new_dir)
+        out.print(f"Started new session {new_dir.name}.")
+    else:
+        out.print(f"[red]Unknown command /{cmd}.[/red] {REPL_HELP}")
+    return True
+
+
 async def _cmd_repl(args: argparse.Namespace) -> int:
     from prompt_toolkit import PromptSession
 
@@ -520,7 +811,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
     prompt_session: PromptSession[str] = PromptSession()
 
     out.print(f"[bold]agentopt {__version__}[/bold] [dim](model={cfg.model}, session={session_dir.name})[/dim]")
-    out.print("[dim]Commands: /status, /transcript, /model <id>, /exit[/dim]")
+    out.print(f"[dim]{REPL_HELP}. Ctrl+C interrupts a turn; Ctrl+D exits.[/dim]")
 
     async with AgentOptHarness(
         cfg,
@@ -533,34 +824,36 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         while True:
             try:
                 user_input = await asyncio.to_thread(prompt_session.prompt, "\n> ")
-            except (EOFError, KeyboardInterrupt):
+            except EOFError:
                 break
+            except KeyboardInterrupt:
+                out.print("[dim](Ctrl+D or /exit to quit)[/dim]")
+                continue
             text = user_input.strip()
             if not text:
                 continue
-            if text in ("/exit", "/quit"):
-                break
-            if text == "/status":
-                out.print(harness.meter.format_line())
-                out.print(f"session: {harness.session_dir}")
-                continue
-            if text == "/transcript":
-                out.print(str(harness.transcript.path))
-                continue
-            if text.startswith("/model "):
-                new_model = text.split(None, 1)[1].strip()
-                if new_model:
-                    harness.config.model = new_model
-                    await harness._destroy_session()
-                    out.print(f"Switched model to {new_model} (will apply on next turn).")
+            parsed = parse_repl_command(text)
+            if parsed is not None:
+                if not await handle_repl_command(
+                    harness,
+                    parsed[0],
+                    parsed[1],
+                    out=out,
+                    prompt_session=prompt_session,
+                    provider=provider,
+                    active_md=active_md,
+                ):
+                    break
                 continue
 
-            res = await harness.run(text)
+            res = await run_turn_interruptible(harness, text)
             out.print()
+            if res is None:
+                err.print("[yellow]Interrupted.[/yellow] [dim]Turn cancelled; back at the prompt.[/dim]")
+                continue
             err.print(f"[dim]{harness.meter.format_line()}[/dim]")
-            if res.errors:
-                for e in res.errors:
-                    err.print(f"[red]{e}[/red]")
+            for e in res.errors:
+                err.print(f"[red]{e}[/red]")
     return 0
 
 
@@ -584,6 +877,8 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_optimize(args))
         elif args.subcommand == "sleep":
             code = asyncio.run(_cmd_sleep(args))
+        elif args.subcommand == "distill":
+            code = asyncio.run(_cmd_distill(args))
         elif args.subcommand == "adopt":
             code = _cmd_adopt(args)
         elif args.prompt is not None:

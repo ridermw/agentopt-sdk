@@ -15,6 +15,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import signal
+import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -81,24 +85,31 @@ class AgentOptHarness:
         self.active_skill_markdown = active_skill_markdown
         self._client_factory = client_factory or self._default_client_factory
 
+        self._client: Any | None = None
+        self._session: Any | None = None
+        self._active_state: _TurnState | None = None
+        self._procs_lock = threading.Lock()
+        self._running_procs: set[subprocess.Popen[str]] = set()
+        self._cancel_epoch = 0
+        self._init_session_state()
+
+    def _init_session_state(self) -> None:
+        """(Re)initialize per-session state bound to self.session_dir."""
         self.transcript = TranscriptStore(self.session_dir)
         self.transcript.load_existing()
         self.meter = Meter()
         self.trajectory = TrajectoryLogger(self.session_dir)
         catalog_block = (
-            skill_provider.format_catalog_prompt()
-            if skill_provider is not None and hasattr(skill_provider, "format_catalog_prompt")
+            self.skill_provider.format_catalog_prompt()
+            if self.skill_provider is not None and hasattr(self.skill_provider, "format_catalog_prompt")
             else ""
         )
         self.prompt = render_system_prompt(
             self.transcript.path,
             skill_catalog_block=catalog_block,
-            active_skill_markdown=active_skill_markdown,
+            active_skill_markdown=self.active_skill_markdown,
         )
         self._tool_call_seq = 0
-        self._client: Any | None = None
-        self._session: Any | None = None
-        self._active_state: _TurnState | None = None
 
     @staticmethod
     def _default_client_factory(state_dir: Path) -> Any:
@@ -127,6 +138,83 @@ class AgentOptHarness:
             config=self.config.to_dict(),
         )
 
+    # ------------------------------------------------------------------ #
+    # Interactive controls (cancel, reset, switch session, list models)
+    # ------------------------------------------------------------------ #
+
+    def _track_process(self, proc: subprocess.Popen[str]) -> None:
+        with self._procs_lock:
+            self._running_procs.add(proc)
+
+    def _untrack_process(self, proc: subprocess.Popen[str]) -> None:
+        with self._procs_lock:
+            self._running_procs.discard(proc)
+
+    def running_process_count(self) -> int:
+        with self._procs_lock:
+            return sum(1 for p in self._running_procs if p.poll() is None)
+
+    def kill_running_processes(self) -> int:
+        """Kill the process group of every bash command still running. Returns the number killed."""
+        with self._procs_lock:
+            procs = list(self._running_procs)
+        killed = 0
+        for proc in procs:
+            if proc.poll() is not None:
+                continue
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, AttributeError, OSError):
+                with contextlib.suppress(Exception):
+                    proc.kill()
+            killed += 1
+        return killed
+
+    async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).") -> int:
+        """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
+
+        The SDK session is discarded afterwards so the next turn re-imports the repaired
+        transcript.json and stays consistent with what is on disk. Returns the number of
+        killed bash processes.
+        """
+        self._cancel_epoch += 1
+        killed = self.kill_running_processes()
+        state = self._active_state
+        if state is not None:
+            state.flush_pending_assistant_to_transcript()
+        self._active_state = None
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                await self._session.abort()
+        await self._destroy_session()
+        self.transcript.close_dangling_tool_calls("[cancelled by user before completion]")
+        if note:
+            self.transcript.append_assistant(note)
+        self.transcript.save(mark_good=True)
+        self.trajectory.record("user_interrupt", killed_processes=killed)
+        self._emit("interrupted", killed_processes=killed)
+        return killed
+
+    async def reset_sdk_session(self) -> None:
+        """Drop the live SDK session; the next turn recreates it (importing transcript.json)."""
+        await self._destroy_session()
+
+    async def switch_session(self, session_dir: Path) -> None:
+        """Start using a different (typically brand-new) session directory."""
+        await self._destroy_session()
+        self.session_dir = session_dir
+        self._init_session_state()
+        if self._client is not None:
+            self.trajectory.record("session_start", session_dir=str(self.session_dir), config=self.config.to_dict())
+
+    async def list_models(self) -> list[Any]:
+        """List models via the already-running client (falls back to a fresh auth client)."""
+        from agentopt.auth import list_models as _list_models, to_model_entries
+
+        if self._client is not None and hasattr(self._client, "list_models"):
+            return to_model_entries(await self._client.list_models())
+        return await _list_models(copilot_state_dir(self.config.copilot_home))
+
     async def close(self) -> None:
         if self._session is not None:
             with contextlib.suppress(Exception):
@@ -154,6 +242,7 @@ class AgentOptHarness:
 
         async def handler(invocation: Any) -> Any:
             state = self._active_state
+            epoch = self._cancel_epoch
             raw_args = invocation.arguments if hasattr(invocation, "arguments") else invocation.get("arguments")
             call_id = str(
                 getattr(invocation, "tool_call_id", "") or f"call-{self._tool_call_seq + 1}"
@@ -185,7 +274,19 @@ class AgentOptHarness:
                 max_chars=self.config.tool_output_max_chars,
                 output_file=output_file,
                 description=description,
+                on_process=self._track_process,
             )
+            if execution.pid is not None:
+                with self._procs_lock:
+                    self._running_procs = {p for p in self._running_procs if p.pid != execution.pid}
+            if epoch != self._cancel_epoch:
+                # The user cancelled this turn while bash was running; the transcript was
+                # already repaired by cancel(), so do not append a stale tool result.
+                return ToolResult(
+                    text_result_for_llm="[cancelled by user]",
+                    result_type="failure",
+                    skip_large_output_processing=True,
+                )
             self.trajectory.record(
                 "tool_call",
                 tool="bash",
@@ -363,8 +464,15 @@ class AgentOptHarness:
                 items_to_import = None
 
             unsubscribe = self._session.on(state.on_event)
+            res = None
             try:
-                res = await self._session.send_and_wait(pending_prompt)
+                try:
+                    res = await self._session.send_and_wait(pending_prompt, timeout=self.config.turn_timeout_s)
+                except TypeError:
+                    res = await self._session.send_and_wait(pending_prompt)
+            except Exception:
+                if not state.reload_requested:
+                    raise
             finally:
                 unsubscribe()
 
