@@ -79,6 +79,17 @@ def is_recognized_session_dir(path: Path) -> bool:
     )
 
 
+def _assert_private_posix(path: Path, label: str) -> None:
+    if os.name == "nt":
+        return
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise PermissionError(
+            f"Refusing to use non-private {label} {path} (mode {oct(mode)}). "
+            "Create a private (0700) directory or fix permissions."
+        )
+
+
 def prepare_session_dir(session_dir: Path) -> Path:
     """Ensure *session_dir* and its ``.state`` dir are private (0700 on POSIX).
 
@@ -88,20 +99,30 @@ def prepare_session_dir(session_dir: Path) -> Path:
     - Existing unrecognized directories that are group- or world-accessible on
       POSIX are rejected without modifying their permissions so shared caller
       directories are never silently chmod'd.
+    - On POSIX, verifies both *session_dir* and ``.state`` are actually private
+      after any creation or chmod attempt, rejecting foreign-owned or unwritable
+      directories whose permissions could not be tightened.
     """
     path = Path(session_dir)
     if not path.exists():
-        ensure_private_dir(path)
+        _mkdir_private(path)
+        if os.name != "nt":
+            os.chmod(path, PRIVATE_DIR_MODE)
     elif is_recognized_session_dir(path):
-        ensure_private_dir(path)
-    elif os.name != "nt":
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            raise PermissionError(
-                f"Refusing to use existing non-private directory {path} (mode {oct(mode)}) as a session directory. "
-                "Create a private (0700) directory or pass a recognized session directory."
-            )
-    ensure_private_dir(path / ".state")
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(path, PRIVATE_DIR_MODE)
+    else:
+        _assert_private_posix(path, "directory")
+
+    _assert_private_posix(path, "session directory")
+    state_dir = path / ".state"
+    if not state_dir.exists():
+        _mkdir_private(state_dir)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(state_dir, PRIVATE_DIR_MODE)
+    _assert_private_posix(state_dir, "session state directory")
     return path
 
 

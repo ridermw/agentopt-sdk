@@ -252,7 +252,7 @@ def test_session_lock_contention_and_release(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
-def test_session_lock_enforces_private_session_dir_policy(tmp_path: Path) -> None:
+def test_session_lock_enforces_private_session_dir_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 1. New custom session dir is created private (0700) along with .state.
     fresh = tmp_path / "fresh_custom_sess"
     with SessionLock(fresh):
@@ -280,10 +280,26 @@ def test_session_lock_enforces_private_session_dir_policy(tmp_path: Path) -> Non
     finally:
         os.umask(old_mask)
     assert _mode(shared) == 0o710
-    with pytest.raises(PermissionError, match="non-private directory"):
+    with pytest.raises(PermissionError, match="non-private"):
         SessionLock(shared).acquire()
     assert _mode(shared) == 0o710
     assert not (shared / ".state").exists()
+
+    # 4. Recognized session dir whose chmod fails (e.g. foreign-owned) is still rejected.
+    foreign = tmp_path / "foreign_sess"
+    old_mask = os.umask(0o027)
+    try:
+        foreign.mkdir(mode=0o710)
+    finally:
+        os.umask(old_mask)
+    (foreign / "session.json").write_text('{"id": "foreign"}\n', encoding="utf-8")
+
+    def fail_chmod(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("operation not permitted")
+
+    monkeypatch.setattr(os, "chmod", fail_chmod)
+    with pytest.raises(PermissionError, match="non-private"):
+        SessionLock(foreign).acquire()
 
 
 async def test_harness_holds_session_lock_until_close(tmp_path: Path) -> None:
