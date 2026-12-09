@@ -53,7 +53,15 @@ def sdk(monkeypatch, tmp_path):
         "session.gitHubAuth.getStatus": {"isAuthenticated": True, "login": "example"},
         "session.model.list": {"list": [{"id": "example-model", "name": "Example Model"}]},
     }
-    transport.request.side_effect = lambda method, params: responses[method]
+    def respond(method, params):
+        if method == _SWITCH_METHOD:
+            rows = [dict(row, active=row["accountId"] == params["accountId"]) for row in ROWS]
+            active = next(row for row in rows if row["active"])
+            responses["session.accounts.list"] = rows
+            responses["session.accounts.getActive"] = {"account": active} if _SESSION_LIST else active
+        return responses[method]
+
+    transport.request.side_effect = respond
     session = SimpleNamespace(rpc=SessionRpc(transport, "s"), session_id="s", disconnect=AsyncMock())
     client = MagicMock()
     client.rpc = ServerRpc(transport)
@@ -151,6 +159,25 @@ async def test_diagnostics_use_selected_session(sdk):
     assert await auth.get_quota(account="id-2") == {}
     sdk.session.rpc.quota.refresh.assert_awaited_once()
     assert sdk.request.await_args_list.count(call(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})) == 3
+
+
+def test_distill_forwards_explicit_account(sdk, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTOPT_ACCOUNT", "id-1")
+    caller = Mock(return_value=MagicMock())
+    monkeypatch.setattr(cli, "CopilotSdkTextCaller", caller)
+    monkeypatch.setattr(cli, "distill_skill", AsyncMock(return_value=SimpleNamespace(
+        sources=[], total_chars=0, name="skill", description="test", skipped=[], out_path=tmp_path,
+    )))
+    run_cli("--account", "id-2", "distill", "--from", str(tmp_path), "--name", "skill", "--out", str(tmp_path))
+    assert caller.call_args.kwargs["account"] == "id-2"
+
+
+async def test_inventory_before_first_turn_uses_selected_account(sdk, tmp_path):
+    config = RuntimeConfig(workdir=tmp_path, account="example.ghe.com:example")
+    async with AgentOptHarness(config, client_factory=sdk.factory) as harness:
+        rows = await harness.list_accounts()
+        assert [row.account_id for row in rows if row.active] == ["id-2"]
+        sdk.client.delete_session.assert_awaited_once_with("s")
 
 
 async def test_repl_picker_switches_and_reimports(sdk, tmp_path, capsys):

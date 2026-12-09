@@ -255,9 +255,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--view-media", action="store_true", default=argparse.SUPPRESS,
         help="Opt in to the view_media image tool for every task.",
     )
-    for p in (parser, p_logout, p_check, p_quota, p_models, p_eval):
-        p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
-                       help="Copilot account ID, unique login, or host:login (default: AGENTOPT_ACCOUNT).")
     _add_parallel_args(p_eval)
 
     _add_shell_arg(p_eval, default=argparse.SUPPRESS)
@@ -374,6 +371,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
+
+    for p in (parser, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
+        p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
+                       help="Copilot account ID, unique login, or host:login (default: AGENTOPT_ACCOUNT).")
 
     return parser
 
@@ -654,7 +655,7 @@ async def _cmd_evalopt(args: argparse.Namespace) -> int:
     seed = EvaluatorSpec.load(args.seed)
     pairs = load_preference_pairs(args.pairs)
     out = Console()
-    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
         res = await evolve_evaluator(
             seed,
             pairs,
@@ -691,6 +692,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         preferences=args.preferences,
         use_skill_provider=args.via_provider,
         copilot_home=args.copilot_home,
+        account=args.account,
         out_dir=args.out,
         workers=args.workers,
         rollouts_k=args.rollouts_k,
@@ -764,6 +766,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
         no_regression=True,
         preferences=args.preferences,
         copilot_home=args.copilot_home,
+        account=args.account,
     )
     if res.best_skill == initial_md:
         out.print("Sleep cycle finished: no candidate improved the held-out gate; nothing staged.")
@@ -791,7 +794,7 @@ async def _cmd_distill(args: argparse.Namespace) -> int:
         print(f"{out_path} already exists; pass --force to overwrite.", file=sys.stderr)
         return 1
     out = Console()
-    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
         res = await distill_skill(
             list(args.sources),
             args.name,
@@ -826,7 +829,7 @@ async def _cmd_envgen(args: argparse.Namespace) -> int:
         out.print("No failure signals found; nothing to target.")
         return 0
 
-    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
         res = await run_envgen(
             signals, caller, out=args.out, source=source, count=args.count, model=args.model, append=args.append
         )
@@ -877,6 +880,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         workers=args.workers,
         rollouts_k=args.rollouts_k,
         copilot_home=args.copilot_home,
+        account=args.account,
         on_cell=on_cell,
         shell=_shell_from_args(args),
     )
@@ -897,7 +901,7 @@ async def _cmd_mine(args: argparse.Namespace) -> int:
         pool = load_pool(args.pool)
         judges = [EvaluatorSpec.load(p) for p in args.judge]
         if judges:
-            async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+            async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
                 res = await run_select(
                     pool, args.out, judges=judges, caller=caller,
                     max_pairs=args.max_pairs, anchor_ratio=args.anchor_ratio, seed=args.seed,

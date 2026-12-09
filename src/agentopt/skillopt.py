@@ -402,6 +402,7 @@ async def optimize_skill(
     preferences: str = "",
     use_skill_provider: bool = False,
     copilot_home: Path | None = None,
+    account: str | None = None,
     out_dir: Path | None = None,
     client_factory: Callable[[Path], Any] | None = None,
     workers: int = 1,
@@ -449,6 +450,7 @@ async def optimize_skill(
                 judge_model=judge_model,
                 skill_provider=provider,
                 copilot_home=copilot_home,
+                account=account,
                 client_factory=client_factory,
                 workers=workers,
                 rollouts_k=rollouts_k,
@@ -462,6 +464,7 @@ async def optimize_skill(
             judge_model=judge_model,
             active_skill_markdown=skill_md,
             copilot_home=copilot_home,
+            account=account,
             client_factory=client_factory,
             workers=workers,
             rollouts_k=rollouts_k,
@@ -481,6 +484,7 @@ async def optimize_skill(
     async with CopilotSdkTextCaller(
         model=optimizer_model,
         copilot_home=copilot_home,
+        account=account,
         client_factory=client_factory,
     ) as optimizer_caller:
         for epoch in range(1, epochs + 1):

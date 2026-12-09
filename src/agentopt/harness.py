@@ -381,12 +381,14 @@ class AgentOptHarness:
             self.trajectory.record("session_start", session_dir=str(self.session_dir), config=self.config.to_dict())
 
     @contextlib.asynccontextmanager
-    async def _control_session(self) -> AsyncIterator[Any]:
+    async def _control_session(self, *, apply_account: bool = True) -> AsyncIterator[Any]:
         if self._session is not None:
             yield self._session
         else:
             await self.start()
             async with temporary_session(self._client) as session:
+                if apply_account:
+                    await configure_session_account(self._client, session, self.config.account)
                 yield session
 
     async def list_accounts(self) -> list[AccountSummary]:
@@ -394,7 +396,7 @@ class AgentOptHarness:
             return await session_accounts(self._client, session)
 
     async def switch_account(self, selector: str) -> AccountSummary:
-        async with self._control_session() as session:
+        async with self._control_session(apply_account=False) as session:
             selected = await switch_session_account(self._client, session, selector)
         self.config.account = selected.account_id
         await self.reset_sdk_session()
@@ -406,8 +408,6 @@ class AgentOptHarness:
 
         if self.config.account:
             async with self._control_session() as session:
-                if self._session is None:
-                    await switch_session_account(self._client, session, self.config.account)
                 return to_model_entries((await session.rpc.model.list()).list)
 
         if self._client is not None and hasattr(self._client, "list_models"):
