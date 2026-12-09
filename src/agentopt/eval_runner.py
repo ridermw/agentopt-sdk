@@ -1,0 +1,212 @@
+"""Task suite evaluation runner over AgentOptHarness with SkillProvider and judges."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from agentopt.bash import run_bash_sync
+from agentopt.config import RuntimeConfig, make_session_dir
+from agentopt.evaluators import (
+    CopilotJudge,
+    CopilotSdkTextCaller,
+    EvalScore,
+    EvaluatorSpec,
+    score_deterministic,
+)
+from agentopt.harness import AgentOptHarness, Observer
+from agentopt.permissions import PermissionPolicy
+from agentopt.skills import LocalSkillProvider
+from agentopt.tasks import EvalTask
+
+
+@dataclass
+class TaskRunOutcome:
+    task_id: str
+    split: str
+    reply: str
+    score: EvalScore
+    meter: dict[str, Any]
+    skills_read: list[str]
+    session_dir: str
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "split": self.split,
+            "reply": self.reply,
+            "score": self.score.to_dict(),
+            "meter": self.meter,
+            "skills_read": self.skills_read,
+            "session_dir": self.session_dir,
+            "errors": self.errors,
+        }
+
+
+@dataclass
+class SuiteReport:
+    total: int
+    passed: int
+    mean_hard: float
+    mean_soft: float
+    total_input_tokens: int
+    total_output_tokens: int
+    outcomes: list[TaskRunOutcome]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total": self.total,
+            "passed": self.passed,
+            "mean_hard": self.mean_hard,
+            "mean_soft": self.mean_soft,
+            "total_input_tokens": self.total_input_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "outcomes": [o.to_dict() for o in self.outcomes],
+        }
+
+
+async def run_eval_suite(
+    tasks: list[EvalTask],
+    *,
+    model: str = "auto",
+    judge_spec: EvaluatorSpec | None = None,
+    judge_model: str | None = None,
+    skill_provider: LocalSkillProvider | None = None,
+    active_skill_markdown: str | None = None,
+    copilot_home: Path | None = None,
+    isolated_workdir: bool = True,
+    base_workdir: Path | None = None,
+    observer: Observer | None = None,
+    client_factory: Callable[[Path], Any] | None = None,
+) -> SuiteReport:
+    """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory."""
+    outcomes: list[TaskRunOutcome] = []
+    judge_caller: CopilotSdkTextCaller | None = None
+    judge: CopilotJudge | None = None
+    if judge_spec is not None:
+        judge_caller = CopilotSdkTextCaller(
+            model=judge_model or judge_spec.model or model,
+            copilot_home=copilot_home,
+            client_factory=client_factory,
+        )
+        await judge_caller.start()
+        judge = CopilotJudge(judge_spec, judge_caller)
+
+    try:
+        for task in tasks:
+            if skill_provider is not None:
+                skill_provider.reset_read_log()
+
+            if isolated_workdir:
+                tmp_ctx = tempfile.TemporaryDirectory(prefix=f"agentopt-eval-{task.id}-")
+                workdir = Path(tmp_ctx.name)
+            else:
+                tmp_ctx = None
+                workdir = (base_workdir or Path.cwd()).resolve()
+
+            try:
+                if task.setup_cmd:
+                    setup_res = run_bash_sync(task.setup_cmd, workdir=workdir, timeout_s=task.timeout_s or 120)
+                    if setup_res.exit_code != 0:
+                        outcomes.append(
+                            TaskRunOutcome(
+                                task_id=task.id,
+                                split=task.split,
+                                reply="",
+                                score=EvalScore(0.0, 0.0, f"setup_cmd failed (exit={setup_res.exit_code})"),
+                                meter={},
+                                skills_read=[],
+                                session_dir="",
+                                errors=[setup_res.llm_output],
+                            )
+                        )
+                        continue
+
+                session_dir = make_session_dir(workdir)
+                cfg = RuntimeConfig(
+                    model=model,
+                    workdir=workdir,
+                    bash_timeout_s=task.timeout_s or 120,
+                    permission_mode="auto",
+                    copilot_home=copilot_home,
+                )
+                async with AgentOptHarness(
+                    cfg,
+                    session_dir=session_dir,
+                    observer=observer,
+                    permission_policy=PermissionPolicy(mode="auto"),
+                    skill_provider=skill_provider,
+                    active_skill_markdown=active_skill_markdown,
+                    client_factory=client_factory,
+                ) as harness:
+                    res = await harness.run(task.prompt)
+                    events = harness.trajectory.read_all()
+
+                used_skills = skill_provider.skills_read() if skill_provider is not None else []
+                det_score = score_deterministic(
+                    task,
+                    reply=res.reply,
+                    workdir=workdir,
+                    trajectory_events=events,
+                    skills_read=used_skills,
+                )
+
+                if judge is not None and det_score is None:
+                    score = await judge.score(task.prompt, res.reply, tags=task.tags)
+                elif judge is not None and det_score is not None:
+                    j_score = await judge.score(task.prompt, res.reply, tags=task.tags)
+                    score = EvalScore(
+                        hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
+                        soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
+                        rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
+                        observations=j_score.observations,
+                        details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+                    )
+                elif det_score is not None:
+                    score = det_score
+                else:
+                    score = EvalScore(1.0 if not res.errors and res.reply.strip() else 0.0, 0.0, "no verifier or judge")
+
+                outcomes.append(
+                    TaskRunOutcome(
+                        task_id=task.id,
+                        split=task.split,
+                        reply=res.reply,
+                        score=score,
+                        meter=res.meter,
+                        skills_read=used_skills,
+                        session_dir=str(res.session_dir),
+                        errors=res.errors,
+                    )
+                )
+            finally:
+                if tmp_ctx is not None:
+                    tmp_ctx.cleanup()
+    finally:
+        if judge_caller is not None:
+            await judge_caller.close()
+
+    total = len(outcomes)
+    passed = sum(1 for o in outcomes if o.score.hard >= 1.0)
+    mean_hard = round(sum(o.score.hard for o in outcomes) / total, 4) if total else 0.0
+    mean_soft = round(sum(o.score.soft for o in outcomes) / total, 4) if total else 0.0
+    total_in = sum(int(o.meter.get("input_tokens") or 0) for o in outcomes)
+    total_out = sum(int(o.meter.get("output_tokens") or 0) for o in outcomes)
+    return SuiteReport(
+        total=total,
+        passed=passed,
+        mean_hard=mean_hard,
+        mean_soft=mean_soft,
+        total_input_tokens=total_in,
+        total_output_tokens=total_out,
+        outcomes=outcomes,
+    )
+
+
+def write_suite_report(report: SuiteReport, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

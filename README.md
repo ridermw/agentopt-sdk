@@ -10,7 +10,7 @@ Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) resea
 - **Native Copilot SDK execution:** Unlike external single-turn shims, `agentopt-sdk` runs `bash` as a registered Copilot SDK tool handler inside `CopilotClient(mode="empty")` with `fetch_managed_settings=True` and a policy-compliant `permissions.on_request` callback. That lets it work cleanly on both individual and enterprise-managed Copilot accounts.
 - **Built for the full AgentOpt loop:**
   - **Phase 1 (implemented):** Freehand-on-Copilot-SDK core CLI, editable `transcript.json` with on-edit session sync, per-turn meter, policy-compliant permissions, and structured JSONL trajectories.
-  - **Phase 2 (planned):** Pluggable Copilot SDK `SkillProvider` (Resource2Skill / `SKILL.md` loading) and EvalOpt-style trajectory evaluation.
+  - **Phase 2 (implemented):** Pluggable Copilot SDK `SkillProvider` (`--skills`, `--skill-file`), deterministic verifiers + EvalOpt-style structured rubric judges (`agentopt eval`), and depth-first preference-driven evaluator evolution (`agentopt evalopt`).
   - **Phase 3 (planned):** Closed-loop SkillOpt text-space skill optimizer over the same Copilot SDK runtime.
 
 ## Requirements
@@ -39,7 +39,10 @@ agentopt models                       # list available Copilot models
 agentopt check                        # live end-to-end check (models, bash tool, meter)
 agentopt                              # interactive session in current directory
 agentopt -p "inspect this repo"       # headless single-task run
+agentopt -p "review" --skills ./skills  # attach skills via Copilot SDK SkillProvider
 agentopt -c                           # resume the most recent session for this directory
+agentopt eval --suite tasks.jsonl --skills ./skills --out report.json
+agentopt evalopt --seed seed.json --pairs pairs.jsonl --out runs/evalopt
 ```
 
 ### Environment Variables

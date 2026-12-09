@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.table import Table
 
 from agentopt import __version__
 from agentopt.auth import get_auth_status, list_models, login_copilot, logout_copilot
@@ -20,8 +21,13 @@ from agentopt.config import (
     make_session_dir,
     resolve_session_dir,
 )
+from agentopt.eval_runner import run_eval_suite, write_suite_report
+from agentopt.evalopt import evolve_evaluator, load_preference_pairs
+from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec
 from agentopt.harness import AgentOptHarness
 from agentopt.permissions import PermissionPolicy
+from agentopt.skills import LocalSkillProvider
+from agentopt.tasks import load_task_suite
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -42,6 +48,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Tool permission policy (default: interactive in REPL, auto with -p).",
     )
     parser.add_argument("--timeout", type=int, default=120, help="Default bash command timeout in seconds (default: 120).")
+    parser.add_argument("--skills", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
+    parser.add_argument("--skill-file", type=Path, help="Pin a single SKILL.md directly into the session prompt.")
     parser.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON result for headless -p runs.")
 
@@ -61,6 +69,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check", help="Run a live end-to-end check (auth, models, bash tool, meter).")
     p_check.add_argument("--model", default="auto", help="Model ID to test (default: auto).")
     p_check.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_eval = sub.add_parser("eval", help="Run a task suite on AgentOptHarness and score every trajectory.")
+    p_eval.add_argument("--suite", required=True, type=Path, help="Path to tasks.jsonl or tasks.json.")
+    p_eval.add_argument("--split", choices=["train", "dev", "test"], help="Filter tasks to one split.")
+    p_eval.add_argument("--skills", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
+    p_eval.add_argument("--skill-file", type=Path, help="Pin a single SKILL.md into every task prompt.")
+    p_eval.add_argument("--judge", type=Path, help="Path to an EvalOpt EvaluatorSpec JSON file.")
+    p_eval.add_argument("--model", default="auto", help="Executor model ID (default: auto).")
+    p_eval.add_argument("--judge-model", help="Optional judge model ID override.")
+    p_eval.add_argument("--no-isolate", action="store_true", help="Run tasks in cwd instead of fresh temp directories.")
+    p_eval.add_argument("--out", type=Path, help="Write JSON report to this path.")
+    p_eval.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_evalopt = sub.add_parser("evalopt", help="Evolve an EvaluatorSpec from pairwise human preferences.")
+    p_evalopt.add_argument("--seed", required=True, type=Path, help="Seed EvaluatorSpec JSON file.")
+    p_evalopt.add_argument("--pairs", required=True, type=Path, help="Pairwise preferences JSONL file.")
+    p_evalopt.add_argument("--out", required=True, type=Path, help="Output directory for final.json and state.json.")
+    p_evalopt.add_argument("--model", default="auto", help="Model ID for judging and proposing revisions (default: auto).")
+    p_evalopt.add_argument("--steps", type=int, default=4, help="Maximum evolution steps (default: 4).")
+    p_evalopt.add_argument("--max-stage", type=int, default=2, help="Max staged attempts per direction (default: 2).")
+    p_evalopt.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
 
     return parser
 
@@ -190,9 +219,85 @@ def _select_session(args: argparse.Namespace, cwd: Path) -> Path:
     return make_session_dir(cwd)
 
 
+def _load_skills_from_args(args: argparse.Namespace) -> tuple[LocalSkillProvider | None, str | None]:
+    skill_paths = list(getattr(args, "skills", None) or [])
+    provider = LocalSkillProvider.from_paths(skill_paths) if skill_paths else None
+    skill_file = getattr(args, "skill_file", None)
+    active_md = skill_file.read_text(encoding="utf-8") if skill_file is not None else None
+    return provider, active_md
+
+
+async def _cmd_eval(args: argparse.Namespace) -> int:
+    tasks = load_task_suite(args.suite, split=args.split)
+    provider, active_md = _load_skills_from_args(args)
+    judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
+    err = Console(stderr=True)
+    out = Console()
+
+    report = await run_eval_suite(
+        tasks,
+        model=args.model,
+        judge_spec=judge_spec,
+        judge_model=args.judge_model,
+        skill_provider=provider,
+        active_skill_markdown=active_md,
+        copilot_home=args.copilot_home,
+        isolated_workdir=not args.no_isolate,
+        observer=_make_observer(err, stream_text_to=None),
+    )
+
+    table = Table(title=f"agentopt eval ({report.passed}/{report.total} passed)")
+    table.add_column("Task")
+    table.add_column("Split")
+    table.add_column("Hard", justify="right")
+    table.add_column("Soft", justify="right")
+    table.add_column("Skills")
+    table.add_column("Rationale")
+    for o in report.outcomes:
+        table.add_row(
+            o.task_id,
+            o.split,
+            f"{o.score.hard:.2f}",
+            f"{o.score.soft:.2f}",
+            ", ".join(o.skills_read) or "-",
+            o.score.rationale[:80],
+        )
+    out.print(table)
+    out.print(
+        f"mean_hard={report.mean_hard:.4f}  mean_soft={report.mean_soft:.4f}  "
+        f"tokens_in={report.total_input_tokens:,}  tokens_out={report.total_output_tokens:,}"
+    )
+    if args.out is not None:
+        write_suite_report(report, args.out)
+        out.print(f"Wrote report to {args.out}")
+    return 0 if report.passed == report.total else 1
+
+
+async def _cmd_evalopt(args: argparse.Namespace) -> int:
+    seed = EvaluatorSpec.load(args.seed)
+    pairs = load_preference_pairs(args.pairs)
+    out = Console()
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+        res = await evolve_evaluator(
+            seed,
+            pairs,
+            caller,
+            steps=args.steps,
+            max_stage_per_direction=args.max_stage,
+            out_dir=args.out,
+        )
+    out.print(
+        f"EvalOpt complete: confirm accuracy {res.baseline_confirm_accuracy:.4f} -> {res.best_confirm_accuracy:.4f} "
+        f"({len(res.history)} steps)"
+    )
+    out.print(f"Saved best evaluator spec to {args.out / 'final.json'}")
+    return 0
+
+
 async def _cmd_headless(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     session_dir = _select_session(args, cwd)
+    provider, active_md = _load_skills_from_args(args)
     cfg = RuntimeConfig(
         model=args.model or RuntimeConfig().model,
         workdir=cwd,
@@ -206,6 +311,8 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         cfg,
         session_dir=session_dir,
         observer=_make_observer(err, stream_text_to=None),
+        skill_provider=provider,
+        active_skill_markdown=active_md,
     ) as harness:
         res = await harness.run(args.prompt)
 
@@ -217,6 +324,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
                     "reply": res.reply,
                     "meter": res.meter,
                     "reloads": res.reloads,
+                    "skills_read": res.skills_read,
                     "errors": res.errors,
                 },
                 indent=2,
@@ -233,6 +341,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
 
     cwd = Path.cwd()
     session_dir = _select_session(args, cwd)
+    provider, active_md = _load_skills_from_args(args)
     cfg = RuntimeConfig(
         model=args.model or RuntimeConfig().model,
         workdir=cwd,
@@ -253,6 +362,8 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         session_dir=session_dir,
         observer=_make_observer(err, stream_text_to=out),
         permission_policy=PermissionPolicy(mode=cfg.permission_mode),
+        skill_provider=provider,
+        active_skill_markdown=active_md,
     ) as harness:
         while True:
             try:
@@ -300,6 +411,10 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_models(args))
         elif args.subcommand == "check":
             code = asyncio.run(_cmd_check(args))
+        elif args.subcommand == "eval":
+            code = asyncio.run(_cmd_eval(args))
+        elif args.subcommand == "evalopt":
+            code = asyncio.run(_cmd_evalopt(args))
         elif args.prompt is not None:
             code = asyncio.run(_cmd_headless(args))
         else:

@@ -30,9 +30,20 @@ from agentopt.transcript import IMAGE_PART_DOC, TranscriptError, TranscriptStore
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
 
 
-def render_system_prompt(transcript_path: Path, template_path: Path = PROMPT_TEMPLATE_PATH) -> str:
+def render_system_prompt(
+    transcript_path: Path,
+    template_path: Path = PROMPT_TEMPLATE_PATH,
+    *,
+    skill_catalog_block: str = "",
+    active_skill_markdown: str | None = None,
+) -> str:
     raw = template_path.read_text(encoding="utf-8")
-    return raw.replace("{transcript_path}", str(transcript_path)).replace("{image_part}", IMAGE_PART_DOC)
+    prompt = raw.replace("{transcript_path}", str(transcript_path)).replace("{image_part}", IMAGE_PART_DOC)
+    if skill_catalog_block.strip():
+        prompt = f"{prompt.rstrip()}\n\n{skill_catalog_block.strip()}\n"
+    if active_skill_markdown and active_skill_markdown.strip():
+        prompt = f"{prompt.rstrip()}\n\n## Active Skill\n{active_skill_markdown.strip()}\n"
+    return prompt
 
 
 @dataclass
@@ -41,6 +52,7 @@ class RunResult:
     reply: str
     meter: dict[str, Any]
     reloads: int = 0
+    skills_read: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -58,6 +70,7 @@ class AgentOptHarness:
         observer: Observer | None = None,
         permission_policy: PermissionPolicy | None = None,
         skill_provider: Any | None = None,
+        active_skill_markdown: str | None = None,
         client_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.config = config
@@ -65,13 +78,23 @@ class AgentOptHarness:
         self.observer = observer
         self.permission_policy = permission_policy or PermissionPolicy(mode=config.permission_mode)
         self.skill_provider = skill_provider
+        self.active_skill_markdown = active_skill_markdown
         self._client_factory = client_factory or self._default_client_factory
 
         self.transcript = TranscriptStore(self.session_dir)
         self.transcript.load_existing()
         self.meter = Meter()
         self.trajectory = TrajectoryLogger(self.session_dir)
-        self.prompt = render_system_prompt(self.transcript.path)
+        catalog_block = (
+            skill_provider.format_catalog_prompt()
+            if skill_provider is not None and hasattr(skill_provider, "format_catalog_prompt")
+            else ""
+        )
+        self.prompt = render_system_prompt(
+            self.transcript.path,
+            skill_catalog_block=catalog_block,
+            active_skill_markdown=active_skill_markdown,
+        )
         self._tool_call_seq = 0
         self._client: Any | None = None
         self._session: Any | None = None
@@ -252,10 +275,11 @@ class AgentOptHarness:
             if self.skill_provider is not None
             else {"enabled": False}
         )
+        available_tools = ["custom:bash", "skill"] if self.skill_provider is not None else ["custom:bash"]
         params: dict[str, Any] = {
             "model": self.config.model,
             "system_message": {"mode": "replace", "content": self.prompt},
-            "tools": {"definitions": [bash_tool], "available_tools": ["custom:bash"]},
+            "tools": {"definitions": [bash_tool], "available_tools": available_tools},
             "permissions": {"on_request": self.permission_policy},
             "enable_config_discovery": False,
             "instructions": {"skip_custom_instructions": True},
@@ -372,12 +396,24 @@ class AgentOptHarness:
             break
 
         self._active_state = None
-        self.trajectory.record("run_complete", reply_chars=len(final_reply), meter=self.meter.to_dict(), reloads=reloads)
+        skills_read = (
+            self.skill_provider.skills_read()
+            if self.skill_provider is not None and hasattr(self.skill_provider, "skills_read")
+            else []
+        )
+        self.trajectory.record(
+            "run_complete",
+            reply_chars=len(final_reply),
+            meter=self.meter.to_dict(),
+            reloads=reloads,
+            skills_read=skills_read,
+        )
         return RunResult(
             session_dir=self.session_dir,
             reply=final_reply,
             meter=self.meter.to_dict(),
             reloads=reloads,
+            skills_read=skills_read,
             errors=errors,
         )
 
