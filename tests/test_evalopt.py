@@ -55,9 +55,9 @@ class _SimulatedEvalOptCaller:
             return json.dumps({"observations": obs, "evidence": {k: f"observed {v}" for k, v in obs.items()}})
 
         # Evolution proposal call:
-        # Step 1: inconclusive (staged) — adds verified field with 0 weights
-        # Step 2: confirms — assigns positive weight to verified=yes
-        # Step 3: regresses (rolled back) — flips weight negative
+        # Step 1: inconclusive (staged): adds verified field with 0 weights
+        # Step 2: confirms: assigns positive weight to verified=yes
+        # Step 3: regresses (rolled back): flips weight negative
         self.propose_step += 1
         if self.propose_step == 1:
             return json.dumps(

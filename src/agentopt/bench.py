@@ -1,0 +1,278 @@
+"""SkillLens-style cross-model skill transfer matrix.
+
+Evaluates a task suite on every (model x skill variant) cell, always including a
+no-skill baseline per model, then reports:
+
+* ``delta_hard`` / ``delta_soft``: variant minus the same model's baseline.
+* ``negative_transfer``: True when a skill makes a model worse (delta_hard < 0).
+* Target Evolvability per model: mean delta across all skill variants, i.e. how
+  much that model benefits from skills in general.
+* Efficacy per skill: mean delta across all models, i.e. how well that skill
+  transfers beyond the model it was written or optimized on.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from agentopt.eval_runner import SuiteReport, run_eval_suite
+from agentopt.evaluators import EvaluatorSpec
+from agentopt.skills import LocalSkillProvider, parse_frontmatter
+from agentopt.tasks import EvalTask
+
+BASELINE = "baseline"
+
+
+@dataclass
+class SkillVariant:
+    """One skill condition: pinned markdown, a SkillProvider directory set, or neither (baseline)."""
+
+    name: str
+    markdown: str | None = None
+    skill_paths: list[Path] = field(default_factory=list)
+
+    def provider(self) -> LocalSkillProvider | None:
+        return LocalSkillProvider.from_paths(self.skill_paths) if self.skill_paths else None
+
+    def to_dict(self) -> dict[str, Any]:
+        kind = "pinned" if self.markdown is not None else ("provider" if self.skill_paths else "none")
+        return {"name": self.name, "kind": kind, "skill_paths": [str(p) for p in self.skill_paths]}
+
+
+def _unique_name(base: str, taken: set[str]) -> str:
+    name = base or "skill"
+    idx = 2
+    while name in taken:
+        name = f"{base}-{idx}"
+        idx += 1
+    taken.add(name)
+    return name
+
+
+def build_variants(skill_files: list[Path] | None = None, skill_dirs: list[Path] | None = None) -> list[SkillVariant]:
+    """Build named skill variants from CLI inputs (baseline is added by the bench itself)."""
+    taken = {BASELINE}
+    variants: list[SkillVariant] = []
+    for path in skill_files or []:
+        md = Path(path).read_text(encoding="utf-8")
+        meta, _ = parse_frontmatter(md)
+        default = path.parent.name if path.name.lower() == "skill.md" else path.stem
+        variants.append(SkillVariant(name=_unique_name(str(meta.get("name") or default), taken), markdown=md))
+    for path in skill_dirs or []:
+        p = Path(path)
+        default = p.parent.name if p.is_file() and p.name.lower() == "skill.md" else p.name
+        variants.append(SkillVariant(name=_unique_name(default, taken), skill_paths=[p]))
+    return variants
+
+
+@dataclass
+class BenchCell:
+    model: str
+    skill: str
+    mean_hard: float
+    mean_soft: float
+    passed: int
+    total: int
+    delta_hard: float = 0.0
+    delta_soft: float = 0.0
+    negative_transfer: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "skill": self.skill,
+            "mean_hard": self.mean_hard,
+            "mean_soft": self.mean_soft,
+            "passed": self.passed,
+            "total": self.total,
+            "delta_hard": self.delta_hard,
+            "delta_soft": self.delta_soft,
+            "negative_transfer": self.negative_transfer,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        }
+
+
+@dataclass
+class BenchResult:
+    models: list[str]
+    skills: list[str]  # excludes baseline
+    cells: list[BenchCell]
+    target_evolvability: dict[str, dict[str, float]]
+    skill_efficacy: dict[str, dict[str, float]]
+    reports: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def cell(self, model: str, skill: str) -> BenchCell:
+        for c in self.cells:
+            if c.model == model and c.skill == skill:
+                return c
+        raise KeyError((model, skill))
+
+    @property
+    def negative_transfers(self) -> list[BenchCell]:
+        return [c for c in self.cells if c.negative_transfer]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "models": self.models,
+            "skills": self.skills,
+            "baseline": BASELINE,
+            "cells": [c.to_dict() for c in self.cells],
+            "target_evolvability": self.target_evolvability,
+            "skill_efficacy": self.skill_efficacy,
+            "negative_transfer": [{"model": c.model, "skill": c.skill, "delta_hard": c.delta_hard} for c in self.negative_transfers],
+            "reports": self.reports,
+        }
+
+
+def _mean(values: list[float]) -> float:
+    return round(sum(values) / len(values), 4) if values else 0.0
+
+
+def compute_transfer_matrix(
+    reports: dict[tuple[str, str], SuiteReport],
+    models: list[str],
+    skills: list[str],
+    *,
+    include_reports: bool = False,
+) -> BenchResult:
+    """Pure aggregation: turn per-cell SuiteReports into deltas, flags, and marginal means."""
+    cells: list[BenchCell] = []
+    for model in models:
+        base = reports[(model, BASELINE)]
+        for skill in [BASELINE, *skills]:
+            rep = reports[(model, skill)]
+            d_hard = round(rep.mean_hard - base.mean_hard, 4)
+            d_soft = round(rep.mean_soft - base.mean_soft, 4)
+            cells.append(
+                BenchCell(
+                    model=model,
+                    skill=skill,
+                    mean_hard=rep.mean_hard,
+                    mean_soft=rep.mean_soft,
+                    passed=rep.passed,
+                    total=rep.total,
+                    delta_hard=d_hard,
+                    delta_soft=d_soft,
+                    negative_transfer=skill != BASELINE and d_hard < 0,
+                    input_tokens=rep.total_input_tokens,
+                    output_tokens=rep.total_output_tokens,
+                )
+            )
+
+    def _deltas(pred: Callable[[BenchCell], bool]) -> dict[str, float]:
+        chosen = [c for c in cells if c.skill != BASELINE and pred(c)]
+        return {
+            "mean_delta_hard": _mean([c.delta_hard for c in chosen]),
+            "mean_delta_soft": _mean([c.delta_soft for c in chosen]),
+            "negative_count": float(sum(1 for c in chosen if c.negative_transfer)),
+        }
+
+    evolvability = {m: _deltas(lambda c, m=m: c.model == m) for m in models}
+    efficacy = {s: _deltas(lambda c, s=s: c.skill == s) for s in skills}
+    raw = (
+        {f"{m}::{s}": reports[(m, s)].to_dict() for m in models for s in [BASELINE, *skills]}
+        if include_reports
+        else {}
+    )
+    return BenchResult(
+        models=list(models),
+        skills=list(skills),
+        cells=cells,
+        target_evolvability=evolvability,
+        skill_efficacy=efficacy,
+        reports=raw,
+    )
+
+
+EvalFn = Callable[..., Awaitable[SuiteReport]]
+
+
+async def run_transfer_bench(
+    tasks: list[EvalTask],
+    models: list[str],
+    variants: list[SkillVariant],
+    *,
+    judge_spec: EvaluatorSpec | None = None,
+    judge_model: str | None = None,
+    workers: int = 1,
+    rollouts_k: int = 1,
+    copilot_home: Path | None = None,
+    client_factory: Callable[[Path], Any] | None = None,
+    mcp_servers: dict[str, Any] | None = None,
+    observer: Any = None,
+    eval_fn: EvalFn | None = None,
+    on_cell: Callable[[str, str, SuiteReport], Any] | None = None,
+) -> BenchResult:
+    """Evaluate baseline plus every skill variant on every model and build the transfer matrix."""
+    if not models:
+        raise ValueError("bench needs at least one model")
+    if not tasks:
+        raise ValueError("bench needs at least one task")
+    run = eval_fn or run_eval_suite
+    all_variants = [SkillVariant(name=BASELINE), *variants]
+    reports: dict[tuple[str, str], SuiteReport] = {}
+    for model in models:
+        for variant in all_variants:
+            rep = await run(
+                tasks,
+                model=model,
+                judge_spec=judge_spec,
+                judge_model=judge_model,
+                skill_provider=variant.provider(),
+                active_skill_markdown=variant.markdown,
+                copilot_home=copilot_home,
+                observer=observer,
+                client_factory=client_factory,
+                workers=workers,
+                rollouts_k=rollouts_k,
+                mcp_servers=mcp_servers,
+            )
+            reports[(model, variant.name)] = rep
+            if on_cell is not None:
+                on_cell(model, variant.name, rep)
+    return compute_transfer_matrix(reports, models, [v.name for v in variants], include_reports=True)
+
+
+def write_bench_result(result: BenchResult, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _fmt_delta(delta: float) -> str:
+    return f"{delta:+.2f}"
+
+
+def render_bench_table(result: BenchResult) -> Any:
+    """Build a Rich table: rows are models, columns are baseline plus each skill (hard and delta)."""
+    from rich.table import Table
+
+    table = Table(title="agentopt bench: skill transfer matrix (mean hard, delta vs baseline)")
+    table.add_column("Model")
+    table.add_column(BASELINE, justify="right")
+    for skill in result.skills:
+        table.add_column(skill, justify="right")
+    table.add_column("Evolvability", justify="right")
+    for model in result.models:
+        row = [model, f"{result.cell(model, BASELINE).mean_hard:.2f}"]
+        for skill in result.skills:
+            c = result.cell(model, skill)
+            color = "red" if c.negative_transfer else ("green" if c.delta_hard > 0 else "dim")
+            flag = " !" if c.negative_transfer else ""
+            row.append(f"{c.mean_hard:.2f} [{color}]({_fmt_delta(c.delta_hard)}){flag}[/{color}]")
+        row.append(_fmt_delta(result.target_evolvability[model]["mean_delta_hard"]))
+        table.add_row(*row)
+    if result.skills:
+        table.add_section()
+        table.add_row(
+            "[bold]Efficacy[/bold]",
+            "-",
+            *[_fmt_delta(result.skill_efficacy[s]["mean_delta_hard"]) for s in result.skills],
+            "",
+        )
+    return table

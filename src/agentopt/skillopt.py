@@ -335,6 +335,9 @@ async def optimize_skill(
     copilot_home: Path | None = None,
     out_dir: Path | None = None,
     client_factory: Callable[[Path], Any] | None = None,
+    workers: int = 1,
+    rollouts_k: int = 1,
+    mcp_servers: dict[str, Any] | None = None,
 ) -> OptimizationResult:
     """Run the closed-loop SkillOpt optimization over train/dev/(optional test) splits."""
     train_tasks = [t for t in tasks if t.split == "train"]
@@ -374,6 +377,9 @@ async def optimize_skill(
                 skill_provider=provider,
                 copilot_home=copilot_home,
                 client_factory=client_factory,
+                workers=workers,
+                rollouts_k=rollouts_k,
+                mcp_servers=mcp_servers,
             )
         return await run_eval_suite(
             split_tasks,
@@ -383,6 +389,9 @@ async def optimize_skill(
             active_skill_markdown=skill_md,
             copilot_home=copilot_home,
             client_factory=client_factory,
+            workers=workers,
+            rollouts_k=rollouts_k,
+            mcp_servers=mcp_servers,
         )
 
     best_skill = base_skill

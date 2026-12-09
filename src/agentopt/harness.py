@@ -76,8 +76,11 @@ class AgentOptHarness:
         skill_provider: Any | None = None,
         active_skill_markdown: str | None = None,
         client_factory: Callable[[Path], Any] | None = None,
+        mcp_servers: dict[str, Any] | None = None,
     ) -> None:
         self.config = config
+        if mcp_servers is not None:
+            config.mcp_servers = mcp_servers
         self.session_dir = session_dir or make_session_dir(config.workdir)
         self.observer = observer
         self.permission_policy = permission_policy or PermissionPolicy(mode=config.permission_mode)
@@ -120,6 +123,10 @@ class AgentOptHarness:
             mode="empty",
             runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
         )
+
+    @property
+    def mcp_servers(self) -> dict[str, Any] | None:
+        return self.config.mcp_servers or None
 
     def _emit(self, kind: str, **data: Any) -> None:
         if self.observer is not None:
@@ -377,6 +384,11 @@ class AgentOptHarness:
             else {"enabled": False}
         )
         available_tools = ["custom:bash", "skill"] if self.skill_provider is not None else ["custom:bash"]
+        mcp_servers = self.mcp_servers
+        if mcp_servers:
+            # In mode="empty" the allowlist covers MCP tools too; per-server "tools" lists
+            # still narrow which tools each server exposes.
+            available_tools.append("mcp:*")
         params: dict[str, Any] = {
             "model": self.config.model,
             "system_message": {"mode": "replace", "content": self.prompt},
@@ -395,6 +407,8 @@ class AgentOptHarness:
             "github": {"fetch_managed_settings": self.config.fetch_managed_settings},
             "events": {"streaming": True},
         }
+        if mcp_servers:
+            params["mcp"] = {"servers": mcp_servers}
         if self.config.reasoning_effort:
             params["inference"] = {"reasoning_effort": self.config.reasoning_effort}
 

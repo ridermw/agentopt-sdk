@@ -12,7 +12,10 @@ Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) resea
   - **Phase 1 (implemented):** Freehand-on-Copilot-SDK core CLI, editable `transcript.json` with on-edit session sync, per-turn meter, policy-compliant permissions, and structured JSONL trajectories.
   - **Phase 2 (implemented):** Pluggable Copilot SDK `SkillProvider` (`--skills`, `--skill-file`), deterministic verifiers + EvalOpt-style structured rubric judges (`agentopt eval`), and depth-first preference-driven evaluator evolution (`agentopt evalopt`).
   - **Phase 3 (implemented):** Closed-loop SkillOpt text-space skill optimizer (`agentopt optimize`) with the SkillLens meta-skill rubric, bounded edits, rejected-edit buffer, held-out validation gate, slow updates, plus local session harvesting and staged skill adoption (`agentopt sleep` / `agentopt adopt`).
-  - **Resource2Skill-style distillation:** `agentopt distill` turns local docs and source files into a SKILL.md under the SkillLens rubric.
+  - **Resource2Skill-style distillation:** `agentopt distill` turns local docs and source files into a SKILL.md under the SkillLens rubric, and `--mcp-config` passes MCP servers through to the agent session.
+  - **EnvOpt-lite (`agentopt envgen`):** builds a failure behavior map from eval reports or local sessions and synthesizes probed tasks with deterministic verifiers.
+  - **SkillLens transfer (`agentopt bench`):** a models x skills matrix with deltas vs. a no-skill baseline, negative-transfer flags, Target Evolvability, and skill Efficacy.
+  - **EvalOpt mining (`agentopt mine`):** selects high-disagreement candidate pairs for blinded human rating and turns answers into `evalopt` preference pairs.
 
 ## Requirements
 
@@ -48,6 +51,10 @@ agentopt optimize --suite tasks.jsonl --out runs/opt --executor auto --optimizer
 agentopt sleep --project . --skill ./skills/local/SKILL.md
 agentopt adopt
 agentopt distill --from ./docs --from ./src --name my-project --out ./skills/my-project
+agentopt envgen --from-report report.json --out runs/envgen/tasks.jsonl --count 6
+agentopt bench --suite tasks.jsonl --models gpt-5,claude-sonnet-4.5 --skill-file skills/a/SKILL.md --out bench.json
+agentopt mine select --pool pool.json --out runs/mine --max-pairs 20
+agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl
 ```
 
 ### Interactive REPL
@@ -74,6 +81,30 @@ Press **Ctrl+C** during a turn to interrupt it: the harness aborts the SDK turn,
 agentopt distill --from README.md --from docs/ --name release-runbook \
   --goal "cut and verify a release" --out skills/release-runbook --model auto
 ```
+
+### Parallel and Repeated Rollouts
+
+`agentopt eval`, `agentopt optimize`, and `agentopt bench` accept `--workers N` (bounded concurrency, each rollout in its own temp directory) and `--rollouts-k K` (run every task K times and average hard/soft scores; a task counts as passed only if every rollout passes). Defaults of `--workers 1 --rollouts-k 1` keep the original sequential behavior (`bench` defaults to `--workers 2`).
+
+### MCP Servers
+
+Pass `--mcp-config PATH` to `agentopt` (REPL or `-p`) or `agentopt eval` to attach MCP servers to the Copilot SDK session. The file may be `{"mcpServers": {...}}` or a direct `{name: config}` mapping using the SDK server fields (`command`/`args`/`env` for stdio, `type` + `url` for http/sse). A server without a `tools` list exposes all of its tools. The harness forwards servers as `create_session(mcp={"servers": ...})` and adds `mcp:*` to the session tool allowlist next to `custom:bash`.
+
+```json
+{"mcpServers": {"docs": {"command": "my-docs-mcp", "args": ["--stdio"], "tools": ["*"]}}}
+```
+
+### EnvOpt-lite Task Generation
+
+`agentopt envgen` reads failures from an eval report (`--from-report report.json`, optionally `--suite` to attach tags) or harvested local sessions (`--from-sessions [--project PATH]`), clusters them into failure modes in `behavior_map.json`, and asks a model for `--count` targeted tasks with `setup_cmd`, a deterministic verifier (`shell`, `contains`, `regex`), and an optional `reference_solution_cmd`. Every task is probed in a fresh temp directory: setup must exit 0, the verifier must fail before any solution runs, and the reference solution (if any) must make it pass. Rejected tasks and reasons are recorded in `behavior_map.json`; accepted tasks go to `--out` (use `--append` to add to an existing suite without duplicate IDs).
+
+### Skill Transfer Bench
+
+`agentopt bench --suite tasks.jsonl --models M1,M2 [--skill-file SKILL.md ...] [--skills DIR ...] [--split dev]` evaluates a no-skill baseline plus each skill variant on every model and prints a matrix of mean hard scores with the delta vs. baseline. Cells with `delta_hard < 0` are flagged as negative transfer. The last column is each model's Target Evolvability (mean delta over skills) and the bottom row is each skill's Efficacy (mean delta over models). Full per-cell reports are written to `--out`.
+
+### Preference Mining
+
+`agentopt mine select --pool pool.json --out runs/mine` scores each candidate in a pool (`[{input_id, task, candidates: [{id, content}]}]`) with deterministic length, structure, and code-density signals plus any `--judge spec.json` evaluators, then picks the `--max-pairs` pairs whose signals disagree most, reserving `--anchor-ratio` for high-agreement anchor pairs that check rater quality. It writes `questions.jsonl` (blinded, A/B order randomized by `--seed`) for raters and a private `blind_key.json`. After rating, `agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl` reads `{question_id, rater, answer: "A"|"B"|"tie"}` records, takes the majority winner with `human_share`, drops ties, reports anchor agreement per rater, and writes pairs ready for `agentopt evalopt --pairs`.
 
 ### Examples Starter Kit
 

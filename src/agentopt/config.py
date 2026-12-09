@@ -151,6 +151,7 @@ class RuntimeConfig:
     copilot_home: Path | None = None
     max_reloads: int = 100
     fetch_managed_settings: bool = True
+    mcp_servers: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,4 +162,37 @@ class RuntimeConfig:
             "permission_mode": self.permission_mode,
             "reasoning_effort": self.reasoning_effort,
             "fetch_managed_settings": self.fetch_managed_settings,
+            "mcp_servers": sorted(self.mcp_servers) if self.mcp_servers else [],
         }
+
+
+def normalize_mcp_servers(data: Any) -> dict[str, Any]:
+    """Normalize an MCP config into the Copilot SDK ``mcp.servers`` mapping.
+
+    Accepts either ``{"mcpServers": {...}}`` (the common client config layout),
+    ``{"servers": {...}}``, or a direct ``{name: server_config}`` mapping. Every
+    server must be a JSON object; a missing ``tools`` allowlist defaults to
+    ``["*"]`` (all tools of that server), since the SDK treats ``[]`` as none.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("MCP config must be a JSON object.")
+    if isinstance(data.get("mcpServers"), dict):
+        data = data["mcpServers"]
+    elif isinstance(data.get("servers"), dict) and all(isinstance(v, dict) for v in data["servers"].values()):
+        data = data["servers"]
+    servers: dict[str, Any] = {}
+    for name, cfg in data.items():
+        if not isinstance(cfg, dict):
+            raise ValueError(f"MCP server {name!r} must be a JSON object.")
+        if not cfg.get("command") and not cfg.get("url"):
+            raise ValueError(f"MCP server {name!r} needs a 'command' (stdio) or 'url' (http/sse).")
+        entry = dict(cfg)
+        if "tools" not in entry:
+            entry["tools"] = ["*"]
+        servers[str(name)] = entry
+    return servers
+
+
+def load_mcp_config(path: Path) -> dict[str, Any]:
+    """Load and normalize an MCP server config JSON file (see normalize_mcp_servers)."""
+    return normalize_mcp_servers(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))

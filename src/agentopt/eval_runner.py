@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ class TaskRunOutcome:
     skills_read: list[str]
     session_dir: str
     errors: list[str] = field(default_factory=list)
+    rollouts: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +46,7 @@ class TaskRunOutcome:
             "skills_read": self.skills_read,
             "session_dir": self.session_dir,
             "errors": self.errors,
+            "rollouts": self.rollouts,
         }
 
 
@@ -56,6 +59,7 @@ class SuiteReport:
     total_input_tokens: int
     total_output_tokens: int
     outcomes: list[TaskRunOutcome]
+    rollouts_k: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,8 +69,166 @@ class SuiteReport:
             "mean_soft": self.mean_soft,
             "total_input_tokens": self.total_input_tokens,
             "total_output_tokens": self.total_output_tokens,
+            "rollouts_k": self.rollouts_k,
             "outcomes": [o.to_dict() for o in self.outcomes],
         }
+
+
+async def _run_single_rollout(
+    task: EvalTask,
+    *,
+    model: str,
+    judge: CopilotJudge | None,
+    skill_provider: LocalSkillProvider | None,
+    active_skill_markdown: str | None,
+    copilot_home: Path | None,
+    isolated_workdir: bool,
+    base_workdir: Path | None,
+    observer: Observer | None,
+    client_factory: Callable[[Path], Any] | None,
+    mcp_servers: dict[str, Any] | None,
+) -> TaskRunOutcome:
+    """Run one task once (one rollout) and score the resulting trajectory."""
+    if skill_provider is not None:
+        skill_provider.reset_read_log()
+
+    if isolated_workdir:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix=f"agentopt-eval-{task.id}-")
+        workdir = Path(tmp_ctx.name)
+    else:
+        tmp_ctx = None
+        workdir = (base_workdir or Path.cwd()).resolve()
+
+    try:
+        if task.setup_cmd:
+            setup_res = await asyncio.to_thread(
+                run_bash_sync, task.setup_cmd, workdir=workdir, timeout_s=task.timeout_s or 120
+            )
+            if setup_res.exit_code != 0:
+                return TaskRunOutcome(
+                    task_id=task.id,
+                    split=task.split,
+                    reply="",
+                    score=EvalScore(0.0, 0.0, f"setup_cmd failed (exit={setup_res.exit_code})"),
+                    meter={},
+                    skills_read=[],
+                    session_dir="",
+                    errors=[setup_res.llm_output],
+                )
+
+        session_dir = make_session_dir(workdir)
+        cfg = RuntimeConfig(
+            model=model,
+            workdir=workdir,
+            bash_timeout_s=task.timeout_s or 120,
+            permission_mode="auto",
+            copilot_home=copilot_home,
+            mcp_servers=mcp_servers,
+        )
+        async with AgentOptHarness(
+            cfg,
+            session_dir=session_dir,
+            observer=observer,
+            permission_policy=PermissionPolicy(mode="auto"),
+            skill_provider=skill_provider,
+            active_skill_markdown=active_skill_markdown,
+            client_factory=client_factory,
+        ) as harness:
+            res = await harness.run(task.prompt)
+            events = harness.trajectory.read_all()
+
+        used_skills = skill_provider.skills_read() if skill_provider is not None else []
+        det_score = await asyncio.to_thread(
+            score_deterministic,
+            task,
+            reply=res.reply,
+            workdir=workdir,
+            trajectory_events=events,
+            skills_read=used_skills,
+        )
+
+        if judge is not None and det_score is None:
+            score = await judge.score(task.prompt, res.reply, tags=task.tags)
+        elif judge is not None and det_score is not None:
+            j_score = await judge.score(task.prompt, res.reply, tags=task.tags)
+            score = EvalScore(
+                hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
+                soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
+                rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
+                observations=j_score.observations,
+                details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+            )
+        elif det_score is not None:
+            score = det_score
+        else:
+            score = EvalScore(1.0 if not res.errors and res.reply.strip() else 0.0, 0.0, "no verifier or judge")
+
+        return TaskRunOutcome(
+            task_id=task.id,
+            split=task.split,
+            reply=res.reply,
+            score=score,
+            meter=res.meter,
+            skills_read=used_skills,
+            session_dir=str(res.session_dir),
+            errors=res.errors,
+        )
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+def aggregate_rollouts(rollouts: list[TaskRunOutcome]) -> TaskRunOutcome:
+    """Average hard/soft scores across k rollouts of the same task.
+
+    A single rollout is returned unchanged so k=1 stays fully backwards compatible.
+    Token meters are summed so cost accounting reflects every rollout.
+    """
+    if not rollouts:
+        raise ValueError("aggregate_rollouts requires at least one rollout")
+    if len(rollouts) == 1:
+        return rollouts[0]
+    k = len(rollouts)
+    first = rollouts[0]
+    hard = round(sum(r.score.hard for r in rollouts) / k, 4)
+    soft = round(sum(r.score.soft for r in rollouts) / k, 4)
+    meter: dict[str, Any] = {}
+    for r in rollouts:
+        for key, val in r.meter.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                meter[key] = meter.get(key, 0) + val
+    skills: list[str] = []
+    for r in rollouts:
+        for name in r.skills_read:
+            if name not in skills:
+                skills.append(name)
+    errors = [e for r in rollouts for e in r.errors]
+    passes = sum(1 for r in rollouts if r.score.hard >= 1.0)
+    score = EvalScore(
+        hard=hard,
+        soft=soft,
+        rationale=f"{passes}/{k} rollouts passed; first: {first.score.rationale}",
+        observations=first.score.observations,
+        details={"rollouts": [r.score.to_dict() for r in rollouts]},
+    )
+    return TaskRunOutcome(
+        task_id=first.task_id,
+        split=first.split,
+        reply=first.reply,
+        score=score,
+        meter=meter,
+        skills_read=skills,
+        session_dir=first.session_dir,
+        errors=errors,
+        rollouts=k,
+    )
+
+
+def _clone_provider(provider: LocalSkillProvider | None) -> LocalSkillProvider | None:
+    """Give each concurrent rollout its own read log so skill attribution stays accurate."""
+    if provider is None:
+        return None
+    return LocalSkillProvider.from_entries(list(provider.skills.values()))
 
 
 async def run_eval_suite(
@@ -82,9 +244,18 @@ async def run_eval_suite(
     base_workdir: Path | None = None,
     observer: Observer | None = None,
     client_factory: Callable[[Path], Any] | None = None,
+    workers: int = 1,
+    rollouts_k: int = 1,
+    mcp_servers: dict[str, Any] | None = None,
 ) -> SuiteReport:
-    """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory."""
-    outcomes: list[TaskRunOutcome] = []
+    """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory.
+
+    ``workers`` bounds how many rollouts run concurrently (asyncio.Semaphore) and
+    ``rollouts_k`` repeats every task k times, averaging hard/soft scores. With the
+    defaults (1, 1) execution is strictly sequential, matching earlier behavior.
+    """
+    workers = max(1, int(workers))
+    rollouts_k = max(1, int(rollouts_k))
     judge_caller: CopilotSdkTextCaller | None = None
     judge: CopilotJudge | None = None
     if judge_spec is not None:
@@ -96,100 +267,41 @@ async def run_eval_suite(
         await judge_caller.start()
         judge = CopilotJudge(judge_spec, judge_caller)
 
+    if not isolated_workdir and workers > 1:
+        # Concurrent rollouts in one shared directory would trample each other's files.
+        workers = 1
+
+    semaphore = asyncio.Semaphore(workers)
+
+    async def _one(task: EvalTask) -> TaskRunOutcome:
+        async with semaphore:
+            return await _run_single_rollout(
+                task,
+                model=model,
+                judge=judge,
+                skill_provider=skill_provider if workers == 1 else _clone_provider(skill_provider),
+                active_skill_markdown=active_skill_markdown,
+                copilot_home=copilot_home,
+                isolated_workdir=isolated_workdir,
+                base_workdir=base_workdir,
+                observer=observer,
+                client_factory=client_factory,
+                mcp_servers=mcp_servers,
+            )
+
     try:
-        for task in tasks:
-            if skill_provider is not None:
-                skill_provider.reset_read_log()
-
-            if isolated_workdir:
-                tmp_ctx = tempfile.TemporaryDirectory(prefix=f"agentopt-eval-{task.id}-")
-                workdir = Path(tmp_ctx.name)
-            else:
-                tmp_ctx = None
-                workdir = (base_workdir or Path.cwd()).resolve()
-
-            try:
-                if task.setup_cmd:
-                    setup_res = run_bash_sync(task.setup_cmd, workdir=workdir, timeout_s=task.timeout_s or 120)
-                    if setup_res.exit_code != 0:
-                        outcomes.append(
-                            TaskRunOutcome(
-                                task_id=task.id,
-                                split=task.split,
-                                reply="",
-                                score=EvalScore(0.0, 0.0, f"setup_cmd failed (exit={setup_res.exit_code})"),
-                                meter={},
-                                skills_read=[],
-                                session_dir="",
-                                errors=[setup_res.llm_output],
-                            )
-                        )
-                        continue
-
-                session_dir = make_session_dir(workdir)
-                cfg = RuntimeConfig(
-                    model=model,
-                    workdir=workdir,
-                    bash_timeout_s=task.timeout_s or 120,
-                    permission_mode="auto",
-                    copilot_home=copilot_home,
-                )
-                async with AgentOptHarness(
-                    cfg,
-                    session_dir=session_dir,
-                    observer=observer,
-                    permission_policy=PermissionPolicy(mode="auto"),
-                    skill_provider=skill_provider,
-                    active_skill_markdown=active_skill_markdown,
-                    client_factory=client_factory,
-                ) as harness:
-                    res = await harness.run(task.prompt)
-                    events = harness.trajectory.read_all()
-
-                used_skills = skill_provider.skills_read() if skill_provider is not None else []
-                det_score = score_deterministic(
-                    task,
-                    reply=res.reply,
-                    workdir=workdir,
-                    trajectory_events=events,
-                    skills_read=used_skills,
-                )
-
-                if judge is not None and det_score is None:
-                    score = await judge.score(task.prompt, res.reply, tags=task.tags)
-                elif judge is not None and det_score is not None:
-                    j_score = await judge.score(task.prompt, res.reply, tags=task.tags)
-                    score = EvalScore(
-                        hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
-                        soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
-                        rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
-                        observations=j_score.observations,
-                        details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
-                    )
-                elif det_score is not None:
-                    score = det_score
-                else:
-                    score = EvalScore(1.0 if not res.errors and res.reply.strip() else 0.0, 0.0, "no verifier or judge")
-
-                outcomes.append(
-                    TaskRunOutcome(
-                        task_id=task.id,
-                        split=task.split,
-                        reply=res.reply,
-                        score=score,
-                        meter=res.meter,
-                        skills_read=used_skills,
-                        session_dir=str(res.session_dir),
-                        errors=res.errors,
-                    )
-                )
-            finally:
-                if tmp_ctx is not None:
-                    tmp_ctx.cleanup()
+        if workers == 1:
+            per_task = []
+            for task in tasks:
+                per_task.append([await _one(task) for _ in range(rollouts_k)])
+        else:
+            flat = await asyncio.gather(*(_one(task) for task in tasks for _ in range(rollouts_k)))
+            per_task = [list(flat[i * rollouts_k : (i + 1) * rollouts_k]) for i in range(len(tasks))]
     finally:
         if judge_caller is not None:
             await judge_caller.close()
 
+    outcomes = [aggregate_rollouts(group) for group in per_task]
     total = len(outcomes)
     passed = sum(1 for o in outcomes if o.score.hard >= 1.0)
     mean_hard = round(sum(o.score.hard for o in outcomes) / total, 4) if total else 0.0
@@ -204,6 +316,7 @@ async def run_eval_suite(
         total_input_tokens=total_in,
         total_output_tokens=total_out,
         outcomes=outcomes,
+        rollouts_k=rollouts_k,
     )
 
 

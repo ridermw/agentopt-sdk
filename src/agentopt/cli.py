@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from agentopt import __version__
@@ -23,6 +24,7 @@ from agentopt.config import (
     SessionInfo,
     copilot_state_dir,
     find_latest_session,
+    load_mcp_config,
     list_sessions,
     make_session_dir,
     resolve_session_dir,
@@ -43,6 +45,26 @@ from agentopt.sleep import (
     stage_skill_proposal,
 )
 from agentopt.tasks import load_task_suite
+
+
+def _positive_int(value: str) -> int:
+    ivalue = int(value)
+    if ivalue < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return ivalue
+
+
+def _add_parallel_args(p: argparse.ArgumentParser, *, default_workers: int = 1) -> None:
+    p.add_argument(
+        "--workers", type=_positive_int, default=default_workers,
+        help=f"Concurrent task rollouts (default: {default_workers}).",
+    )
+    p.add_argument("--rollouts-k", type=_positive_int, default=1, help="Rollouts per task; scores are averaged (default: 1).")
+
+
+def _load_mcp_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+    path = getattr(args, "mcp_config", None)
+    return load_mcp_config(path) if path is not None else None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -67,6 +89,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skill-file", type=Path, help="Pin a single SKILL.md directly into the session prompt.")
     parser.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON result for headless -p runs.")
+    parser.add_argument("--mcp-config", type=Path, help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping).")
 
     sub = parser.add_subparsers(dest="subcommand")
 
@@ -96,6 +119,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--no-isolate", action="store_true", help="Run tasks in cwd instead of fresh temp directories.")
     p_eval.add_argument("--out", type=Path, help="Write JSON report to this path.")
     p_eval.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_eval.add_argument(
+        "--mcp-config", type=Path, default=argparse.SUPPRESS,
+        help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping).",
+    )
+    _add_parallel_args(p_eval)
 
     p_evalopt = sub.add_parser("evalopt", help="Evolve an EvaluatorSpec from pairwise human preferences.")
     p_evalopt.add_argument("--seed", required=True, type=Path, help="Seed EvaluatorSpec JSON file.")
@@ -121,6 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--via-provider", action="store_true", help="Serve candidate skill via SDK SkillProvider instead of pinned prompt.")
     p_opt.add_argument("--preferences", default="", help="Optional house rules / user preferences for reflection.")
     p_opt.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    _add_parallel_args(p_opt)
 
     p_sleep = sub.add_parser("sleep", help="Harvest recent local sessions, optimize a skill, and stage a proposal.")
     p_sleep.add_argument("--project", type=Path, default=Path.cwd(), help="Filter harvested sessions to this project path.")
@@ -152,6 +181,50 @@ def _build_parser() -> argparse.ArgumentParser:
     p_distill.add_argument("--max-file-chars", type=int, default=DEFAULT_MAX_FILE_CHARS, help=f"Per-file character cap (default: {DEFAULT_MAX_FILE_CHARS}).")
     p_distill.add_argument("--force", action="store_true", help="Overwrite --out if it already exists.")
     p_distill.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_envgen = sub.add_parser(
+        "envgen", help="Build a failure behavior map and synthesize probed tasks with verifiers (EnvOpt-lite)."
+    )
+    src = p_envgen.add_mutually_exclusive_group(required=True)
+    src.add_argument("--from-report", type=Path, help="An `agentopt eval --out` JSON report.")
+    src.add_argument("--from-sessions", action="store_true", help="Harvest failures from local agentopt sessions.")
+    p_envgen.add_argument("--project", type=Path, help="With --from-sessions, only harvest sessions started in this path.")
+    p_envgen.add_argument("--suite", type=Path, help="Optional suite used to attach task tags/prompts to report failures.")
+    p_envgen.add_argument("--out", required=True, type=Path, help="Output tasks JSONL (behavior_map.json is written alongside).")
+    p_envgen.add_argument("--count", type=int, default=6, help="Number of tasks to synthesize (default: 6).")
+    p_envgen.add_argument("--model", default="auto", help="Model ID used for synthesis (default: auto).")
+    p_envgen.add_argument("--append", action="store_true", help="Append to --out, skipping task IDs already present.")
+    p_envgen.add_argument("--max-sessions", type=int, default=50, help="Max sessions to harvest (default: 50).")
+    p_envgen.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_bench = sub.add_parser(
+        "bench", help="SkillLens-style transfer matrix: baseline plus each skill variant on each model."
+    )
+    p_bench.add_argument("--suite", required=True, type=Path, help="Task suite JSONL/JSON.")
+    p_bench.add_argument("--models", required=True, help="Comma-separated model IDs, e.g. M1,M2.")
+    p_bench.add_argument("--skill-file", action="append", type=Path, default=[], help="Pinned SKILL.md variant (repeatable).")
+    p_bench.add_argument("--skills", action="append", type=Path, default=[], help="SkillProvider directory variant (repeatable).")
+    p_bench.add_argument("--split", choices=["train", "dev", "test"], default="dev", help="Suite split to evaluate (default: dev).")
+    p_bench.add_argument("--judge", type=Path, help="Optional EvaluatorSpec JSON for open-ended scoring.")
+    p_bench.add_argument("--out", type=Path, default=Path("bench.json"), help="Output JSON (default: bench.json).")
+    p_bench.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    _add_parallel_args(p_bench, default_workers=2)
+
+    p_mine = sub.add_parser("mine", help="Disagreement-based preference mining for EvalOpt.")
+    mine_sub = p_mine.add_subparsers(dest="mine_command", required=True)
+    p_sel = mine_sub.add_parser("select", help="Pick high-disagreement pairs and write blinded questions.")
+    p_sel.add_argument("--pool", required=True, type=Path, help="Candidate pool JSON/JSONL.")
+    p_sel.add_argument("--out", required=True, type=Path, help="Mining directory for questions.jsonl and blind_key.json.")
+    p_sel.add_argument("--judge", action="append", type=Path, default=[], help="EvaluatorSpec JSON used as an extra signal (repeatable).")
+    p_sel.add_argument("--max-pairs", type=int, default=20, help="Number of questions to write (default: 20).")
+    p_sel.add_argument("--anchor-ratio", type=float, default=0.2, help="Fraction of high-agreement anchor pairs (default: 0.2).")
+    p_sel.add_argument("--seed", type=int, default=42, help="Seed for anchors and blinding (default: 42).")
+    p_sel.add_argument("--model", default="auto", help="Model ID for judges (default: auto).")
+    p_sel.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_ing = mine_sub.add_parser("ingest", help="Unblind rater answers into PreferencePair JSONL.")
+    p_ing.add_argument("--mining-dir", required=True, type=Path, help="Directory written by `mine select`.")
+    p_ing.add_argument("--answers", required=True, type=Path, help="Rater answers JSON/JSONL ({question_id, rater, answer}).")
+    p_ing.add_argument("--out", required=True, type=Path, help="Output pairs JSONL for `agentopt evalopt --pairs`.")
 
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
@@ -309,6 +382,9 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         copilot_home=args.copilot_home,
         isolated_workdir=not args.no_isolate,
         observer=_make_observer(err, stream_text_to=None),
+        workers=args.workers,
+        rollouts_k=args.rollouts_k,
+        mcp_servers=_load_mcp_from_args(args),
     )
 
     table = Table(title=f"agentopt eval ({report.passed}/{report.total} passed)")
@@ -380,6 +456,8 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         use_skill_provider=args.via_provider,
         copilot_home=args.copilot_home,
         out_dir=args.out,
+        workers=args.workers,
+        rollouts_k=args.rollouts_k,
     )
 
     table = Table(title="agentopt optimize")
@@ -494,6 +572,112 @@ async def _cmd_distill(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_envgen(args: argparse.Namespace) -> int:
+    from agentopt.envgen import run_envgen, signals_from_report, signals_from_sessions
+
+    out = Console()
+    if args.from_report is not None:
+        report = json.loads(args.from_report.read_text(encoding="utf-8"))
+        tasks_by_id = {t.id: t for t in load_task_suite(args.suite)} if args.suite is not None else None
+        signals = signals_from_report(report, tasks_by_id)
+        source = f"report:{args.from_report.name}"
+    else:
+        digests = harvest_sessions(project=args.project, max_sessions=args.max_sessions)
+        signals = signals_from_sessions(digests)
+        source = "sessions" + (f":{args.project.resolve().name}" if args.project is not None else "")
+    if not signals:
+        out.print("No failure signals found; nothing to target.")
+        return 0
+
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+        res = await run_envgen(
+            signals, caller, out=args.out, source=source, count=args.count, model=args.model, append=args.append
+        )
+
+    table = Table(title=f"agentopt envgen behavior map ({res.behavior_map.total_signals} signals)")
+    table.add_column("Failure mode")
+    table.add_column("Count", justify="right")
+    table.add_column("Example")
+    for mode in res.behavior_map.modes:
+        table.add_row(mode.label, str(mode.count), (mode.examples[0] if mode.examples else "")[:80])
+    out.print(table)
+    out.print(f"Accepted {len(res.accepted)} probed tasks, dropped {len(res.dropped)}.")
+    for d in res.dropped:
+        out.print(f"[dim]- dropped {escape(str(d['id']))}: {escape(str(d['reason']))}[/dim]", highlight=False)
+    if res.skipped_duplicates:
+        out.print(f"[dim]Skipped {len(res.skipped_duplicates)} duplicate task IDs already in {res.out_path}[/dim]")
+    out.print(f"Wrote {res.written} tasks to {res.out_path} and behavior map to {res.behavior_map_path}")
+    return 0
+
+
+async def _cmd_bench(args: argparse.Namespace) -> int:
+    from agentopt.bench import build_variants, render_bench_table, run_transfer_bench, write_bench_result
+
+    tasks = load_task_suite(args.suite, split=args.split)
+    if not tasks:
+        print(f"No tasks in split {args.split!r} of {args.suite}.", file=sys.stderr)
+        return 1
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    variants = build_variants(args.skill_file, args.skills)
+    judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
+    err = Console(stderr=True)
+    out = Console()
+
+    def on_cell(model: str, skill: str, rep: Any) -> None:
+        err.print(f"[dim]{model} x {skill}: hard={rep.mean_hard:.3f} soft={rep.mean_soft:.3f}[/dim]")
+
+    result = await run_transfer_bench(
+        tasks,
+        models,
+        variants,
+        judge_spec=judge_spec,
+        workers=args.workers,
+        rollouts_k=args.rollouts_k,
+        copilot_home=args.copilot_home,
+        on_cell=on_cell,
+    )
+    out.print(render_bench_table(result))
+    for c in result.negative_transfers:
+        out.print(f"[red]negative transfer:[/red] {c.skill} on {c.model} ({c.delta_hard:+.3f} hard)")
+    write_bench_result(result, args.out)
+    out.print(f"Wrote bench results to {args.out}")
+    return 0
+
+
+async def _cmd_mine(args: argparse.Namespace) -> int:
+    from agentopt.mine import load_pool, run_ingest, run_select
+
+    out = Console()
+    if args.mine_command == "select":
+        pool = load_pool(args.pool)
+        judges = [EvaluatorSpec.load(p) for p in args.judge]
+        if judges:
+            async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+                res = await run_select(
+                    pool, args.out, judges=judges, caller=caller,
+                    max_pairs=args.max_pairs, anchor_ratio=args.anchor_ratio, seed=args.seed,
+                )
+        else:
+            res = await run_select(
+                pool, args.out, max_pairs=args.max_pairs, anchor_ratio=args.anchor_ratio, seed=args.seed
+            )
+        out.print(
+            f"Selected {res.disagreement_pairs} disagreement + {res.anchor_pairs} anchor pairs "
+            f"(from {res.total_pairs_considered} candidate pairs)."
+        )
+        out.print(f"Share {res.questions_path} with raters; keep {res.key_path} private.")
+        return 0
+
+    res_i = run_ingest(args.mining_dir, args.answers, args.out)
+    out.print(
+        f"Wrote {len(res_i.pairs)} preference pairs to {args.out} "
+        f"(dropped {len(res_i.dropped_ties)} ties, {len(res_i.unanswered)} unanswered, {res_i.invalid} invalid answers)."
+    )
+    for rater, acc in res_i.anchor_accuracy.items():
+        out.print(f"[dim]anchor agreement {rater}: {acc:.2f}[/dim]", highlight=False)
+    return 0
+
+
 def _cmd_adopt(args: argparse.Namespace) -> int:
     proposal_dir = args.staged or find_latest_staged_proposal()
     if proposal_dir is None:
@@ -517,6 +701,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         permission_mode=args.permissions or "auto",
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
+        mcp_servers=_load_mcp_from_args(args),
     )
     err = Console(stderr=True)
     async with AgentOptHarness(
@@ -805,6 +990,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         permission_mode=args.permissions or "interactive",
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
+        mcp_servers=_load_mcp_from_args(args),
     )
     out = Console()
     err = Console(stderr=True)
@@ -879,6 +1065,12 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_sleep(args))
         elif args.subcommand == "distill":
             code = asyncio.run(_cmd_distill(args))
+        elif args.subcommand == "envgen":
+            code = asyncio.run(_cmd_envgen(args))
+        elif args.subcommand == "bench":
+            code = asyncio.run(_cmd_bench(args))
+        elif args.subcommand == "mine":
+            code = asyncio.run(_cmd_mine(args))
         elif args.subcommand == "adopt":
             code = _cmd_adopt(args)
         elif args.prompt is not None:
