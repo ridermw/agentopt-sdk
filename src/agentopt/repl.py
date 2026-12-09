@@ -229,9 +229,9 @@ async def _repl_pick_model(harness: AgentOptHarness, prompt_session: Any, out: C
 async def _repl_set_model(
     harness: AgentOptHarness, model_id: str, out: Console, *, models: list[ModelEntry] | None = None
 ) -> None:
-    harness.config.model = model_id
-    await harness.reset_sdk_session()
-    out.print(f"Switched model to {model_id} (applies on next turn).")
+    live = await harness.set_model(model_id)
+    status = "live in-session" if live else "applies on next turn"
+    out.print(f"Switched model to {model_id} ({status}).")
     if harness.config.reasoning_effort and models is not None:
         entry = next((m for m in models if m.id == model_id), None)
         if entry is not None and not entry.supports_reasoning_effort:
@@ -279,9 +279,9 @@ async def handle_repl_command(
         except ValueError as exc:
             out.print(f"[red]{exc}[/red]")
             return True
-        harness.config.reasoning_effort = effort
-        await harness.reset_sdk_session()
-        out.print(f"Reasoning effort set to {effort or 'off'} (applies on next turn; conversation kept).")
+        live = await harness.set_model(reasoning_effort=effort)
+        status = "live in-session" if live else "applies on next turn"
+        out.print(f"Reasoning effort set to {effort or 'off'} ({status}; conversation kept).")
     elif cmd == "skills":
         lines = format_skill_lines(provider, active_md)
         if not lines:

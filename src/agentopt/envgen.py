@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from agentopt.bash import resolve_shell, run_bash_sync
-from agentopt.evaluators import extract_json_object, score_deterministic
+from agentopt.evaluators import (
+    array_schema, complete_with_schema, extract_json_object, object_schema, score_deterministic,
+)
 from agentopt.sleep import SessionDigest, redact_secrets
 from agentopt.tasks import EvalTask
 
@@ -227,6 +229,18 @@ SYNTH_SYSTEM = (
 )
 
 
+_TEXT = {"type": "string"}
+_SYNTH_SCHEMA = object_schema(tasks=array_schema(object_schema(
+    id=_TEXT, failure_mode=_TEXT, split={"type": "string", "enum": list(SPLITS)},
+    prompt=_TEXT, setup_cmd=_TEXT, reference_solution_cmd=_TEXT, tags=array_schema(_TEXT),
+    verifier={"anyOf": [
+        object_schema(type={"type": "string", "enum": ["shell"]}, command=_TEXT),
+        object_schema(type={"type": "string", "enum": ["contains"]}, required=array_schema(_TEXT)),
+        object_schema(type={"type": "string", "enum": ["regex"]}, pattern=_TEXT),
+    ]},
+)))
+
+
 def build_synthesis_prompt(bmap: BehaviorMap, count: int, shell: str | None = None) -> str:
     if resolve_shell(shell).is_powershell:
         shell_name, shell_rule = "PowerShell", "PowerShell"
@@ -309,7 +323,9 @@ def normalize_synth_tasks(raw_tasks: list[Any], *, prefix: str = "envgen") -> tu
 
 
 async def synthesize_tasks(caller: TextCaller, bmap: BehaviorMap, *, count: int = 6, model: str | None = None) -> tuple[list[EvalTask], list[dict[str, Any]]]:
-    raw = await caller.complete(SYNTH_SYSTEM, build_synthesis_prompt(bmap, count), model=model)
+    raw = await complete_with_schema(
+        caller, SYNTH_SYSTEM, build_synthesis_prompt(bmap, count), schema=_SYNTH_SCHEMA, model=model,
+    )
     parsed = extract_json_object(raw)
     items = parsed.get("tasks")
     if not isinstance(items, list):

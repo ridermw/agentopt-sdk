@@ -25,7 +25,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, cast
 
 from agentopt.auth import (
     AccountSummary, configure_session_account, session_accounts, switch_session_account, temporary_session,
@@ -55,6 +55,7 @@ from agentopt.trajectory import TrajectoryLogger
 from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
 
 
+_UNSET = object()
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
 BUDGET_ABORT_GRACE_S = 10.0
 
@@ -352,6 +353,27 @@ class AgentOptHarness:
         self.trajectory.record("turn_failed" if failed else "user_interrupt", killed_processes=killed)
         self._emit("interrupted", killed_processes=killed)
         return killed
+
+    async def set_model(
+        self, model: str | None = None, *, reasoning_effort: str | None | object = _UNSET
+    ) -> bool:
+        """Update the next turn's settings. Return True if the session switched in place.
+
+        Omit effort to keep the configured value; pass None for no explicit SDK override.
+        """
+        if model is not None:
+            self.config.model = model
+        if reasoning_effort is not _UNSET:
+            self.config.reasoning_effort = cast(str | None, reasoning_effort)
+        if self._session is None:
+            return False
+        try:
+            await self._session.set_model(self.config.model, reasoning_effort=self.config.reasoning_effort)
+        except Exception:
+            # Older sessions may not support switching. Re-import history on the next turn.
+            await self.reset_sdk_session()
+            return False
+        return True
 
     async def reset_sdk_session(self) -> None:
         """Drop the live SDK session; the next turn recreates it (importing transcript.json)."""
