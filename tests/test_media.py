@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 from copilot.tools import ToolBinaryResult, ToolInvocation, ToolResult
 
+import shellcompat as sh
+
 from agentopt.cli import _build_parser
 from agentopt.config import RuntimeConfig
 from agentopt.harness import AgentOptHarness
@@ -145,15 +147,15 @@ async def _session_params(tmp_path: Path, **cfg_kwargs: Any) -> dict[str, Any]:
 async def test_default_harness_is_strictly_one_tool(tmp_path: Path) -> None:
     assert RuntimeConfig().enable_view_media is False
     params = await _session_params(tmp_path)
-    assert params["tools"]["available_tools"] == ["custom:bash"]
-    assert [t.name for t in params["tools"]["definitions"]] == ["bash"]
+    assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
+    assert [t.name for t in params["tools"]["definitions"]] == [sh.TOOL]
 
 
 async def test_enable_view_media_adds_one_tool_and_handler_works(tmp_path: Path) -> None:
     params = await _session_params(tmp_path, enable_view_media=True)
-    assert params["tools"]["available_tools"] == ["custom:bash", "custom:view_media"]
+    assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}", "custom:view_media"]
     tools = {t.name: t for t in params["tools"]["definitions"]}
-    assert set(tools) == {"bash", "view_media"}
+    assert set(tools) == {sh.TOOL, "view_media"}
 
     raw = SAMPLES["png"][0]
     (tmp_path / "shot.png").write_bytes(raw)

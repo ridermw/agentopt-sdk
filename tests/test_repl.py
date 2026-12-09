@@ -5,15 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import os
 import signal
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import shellcompat as sh
 from rich.console import Console
 
 from agentopt.auth import ModelEntry, to_model_entries
@@ -214,7 +213,7 @@ async def test_repl_model_picker_by_number(tmp_path: Path) -> None:
 
 
 async def test_harness_cancel_kills_bash_and_repairs_transcript(tmp_path: Path) -> None:
-    h, fake = _harness(tmp_path, [[{"command": "sleep 30", "call_id": "c1"}, {"reply": "never"}], [{"reply": "after"}]])
+    h, fake = _harness(tmp_path, [[{"command": sh.sleep(30), "call_id": "c1"}, {"reply": "never"}], [{"reply": "after"}]])
     async with h:
         task = asyncio.ensure_future(h.run("long job"))
         for _ in range(200):
@@ -245,18 +244,20 @@ async def test_harness_cancel_kills_bash_and_repairs_transcript(tmp_path: Path) 
         assert fake.sessions[-1].rpc.history.imported
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals only")
 async def test_run_turn_interruptible_handles_sigint(tmp_path: Path) -> None:
-    h, fake = _harness(tmp_path, [[{"command": "sleep 30", "call_id": "c1"}, {"reply": "never"}]])
+    h, fake = _harness(tmp_path, [[{"command": sh.sleep(30), "call_id": "c1"}, {"reply": "never"}]])
     loop = asyncio.get_running_loop()
     previous = signal.getsignal(signal.SIGINT)
 
     async def send_sigint_when_running() -> None:
-        for _ in range(200):
+        for _ in range(500):
             if h.running_process_count():
                 break
             await asyncio.sleep(0.02)
-        os.kill(os.getpid(), signal.SIGINT)
+        assert h.running_process_count(), "shell command never started"
+        # raise_signal delivers SIGINT in-process on POSIX and Windows alike (os.kill with
+        # SIGINT would terminate the process on Windows instead of signalling it).
+        signal.raise_signal(signal.SIGINT)
 
     async with h:
         sender = loop.create_task(send_sigint_when_running())

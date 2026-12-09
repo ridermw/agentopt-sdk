@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import shellcompat as sh
+
 from agentopt.cli import _build_parser
 from agentopt.envgen import (
     FailureSignal,
@@ -87,9 +89,9 @@ def _good_task(tid: str = "good") -> dict:
         "failure_mode": "missing_file",
         "split": "train",
         "prompt": "Create out.txt containing hello.",
-        "setup_cmd": "echo seed > seed.txt",
-        "verifier": {"type": "shell", "command": "grep -qx hello out.txt"},
-        "reference_solution_cmd": "echo hello > out.txt",
+        "setup_cmd": sh.write_file("seed.txt", "seed"),
+        "verifier": {"type": "shell", "command": sh.file_has_line("out.txt", "hello")},
+        "reference_solution_cmd": sh.write_file("out.txt", "hello"),
     }
 
 
@@ -104,8 +106,8 @@ def test_probe_accepts_well_posed_task() -> None:
     "patch, reason_fragment",
     [
         ({"setup_cmd": "exit 3"}, "setup_cmd failed"),
-        ({"verifier": {"type": "shell", "command": "true"}}, "vacuously"),
-        ({"reference_solution_cmd": "echo bye > out.txt"}, "still fails"),
+        ({"verifier": {"type": "shell", "command": "exit 0"}}, "vacuously"),
+        ({"reference_solution_cmd": sh.write_file("out.txt", "bye")}, "still fails"),
         ({"reference_solution_cmd": "exit 7"}, "reference_solution_cmd failed"),
         ({"verifier": {"type": "contains", "forbidden": ["x"]}, "reference_solution_cmd": None}, "vacuously"),
     ],
@@ -166,7 +168,7 @@ async def test_run_envgen_end_to_end_with_fake_caller(tmp_path: Path) -> None:
     assert [t.id for t in res.accepted] == ["envgen-make-out", "envgen-reply-check"]
     assert res.dropped == [{"id": "envgen-vacuous", "reason": "verifier passes vacuously before any solution"}]
     loaded = load_task_suite(out)
-    assert loaded[0].metadata["reference_solution_cmd"] == "echo hello > out.txt"
+    assert loaded[0].metadata["reference_solution_cmd"] == sh.write_file("out.txt", "hello")
     bm = json.loads((tmp_path / "gen" / "behavior_map.json").read_text())
     assert bm["modes"][0]["id"] == "missing_file"
     assert bm["synthesis"]["dropped"][0]["id"] == "envgen-vacuous"

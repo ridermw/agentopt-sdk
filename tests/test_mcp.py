@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 
+import shellcompat as sh
+
 from agentopt.cli import _build_parser, _load_mcp_from_args
 from agentopt.config import RuntimeConfig, load_mcp_config, normalize_mcp_servers
 from agentopt.harness import AgentOptHarness
@@ -104,7 +106,7 @@ async def test_harness_passes_mcp_servers_and_exposes_mcp_tools(tmp_path: Path) 
         await harness.run("hi")
     params = client.sessions[0].params
     assert params["mcp"] == {"servers": servers}
-    assert params["tools"]["available_tools"] == ["custom:bash", "mcp:*"]
+    assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}", "mcp:*"]
     assert cfg.to_dict()["mcp_servers"] == ["docs"]
 
 
@@ -115,7 +117,7 @@ async def test_harness_without_mcp_keeps_bash_only(tmp_path: Path) -> None:
         await harness.run("hi")
     params = client.sessions[0].params
     assert "mcp" not in params
-    assert params["tools"]["available_tools"] == ["custom:bash"]
+    assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
 
 
 async def test_harness_kwarg_overrides_config(tmp_path: Path) -> None:

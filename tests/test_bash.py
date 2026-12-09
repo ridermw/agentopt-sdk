@@ -1,13 +1,14 @@
-"""Tests for the single bash tool execution, timeouts, and middle truncation."""
+"""Tests for the single shell tool execution, timeouts, and middle truncation (bash or PowerShell)."""
 
 from __future__ import annotations
 
-import os
-import signal
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
-from agentopt.bash import bash_tool_schema, run_bash_sync, truncate_middle, validate_bash_args
+import shellcompat as sh
+
+from agentopt.bash import bash_tool_schema, kill_process_tree, run_bash_sync, truncate_middle, validate_bash_args
 
 
 def test_validate_bash_args_defaults_and_errors() -> None:
@@ -50,7 +51,8 @@ def test_truncate_middle_preserves_head_and_tail(tmp_path: Path) -> None:
 
 
 def test_run_bash_sync_captures_stdout_stderr_and_exit_code(tmp_path: Path) -> None:
-    res = run_bash_sync("echo out; echo err >&2; exit 3", workdir=tmp_path, timeout_s=10)
+    cmd = sh.seq(sh.echo("out"), sh.echo_stderr("err"), sh.exit_with(3))
+    res = run_bash_sync(cmd, workdir=tmp_path, timeout_s=30)
     assert res.exit_code == 3
     assert not res.timed_out
     assert "out" in res.raw_output
@@ -60,16 +62,20 @@ def test_run_bash_sync_captures_stdout_stderr_and_exit_code(tmp_path: Path) -> N
 
 def test_run_bash_sync_kills_process_group_on_timeout(tmp_path: Path) -> None:
     out_file = tmp_path / "timeout.txt"
-    res = run_bash_sync("echo before; sleep 10", workdir=tmp_path, timeout_s=1, output_file=out_file)
+    cmd = sh.seq(sh.echo("before"), sh.sleep(30))
+    t0 = time.monotonic()
+    res = run_bash_sync(cmd, workdir=tmp_path, timeout_s=3, output_file=out_file)
+    assert time.monotonic() - t0 < 25
     assert res.timed_out
     assert res.exit_code is None
-    assert "timed out after 1s" in res.llm_output
+    assert "timed out after 3s" in res.llm_output
     assert out_file.exists()
 
 
 def test_run_bash_sync_spills_oversized_output_to_file(tmp_path: Path) -> None:
     out_file = tmp_path / "big.txt"
-    res = run_bash_sync("python3 -c \"print('x' * 2000)\"", workdir=tmp_path, timeout_s=10, max_chars=200, output_file=out_file)
+    cmd = sh.python_cmd("print('x' * 2000)\n", tmp_path / "scripts")
+    res = run_bash_sync(cmd, workdir=tmp_path, timeout_s=30, max_chars=200, output_file=out_file)
     assert res.exit_code == 0
     assert res.output_file == out_file
     assert out_file.exists()
@@ -79,7 +85,8 @@ def test_run_bash_sync_spills_oversized_output_to_file(tmp_path: Path) -> None:
 
 def test_run_bash_sync_background_fast_completion_returns_normally(tmp_path: Path) -> None:
     log = tmp_path / "log" / "outputs" / "t001_c1.log"
-    res = run_bash_sync("echo quick; echo oops >&2; exit 4", workdir=tmp_path, background_after_s=5, output_file=log)
+    cmd = sh.seq(sh.echo("quick"), sh.echo_stderr("oops"), sh.exit_with(4))
+    res = run_bash_sync(cmd, workdir=tmp_path, background_after_s=30, output_file=log)
     assert not res.backgrounded
     assert not res.timed_out
     assert res.exit_code == 4
@@ -91,35 +98,43 @@ def test_run_bash_sync_background_fast_completion_returns_normally(tmp_path: Pat
 
 def test_run_bash_sync_background_handoff_keeps_process_running(tmp_path: Path) -> None:
     log = tmp_path / "bg.log"
-    cmd = "echo started; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.5; echo tick$i; done"
+    # Long enough that the process is certainly still running when the handoff fires,
+    # even with slow PowerShell startup on Windows runners.
+    cmd = sh.ticker(40, 0.5)
     res = None
     try:
         t0 = time.monotonic()
-        res = run_bash_sync(cmd, workdir=tmp_path, timeout_s=1, background_after_s=1, output_file=log)
-        assert time.monotonic() - t0 < 4
+        res = run_bash_sync(cmd, workdir=tmp_path, timeout_s=1, background_after_s=4, output_file=log)
+        assert time.monotonic() - t0 < 10
         assert res.backgrounded
         assert not res.timed_out
         assert res.exit_code is None
         assert res.pid is not None
         assert res.output_file == log
-        assert res.llm_output.startswith(f"[running in background pid={res.pid} after 1s; log={log}]")
-        assert "started" in res.llm_output
+        assert res.llm_output.startswith(f"[running in background pid={res.pid} after 4s; log={log}]")
         # The process was not killed: it keeps appending to the log after we returned.
-        os.kill(res.pid, 0)
         before = log.read_text(encoding="utf-8")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline and log.read_text(encoding="utf-8") == before:
             time.sleep(0.1)
         after = log.read_text(encoding="utf-8")
         assert len(after) > len(before)
+        assert "started" in after
         assert "tick" in after
     finally:
         if res is not None and res.pid is not None:
-            try:
-                os.killpg(res.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                os.waitpid(res.pid, 0)
-            except ChildProcessError:
-                pass
+            # Kill the whole tree (killpg on POSIX, taskkill /T on Windows) so the
+            # child releases its log handle before tmp_path cleanup.
+            kill_process_tree(SimpleNamespace(pid=res.pid, kill=lambda: None))
+            _reap(res.pid)
+
+
+def _reap(pid: int) -> None:
+    import os
+
+    # os.waitpid takes a process handle (not a pid) on Windows, so only reap on POSIX.
+    if os.name != "nt":
+        try:
+            os.waitpid(pid, 0)
+        except (ChildProcessError, OSError):
+            pass

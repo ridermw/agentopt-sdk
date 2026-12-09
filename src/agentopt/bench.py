@@ -250,6 +250,7 @@ async def run_transfer_bench(
     observer: Any = None,
     eval_fn: EvalFn | None = None,
     on_cell: Callable[[str, str, SuiteReport], Any] | None = None,
+    shell: str | None = None,
 ) -> BenchResult:
     """Evaluate baseline plus every skill variant on every model and build the transfer matrix."""
     if not models:
@@ -274,6 +275,7 @@ async def run_transfer_bench(
                 workers=workers,
                 rollouts_k=rollouts_k,
                 mcp_servers=mcp_servers,
+                **({"shell": shell} if shell else {}),
             )
             reports[(model, variant.name)] = rep
             if on_cell is not None:

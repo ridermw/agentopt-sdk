@@ -153,6 +153,8 @@ class RuntimeConfig:
     fetch_managed_settings: bool = True
     mcp_servers: dict[str, Any] | None = None
     enable_view_media: bool = False  # opt-in second tool: native image viewer (view_media)
+    # Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere) | bash | pwsh | powershell.
+    shell: str = field(default_factory=lambda: os.environ.get("AGENTOPT_SHELL") or "auto")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +167,7 @@ class RuntimeConfig:
             "fetch_managed_settings": self.fetch_managed_settings,
             "mcp_servers": sorted(self.mcp_servers) if self.mcp_servers else [],
             "enable_view_media": self.enable_view_media,
+            "shell": self.shell,
         }
 
 

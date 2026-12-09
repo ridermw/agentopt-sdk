@@ -1,12 +1,15 @@
-"""Single bash tool implementation with model-set timeouts and middle truncation."""
+"""Single shell tool (bash on POSIX, PowerShell on Windows) with model-set timeouts and middle truncation."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import getpass
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -21,25 +24,173 @@ def current_user() -> str:
         return "the current user"
 
 
-def bash_tool_schema(user: str | None = None, workdir: Path | None = None) -> dict[str, Any]:
-    """Return the Freehand-style single bash tool JSON schema."""
+SHELL_CHOICES = ("auto", "bash", "pwsh", "powershell")
+
+POWERSHELL_FLAGS = ("-NoLogo", "-NoProfile", "-NonInteractive", "-Command")
+
+# Prepended to PowerShell commands so piped output decodes as UTF-8 and progress
+# bars do not leak CLIXML noise into the captured output.
+POWERSHELL_PRELUDE = (
+    "$ProgressPreference = 'SilentlyContinue'; "
+    "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }"
+)
+
+
+POWERSHELL_EPILOGUE = (
+    "$__agentopt_ok = $?; $__agentopt_code = $LASTEXITCODE; "
+    "if (-not $__agentopt_ok) { if ($__agentopt_code) { exit $__agentopt_code } else { exit 1 } }"
+)
+
+
+@dataclass(frozen=True)
+class ShellSpec:
+    """Which shell runs tool commands and what the single model-facing tool is called."""
+
+    kind: str  # "bash" | "powershell"
+    executable: str
+    tool_name: str  # "bash" | "powershell"
+
+    @property
+    def is_powershell(self) -> bool:
+        return self.kind == "powershell"
+
+    @property
+    def display_name(self) -> str:
+        """Bare executable name (e.g. ``pwsh``) for prompts, independent of the host path style."""
+        name = self.executable.replace("\\", "/").rsplit("/", 1)[-1]
+        return name[:-4] if name.lower().endswith(".exe") else name
+
+    def argv(self, command: str) -> list[str]:
+        """Exact argv used to run *command* with this shell."""
+        if self.is_powershell:
+            return [self.executable, *POWERSHELL_FLAGS, command]
+        return [self.executable, "-lc", command]
+
+    def wrap(self, command: str) -> str:
+        """Command text actually passed to the shell.
+
+        For PowerShell this adds a UTF-8 prelude and an epilogue that propagates a
+        failing native command's exit code (``-Command`` alone collapses it to 0/1).
+        """
+        if not self.is_powershell:
+            return command
+        return f"{POWERSHELL_PRELUDE}\n{command}\n{POWERSHELL_EPILOGUE}"
+
+
+def _powershell_spec(name: str) -> ShellSpec:
+    if name == "pwsh":
+        exe = shutil.which("pwsh") or "pwsh"
+    else:
+        exe = shutil.which("powershell") or "powershell.exe"
+    return ShellSpec(kind="powershell", executable=exe, tool_name="powershell")
+
+
+def resolve_shell(shell: "str | ShellSpec | None" = "auto", platform: str | None = None) -> ShellSpec:
+    """Resolve a shell choice (auto|bash|pwsh|powershell) to a concrete ShellSpec.
+
+    ``auto`` picks PowerShell on Windows (``pwsh`` if installed, else Windows
+    PowerShell) and bash everywhere else. When *platform* is not given, a
+    non-auto ``AGENTOPT_SHELL`` environment variable overrides ``auto``.
+    """
+    if isinstance(shell, ShellSpec):
+        return shell
+    choice = (shell or "auto").strip().lower()
+    if choice == "auto" and platform is None:
+        env_choice = (os.environ.get("AGENTOPT_SHELL") or "").strip().lower()
+        if env_choice and env_choice != "auto":
+            choice = env_choice
+    plat = platform or sys.platform
+    if choice == "auto":
+        if plat == "win32":
+            pwsh = shutil.which("pwsh")
+            if pwsh:
+                return ShellSpec(kind="powershell", executable=pwsh, tool_name="powershell")
+            return _powershell_spec("powershell")
+        return ShellSpec(kind="bash", executable="bash", tool_name="bash")
+    if choice == "bash":
+        return ShellSpec(kind="bash", executable="bash", tool_name="bash")
+    if choice in ("pwsh", "powershell"):
+        return _powershell_spec(choice)
+    raise ValueError(f"unknown shell {shell!r}; expected one of: {', '.join(SHELL_CHOICES)}")
+
+
+def popen_platform_kwargs(platform: str | None = None) -> dict[str, Any]:
+    """Popen kwargs that put the child in its own process group/session for tree kills."""
+    if (platform or sys.platform) == "win32":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def kill_process_tree(proc: Any, platform: str | None = None) -> None:
+    """Kill *proc* and all of its descendants.
+
+    POSIX: SIGKILL the whole process group (the child was started in its own session).
+    Windows: ``taskkill /PID <pid> /T /F`` (errors ignored), falling back to ``proc.kill()``.
+    """
+    if (platform or sys.platform) == "win32":
+        ok = False
+        try:
+            res = subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=30,
+                **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}),
+            )
+            ok = res.returncode == 0
+        except Exception:
+            ok = False
+        if not ok:
+            with contextlib.suppress(Exception):
+                proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # type: ignore[attr-defined]
+    except (ProcessLookupError, PermissionError, AttributeError, OSError):
+        with contextlib.suppress(Exception):
+            proc.kill()
+
+
+def shell_tool_schema(
+    spec: ShellSpec | None = None, user: str | None = None, workdir: Path | None = None
+) -> dict[str, Any]:
+    """Return the Freehand-style single shell tool JSON schema (bash or powershell)."""
+    spec = spec or ShellSpec(kind="bash", executable="bash", tool_name="bash")
     account = user or current_user()
     cwd_note = f" in {workdir}" if workdir else ""
-    return {
-        "name": "bash",
-        "description": (
+    if spec.is_powershell:
+        description = (
+            f"Run a PowerShell command ({spec.display_name} -NoProfile -Command) as {account}{cwd_note}. "
+            "Returns combined output and the exit code; the process tree is killed after timeout_s seconds "
+            "(default 120). For a job that should keep running, set background_after_s: if still running after "
+            "that many seconds it keeps running in the background (not killed) and you get its pid and log "
+            "file to read later."
+        )
+        command_desc = "PowerShell command to run."
+        timeout_desc = "Seconds before the process tree is killed."
+    else:
+        description = (
             f"Run a bash command (bash -lc) as {account}{cwd_note}. Returns combined stdout+stderr and the "
             "exit code; the process group is killed after timeout_s seconds (default 120). For a job that "
             "should keep running, set background_after_s: if still running after that many seconds it keeps "
             "running in the background (not killed) and you get its pid and log file to read later."
-        ),
+        )
+        command_desc = "Shell command to run with bash -lc."
+        timeout_desc = "Seconds before the process group is killed."
+    return {
+        "name": spec.tool_name,
+        "description": description,
         "parameters": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Shell command to run with bash -lc."},
+                "command": {"type": "string", "description": command_desc},
                 "timeout_s": {
                     "type": "integer",
-                    "description": "Seconds before the process group is killed.",
+                    "description": timeout_desc,
                 },
                 "background_after_s": {
                     "type": "integer",
@@ -57,6 +208,11 @@ def bash_tool_schema(user: str | None = None, workdir: Path | None = None) -> di
             "additionalProperties": False,
         },
     }
+
+
+def bash_tool_schema(user: str | None = None, workdir: Path | None = None) -> dict[str, Any]:
+    """Return the Freehand-style single bash tool JSON schema (backwards-compatible)."""
+    return shell_tool_schema(ShellSpec(kind="bash", executable="bash", tool_name="bash"), user=user, workdir=workdir)
 
 
 def truncate_middle(text: str, limit: int, full_path: Path | None = None) -> str:
@@ -139,8 +295,9 @@ def run_bash_sync(
     description: str = "",
     on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
     background_after_s: int | None = None,
+    shell: "str | ShellSpec | None" = "auto",
 ) -> BashExecution:
-    """Execute a bash command synchronously with process-group timeout enforcement.
+    """Execute a shell command (bash or PowerShell) synchronously with process-group timeout enforcement.
 
     *on_process* (optional) receives the live Popen right after spawn so callers can
     track and kill the process group on user cancellation.
@@ -149,6 +306,7 @@ def run_bash_sync(
     command is never killed: if it is still running after that many seconds it is
     left running detached and a ``backgrounded=True`` result is returned instead.
     """
+    spec = resolve_shell(shell)
     if background_after_s is not None and background_after_s > 0:
         return _run_bash_with_handoff(
             command,
@@ -158,10 +316,11 @@ def run_bash_sync(
             output_file=output_file,
             description=description,
             on_process=on_process,
+            spec=spec,
         )
     t0 = time.monotonic()
     proc = subprocess.Popen(
-        ["bash", "-lc", command],
+        spec.argv(spec.wrap(command)),
         cwd=str(workdir),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -169,7 +328,7 @@ def run_bash_sync(
         text=True,
         encoding="utf-8",
         errors="replace",
-        start_new_session=True,
+        **popen_platform_kwargs(),
     )
     if on_process is not None:
         on_process(proc)
@@ -178,10 +337,7 @@ def run_bash_sync(
         stdout, _ = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
+        kill_process_tree(proc)
         partial = exc.output
         if isinstance(partial, bytes):
             partial = partial.decode("utf-8", errors="replace")
@@ -190,7 +346,7 @@ def run_bash_sync(
 
     elapsed_s = round(time.monotonic() - t0, 3)
     exit_code = None if timed_out else proc.returncode
-    raw_output = stdout or ""
+    raw_output = (stdout or "").removeprefix("\ufeff")  # Windows PowerShell may emit a UTF-8 BOM
 
     saved_path: Path | None = None
     if output_file is not None and (len(raw_output) > max_chars or timed_out):
@@ -228,6 +384,7 @@ def _run_bash_with_handoff(
     output_file: Path | None,
     description: str,
     on_process: Callable[[subprocess.Popen[str]], Any] | None,
+    spec: ShellSpec | None = None,
 ) -> BashExecution:
     """Run with stdout+stderr in a log file; detach instead of killing after background_after_s."""
     if output_file is None:
@@ -238,15 +395,20 @@ def _run_bash_with_handoff(
         log_path = output_file
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    spec = spec or resolve_shell("auto")
     t0 = time.monotonic()
+    # The parent's handle to the log is closed as soon as the child is spawned (the
+    # child keeps its own inherited handle), so on Windows the log can be read, and
+    # deleted once the child exits, without sharing violations from this process.
     with open(log_path, "wb") as log_fh:
         proc = subprocess.Popen(
-            ["bash", "-lc", command],
+            spec.argv(spec.wrap(command)),
             cwd=str(workdir),
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            close_fds=True,
+            **popen_platform_kwargs(),
         )
     if on_process is not None:
         on_process(proc)  # type: ignore[arg-type]
@@ -258,7 +420,7 @@ def _run_bash_with_handoff(
         backgrounded = True
 
     elapsed_s = round(time.monotonic() - t0, 3)
-    raw_output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    raw_output = _read_log(log_path)
     body = truncate_middle(raw_output, max_chars, log_path)
     if backgrounded:
         header = f"[running in background pid={proc.pid} after {background_after_s}s; log={log_path}]"
@@ -282,6 +444,16 @@ def _run_bash_with_handoff(
     )
 
 
+def _read_log(path: Path) -> str:
+    """Read a (possibly still being written) log file without holding it open."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+
+
 async def run_bash(
     command: str,
     *,
@@ -292,8 +464,9 @@ async def run_bash(
     description: str = "",
     on_process: Callable[[subprocess.Popen[str]], Any] | None = None,
     background_after_s: int | None = None,
+    shell: "str | ShellSpec | None" = "auto",
 ) -> BashExecution:
-    """Async wrapper running bash in a worker thread so the SDK event loop stays responsive."""
+    """Async wrapper running the shell in a worker thread so the SDK event loop stays responsive."""
     return await asyncio.to_thread(
         run_bash_sync,
         command,
@@ -304,4 +477,5 @@ async def run_bash(
         description=description,
         on_process=on_process,
         background_after_s=background_after_s,
+        shell=shell,
     )

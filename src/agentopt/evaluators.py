@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.bash import run_bash_sync
+from agentopt.bash import resolve_shell, run_bash_sync
 from agentopt.config import copilot_state_dir
 from agentopt.tasks import EvalTask
 
@@ -100,9 +100,13 @@ def score_deterministic(
         return EvalScore(1.0 if matched else 0.0, 1.0 if matched else 0.0, f"regex matched={matched}")
 
     if kind == "shell":
+        shell_choice = spec.get("shell", "auto")
         cmd = str(spec["command"])
+        # Optional PowerShell variant so one suite runs natively on POSIX (bash) and Windows (PowerShell).
+        if spec.get("command_powershell") and resolve_shell(shell_choice).is_powershell:
+            cmd = str(spec["command_powershell"])
         timeout_s = int(spec.get("timeout_s") or 60)
-        res = run_bash_sync(cmd, workdir=workdir, timeout_s=timeout_s)
+        res = run_bash_sync(cmd, workdir=workdir, timeout_s=timeout_s, shell=shell_choice)
         passed = (not res.timed_out) and (res.exit_code == 0)
         snippet = (res.raw_output or "").strip()[:400]
         reason = f"shell verifier exit={res.exit_code}" + (f": {snippet}" if snippet else "")
@@ -143,7 +147,12 @@ def score_deterministic(
     if kind == "tool_called":
         expected = list(spec.get("tools") or [])
         called = {str(e.get("tool")) for e in (trajectory_events or []) if e.get("kind") == "tool_call"}
-        missing = [t for t in expected if t not in called]
+        # The single shell tool is "bash" on POSIX and "powershell" on Windows: treat them as one.
+        shell_tools = {"bash", "powershell"}
+        missing = [
+            t for t in expected
+            if t not in called and not (t in shell_tools and called & shell_tools)
+        ]
         ok = not missing
         return EvalScore(1.0 if ok else 0.0, 1.0 if ok else 0.0, f"tools_called={sorted(called)} missing={missing}")
 

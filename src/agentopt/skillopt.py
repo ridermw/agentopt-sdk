@@ -338,6 +338,7 @@ async def optimize_skill(
     workers: int = 1,
     rollouts_k: int = 1,
     mcp_servers: dict[str, Any] | None = None,
+    shell: str | None = None,
 ) -> OptimizationResult:
     """Run the closed-loop SkillOpt optimization over train/dev/(optional test) splits."""
     train_tasks = [t for t in tasks if t.split == "train"]
@@ -356,6 +357,8 @@ async def optimize_skill(
         base_skill = f"---\nname: {skill_name}\ndescription: Learned operating skill\n---\n\n# {skill_name}\n"
     elif not base_skill.endswith("\n"):
         base_skill += "\n"
+
+    shell_kw: dict[str, Any] = {"shell": shell} if shell else {}
 
     async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
         if use_skill_provider:
@@ -380,6 +383,7 @@ async def optimize_skill(
                 workers=workers,
                 rollouts_k=rollouts_k,
                 mcp_servers=mcp_servers,
+                **shell_kw,
             )
         return await run_eval_suite(
             split_tasks,
@@ -392,6 +396,7 @@ async def optimize_skill(
             workers=workers,
             rollouts_k=rollouts_k,
             mcp_servers=mcp_servers,
+            **shell_kw,
         )
 
     best_skill = base_skill

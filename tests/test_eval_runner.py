@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import shellcompat as sh
+
 from agentopt.eval_runner import run_eval_suite, write_suite_report
 from agentopt.skills import LocalSkillProvider, SkillEntry
 from agentopt.tasks import EvalTask, load_task_suite
@@ -83,8 +85,8 @@ async def test_run_eval_suite_with_skills_and_report(tmp_path: Path) -> None:
     assert report.mean_hard == 1.0
     assert report.total_input_tokens == 240
     assert report.outcomes[1].skills_read == ["fmt"]
-    # Verify harness enabled the SDK skill tool alongside custom:bash when skill_provider is set.
-    assert fake.sessions[0].params["tools"]["available_tools"] == ["custom:bash", "skill"]
+    # Verify harness enabled the SDK skill tool alongside the single shell tool when skill_provider is set.
+    assert fake.sessions[0].params["tools"]["available_tools"] == [f"custom:{sh.TOOL}", "skill"]
     assert fake.sessions[0].params["skills"]["enabled"] is True
 
     out_path = tmp_path / "report.json"

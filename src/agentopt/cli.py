@@ -62,6 +62,25 @@ def _add_parallel_args(p: argparse.ArgumentParser, *, default_workers: int = 1) 
     p.add_argument("--rollouts-k", type=_positive_int, default=1, help="Rollouts per task; scores are averaged (default: 1).")
 
 
+SHELL_CHOICES = ["auto", "bash", "pwsh", "powershell"]
+
+
+def _add_shell_arg(p: argparse.ArgumentParser, *, default: Any = None) -> None:
+    p.add_argument(
+        "--shell",
+        choices=SHELL_CHOICES,
+        default=default,
+        help="Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere), bash, pwsh, "
+        "or powershell (default: AGENTOPT_SHELL or auto).",
+    )
+
+
+def _shell_from_args(args: argparse.Namespace) -> str | None:
+    """Explicit --shell value, or None to fall back to AGENTOPT_SHELL / auto."""
+    value = getattr(args, "shell", None)
+    return str(value) if value else None
+
+
 def _load_mcp_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
     path = getattr(args, "mcp_config", None)
     return load_mcp_config(path) if path is not None else None
@@ -95,6 +114,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Opt in to a second tool, view_media, that shows image files (PNG/JPEG/GIF/WebP) natively to the model.",
     )
 
+    _add_shell_arg(parser)
     sub = parser.add_subparsers(dest="subcommand")
 
     p_login = sub.add_parser("login", help="Sign in to GitHub Copilot using device-code OAuth.")
@@ -133,6 +153,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_parallel_args(p_eval)
 
+    _add_shell_arg(p_eval, default=argparse.SUPPRESS)
+
     p_evalopt = sub.add_parser("evalopt", help="Evolve an EvaluatorSpec from pairwise human preferences.")
     p_evalopt.add_argument("--seed", required=True, type=Path, help="Seed EvaluatorSpec JSON file.")
     p_evalopt.add_argument("--pairs", required=True, type=Path, help="Pairwise preferences JSONL file.")
@@ -158,6 +180,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--preferences", default="", help="Optional house rules / user preferences for reflection.")
     p_opt.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
     _add_parallel_args(p_opt)
+
+    _add_shell_arg(p_opt, default=argparse.SUPPRESS)
 
     p_sleep = sub.add_parser("sleep", help="Harvest recent local sessions, optimize a skill, and stage a proposal.")
     p_sleep.add_argument("--project", type=Path, default=Path.cwd(), help="Filter harvested sessions to this project path.")
@@ -217,6 +241,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--out", type=Path, default=Path("bench.json"), help="Output JSON (default: bench.json).")
     p_bench.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
     _add_parallel_args(p_bench, default_workers=2)
+
+    _add_shell_arg(p_bench, default=argparse.SUPPRESS)
 
     p_mine = sub.add_parser("mine", help="Disagreement-based preference mining for EvalOpt.")
     mine_sub = p_mine.add_subparsers(dest="mine_command", required=True)
@@ -343,16 +369,18 @@ async def _cmd_check(args: argparse.Namespace) -> int:
         workdir=Path.cwd(),
         permission_mode="auto",
         copilot_home=state_dir,
+        shell=_shell_from_args(args) or RuntimeConfig().shell,
     )
     async with AgentOptHarness(cfg, observer=_make_observer(Console(stderr=True), stream_text_to=None)) as harness:
         res = await harness.run(
-            "Use the bash tool to run `echo agentopt-check-ok` and then reply with only `agentopt-check-ok`."
+            f"Use the {harness.shell_spec.tool_name} tool to run `echo agentopt-check-ok` and then reply with "
+            "only `agentopt-check-ok`."
         )
 
     ok_tool = res.meter.get("tool_calls", 0) >= 1
     ok_reply = "agentopt-check-ok" in res.reply
     ok_tokens = res.meter.get("input_tokens", 0) > 0
-    console.print(f"[{'green' if ok_tool else 'red'}]{'✓' if ok_tool else '✗'} bash tool:[/] calls={res.meter.get('tool_calls', 0)}")
+    console.print(f"[{'green' if ok_tool else 'red'}]{'✓' if ok_tool else '✗'} {harness.shell_spec.tool_name} tool:[/] calls={res.meter.get('tool_calls', 0)}")
     console.print(f"[{'green' if ok_reply else 'red'}]{'✓' if ok_reply else '✗'} reply:[/] {res.reply.strip()!r}")
     console.print(
         f"[{'green' if ok_tokens else 'red'}]{'✓' if ok_tokens else '✗'} meter:[/] "
@@ -403,6 +431,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         rollouts_k=args.rollouts_k,
         mcp_servers=_load_mcp_from_args(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
+        shell=_shell_from_args(args),
     )
 
     table = Table(title=f"agentopt eval ({report.passed}/{report.total} passed)")
@@ -476,6 +505,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         out_dir=args.out,
         workers=args.workers,
         rollouts_k=args.rollouts_k,
+        shell=_shell_from_args(args),
     )
 
     table = Table(title="agentopt optimize")
@@ -659,6 +689,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         rollouts_k=args.rollouts_k,
         copilot_home=args.copilot_home,
         on_cell=on_cell,
+        shell=_shell_from_args(args),
     )
     out.print(render_bench_table(result))
     out.print(render_efficiency_table(result))
@@ -728,6 +759,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         copilot_home=args.copilot_home,
         mcp_servers=_load_mcp_from_args(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
+        shell=_shell_from_args(args) or RuntimeConfig().shell,
     )
     err = Console(stderr=True)
     async with AgentOptHarness(
@@ -869,14 +901,26 @@ async def run_turn_interruptible(
         interrupted = True
         task.cancel()
 
-    installed = False
+    installed = False  # loop.add_signal_handler path (POSIX)
+    fallback_installed = False  # signal.signal path (Windows, where the loop API is unsupported)
     previous_handler: Any = None
     if install_sigint:
         try:
             previous_handler = signal.getsignal(signal.SIGINT)
+        except (ValueError, OSError):
+            previous_handler = None
+        try:
             loop.add_signal_handler(signal.SIGINT, on_sigint)
             installed = True
-        except (NotImplementedError, RuntimeError, ValueError):
+        except NotImplementedError:
+            # Windows asyncio loops do not implement add_signal_handler: route SIGINT
+            # through the plain signal module and hop back onto the loop thread.
+            try:
+                signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(on_sigint))
+                fallback_installed = True
+            except (ValueError, OSError, RuntimeError):
+                fallback_installed = False
+        except (RuntimeError, ValueError):
             installed = False
     try:
         return await task
@@ -893,9 +937,9 @@ async def run_turn_interruptible(
         if installed:
             with contextlib.suppress(Exception):
                 loop.remove_signal_handler(signal.SIGINT)
-            if previous_handler is not None:
-                with contextlib.suppress(Exception):
-                    signal.signal(signal.SIGINT, previous_handler)
+        if (installed or fallback_installed) and previous_handler is not None:
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGINT, previous_handler)
 
 
 async def _repl_pick_model(harness: AgentOptHarness, prompt_session: Any, out: Console) -> None:
@@ -1018,6 +1062,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         copilot_home=args.copilot_home,
         mcp_servers=_load_mcp_from_args(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
+        shell=_shell_from_args(args) or RuntimeConfig().shell,
     )
     out = Console()
     err = Console(stderr=True)

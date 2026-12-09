@@ -20,7 +20,14 @@ Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) resea
 ## Requirements
 
 - Python 3.11+
+- Linux, macOS, or native Windows (PowerShell; no WSL required)
 - GitHub Copilot subscription (authenticated via `agentopt login` or a supported GitHub Copilot token)
+
+### Windows and PowerShell
+
+`agentopt` runs natively on Windows. The agent still gets exactly one shell tool, but on Windows it is named `powershell` (session allowlist `custom:powershell`) and runs `pwsh` if installed, otherwise Windows PowerShell, as `-NoLogo -NoProfile -NonInteractive -Command`. Timeouts kill the whole process tree (`taskkill /T /F`), `background_after_s` works the same way, and Ctrl+C in the REPL interrupts the turn. On Linux and macOS nothing changes: the tool is `bash` (`bash -lc`).
+
+Pick the shell explicitly with `--shell auto|bash|pwsh|powershell` on `agentopt`, `agentopt eval`, `agentopt bench`, and `agentopt optimize`, or set `AGENTOPT_SHELL` (default `auto`). Shell verifiers in task suites run through the same shell; add an optional `"command_powershell"` next to `"command"` (or pin `"shell": "bash"`) so one suite works on every OS, as `examples/tasks.jsonl` does.
 
 ## Install
 
@@ -40,7 +47,7 @@ uv tool install --python 3.12 .
 ```bash
 agentopt login                        # device-code sign-in via the official Copilot SDK runtime
 agentopt models                       # list available Copilot models
-agentopt check                        # live end-to-end check (models, bash tool, meter)
+agentopt check                        # live end-to-end check (models, shell tool, meter)
 agentopt                              # interactive session in current directory
 agentopt -p "inspect this repo"       # headless single-task run
 agentopt -p "review" --skills ./skills  # attach skills via Copilot SDK SkillProvider
@@ -71,7 +78,7 @@ Run `agentopt` with no arguments to start a session in the current directory. Sl
 | `/clear` | Start a new, empty session |
 | `/status`, `/transcript`, `/help`, `/exit` | Meter and session info, transcript path, help, quit |
 
-Press **Ctrl+C** during a turn to interrupt it: the harness aborts the SDK turn, kills any running `bash` process group, records the interrupt in `transcript.json`, and returns to the `>` prompt. Press **Ctrl+D** (or `/exit`) to quit.
+Press **Ctrl+C** during a turn to interrupt it: the harness aborts the SDK turn, kills any running shell process tree, records the interrupt in `transcript.json`, and returns to the `>` prompt. Press **Ctrl+D** (or `/exit`) to quit.
 
 ### Distill Skills from Resources
 
@@ -134,7 +141,7 @@ By default the agent has exactly one tool, `bash`. Pass `--view-media` to `agent
 ## Architecture (Phase 1)
 
 1. **System prompt (`src/agentopt/prompt.md`):** ~200 words describing only how the runtime works. All ambient Copilot SDK discovery, repository hooks, skills, and automatic compaction are disabled by default.
-2. **Single `bash` tool (`src/agentopt/bash.py`):** Runs `bash -lc` with model-selected `timeout_s`, kills the whole process group on timeout, saves full outputs to `log/outputs/`, and middle-truncates oversized results with `skip_large_output_processing=True`. The model may also set an optional `background_after_s`: output then goes straight to a log file (`log/outputs/tNNN_cK.log`), and if the command is still running after that many seconds it is left running instead of killed. The result starts with `[running in background pid=<pid> after <N>s; log=<path>]` plus any output so far, and the trajectory `tool_call` event records `backgrounded=true` and the `pid`. Without `background_after_s`, `timeout_s` behaves exactly as before.
+2. **Single shell tool (`src/agentopt/bash.py`):** Runs `bash -lc` (or PowerShell as the `powershell` tool on Windows, see `resolve_shell()`) with model-selected `timeout_s`, kills the whole process group on timeout, saves full outputs to `log/outputs/`, and middle-truncates oversized results with `skip_large_output_processing=True`. The model may also set an optional `background_after_s`: output then goes straight to a log file (`log/outputs/tNNN_cK.log`), and if the command is still running after that many seconds it is left running instead of killed. The result starts with `[running in background pid=<pid> after <N>s; log=<path>]` plus any output so far, and the trajectory `tool_call` event records `backgrounded=true` and the `pid`. Without `background_after_s`, `timeout_s` behaves exactly as before.
 3. **Hybrid SDK loop + editable `transcript.json` (`src/agentopt/harness.py`, `src/agentopt/transcript.py`):** Normal turns stay inside one continuous Copilot SDK session for prompt-cache continuity. When the model edits `transcript.json` via `bash`, the harness adopts the edit into a fresh SDK session via `session.rpc.history.import_conversation` and rolls back automatically if validation fails.
 4. **Per-turn meter (`src/agentopt/meter.py`):** Appends a one-line status summary (turn count, context size, token totals with cached share, elapsed time) after each tool call.
 5. **Structured trajectories (`src/agentopt/trajectory.py`):** Writes `journal.jsonl` per session under `$AGENTOPT_HOME/sessions/` for offline inspection, evaluation, and skill optimization.

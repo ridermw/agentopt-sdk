@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import shellcompat as sh
+
 from agentopt.evaluators import (
     CopilotJudge,
     EvaluatorSpec,
@@ -39,7 +41,7 @@ def test_deterministic_verifiers(tmp_path: Path) -> None:
 
     # Shell verifier.
     (tmp_path / "marker.txt").write_text("ready\n", encoding="utf-8")
-    t_shell = EvalTask(id="t4", prompt="file", verifier={"type": "shell", "command": "grep -q ready marker.txt"})
+    t_shell = EvalTask(id="t4", prompt="file", verifier={"type": "shell", "command": sh.file_has_line("marker.txt", "ready")})
     assert score_deterministic(t_shell, reply="done", workdir=tmp_path).hard == 1.0
 
     # Composite (tool_called + skill_used).

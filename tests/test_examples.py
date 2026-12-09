@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
+
+import pytest
 
 from agentopt.evalopt import load_preference_pairs, split_pairs_by_input
 from agentopt.evaluators import EvaluatorSpec, score_deterministic
@@ -14,7 +18,20 @@ from agentopt.distill import validate_skill_markdown
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 
-def test_tasks_cover_splits_and_verifiers_pass_on_reference_solutions(tmp_path: Path) -> None:
+def test_tasks_cover_splits_and_verifiers_pass_on_reference_solutions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verifiers call `python3` (bash) or `python` (PowerShell): resolve both to this interpreter.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("python", "python3"):
+        if os.name == "nt":
+            (bindir / f"{name}.cmd").write_text(f'@"{sys.executable}" %*\r\n', encoding="utf-8")
+        else:
+            shim = bindir / name
+            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
     tasks = {t.id: t for t in load_task_suite(EXAMPLES / "tasks.jsonl")}
     assert {t.split for t in tasks.values()} == {"train", "dev", "test"}
     assert all(t.verifier for t in tasks.values())

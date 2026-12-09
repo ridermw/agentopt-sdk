@@ -2,7 +2,7 @@
 
 Runs inside CopilotClient(mode="empty") with:
   1. A minimal ~200-word runtime prompt (mode="replace", all ambient discovery off).
-  2. One custom bash tool with model-chosen timeout_s, optional background_after_s
+  2. One custom shell tool (bash on POSIX, powershell on Windows) with model-chosen timeout_s, optional background_after_s
      handoff, and middle-truncation (plus an opt-in view_media image tool).
   3. Policy-compliant permissions.on_request + fetch_managed_settings=True.
   4. Hybrid SDK loop: stays inside one continuous SDK session across normal turns,
@@ -16,15 +16,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import signal
 import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.bash import bash_tool_schema, current_user, run_bash, validate_bash_args
+from agentopt.bash import (
+    ShellSpec,
+    current_user,
+    kill_process_tree,
+    resolve_shell,
+    run_bash,
+    shell_tool_schema,
+    validate_bash_args,
+)
 from agentopt.config import RuntimeConfig, copilot_state_dir, make_session_dir
 from agentopt.meter import Meter
 from agentopt.permissions import PermissionPolicy
@@ -41,9 +47,14 @@ def render_system_prompt(
     *,
     skill_catalog_block: str = "",
     active_skill_markdown: str | None = None,
+    shell_tool: str = "bash",
 ) -> str:
     raw = template_path.read_text(encoding="utf-8")
-    prompt = raw.replace("{transcript_path}", str(transcript_path)).replace("{image_part}", IMAGE_PART_DOC)
+    prompt = (
+        raw.replace("{transcript_path}", str(transcript_path))
+        .replace("{image_part}", IMAGE_PART_DOC)
+        .replace("{shell_tool}", shell_tool)
+    )
     if skill_catalog_block.strip():
         prompt = f"{prompt.rstrip()}\n\n{skill_catalog_block.strip()}\n"
     if active_skill_markdown and active_skill_markdown.strip():
@@ -95,6 +106,7 @@ class AgentOptHarness:
         self._procs_lock = threading.Lock()
         self._running_procs: set[subprocess.Popen[str]] = set()
         self._cancel_epoch = 0
+        self.shell_spec: ShellSpec = resolve_shell(getattr(config, "shell", "auto"))
         self._init_session_state()
 
     def _init_session_state(self) -> None:
@@ -112,6 +124,7 @@ class AgentOptHarness:
             self.transcript.path,
             skill_catalog_block=catalog_block,
             active_skill_markdown=self.active_skill_markdown,
+            shell_tool=self.shell_spec.tool_name,
         )
         self._tool_call_seq = 0
 
@@ -163,18 +176,14 @@ class AgentOptHarness:
             return sum(1 for p in self._running_procs if p.poll() is None)
 
     def kill_running_processes(self) -> int:
-        """Kill the process group of every bash command still running. Returns the number killed."""
+        """Kill the process tree of every shell command still running. Returns the number killed."""
         with self._procs_lock:
             procs = list(self._running_procs)
         killed = 0
         for proc in procs:
             if proc.poll() is not None:
                 continue
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, AttributeError, OSError):
-                with contextlib.suppress(Exception):
-                    proc.kill()
+            kill_process_tree(proc)
             killed += 1
         return killed
 
@@ -246,7 +255,8 @@ class AgentOptHarness:
     def _build_bash_tool(self) -> Any:
         from copilot.tools import Tool, ToolResult
 
-        schema = bash_tool_schema(user=current_user(), workdir=self.config.workdir)
+        tool_name = self.shell_spec.tool_name
+        schema = shell_tool_schema(self.shell_spec, user=current_user(), workdir=self.config.workdir)
 
         async def handler(invocation: Any) -> Any:
             state = self._active_state
@@ -257,7 +267,7 @@ class AgentOptHarness:
             )
             validated = validate_bash_args(raw_args, default_timeout_s=self.config.bash_timeout_s)
             if isinstance(validated, str):
-                self.trajectory.record("tool_error", tool="bash", error=validated)
+                self.trajectory.record("tool_error", tool=tool_name, error=validated)
                 return ToolResult(
                     text_result_for_llm=validated,
                     result_type="failure",
@@ -273,7 +283,7 @@ class AgentOptHarness:
             )
             self._emit(
                 "tool_start",
-                tool="bash",
+                tool=tool_name,
                 command=command,
                 description=description,
                 timeout_s=timeout_s,
@@ -294,6 +304,7 @@ class AgentOptHarness:
                 description=description,
                 on_process=self._track_process,
                 background_after_s=background_after_s,
+                shell=self.shell_spec,
             )
             if execution.pid is not None:
                 with self._procs_lock:
@@ -308,7 +319,7 @@ class AgentOptHarness:
                 )
             self.trajectory.record(
                 "tool_call",
-                tool="bash",
+                tool=tool_name,
                 call_id=call_id,
                 command=command,
                 description=description,
@@ -324,7 +335,7 @@ class AgentOptHarness:
             )
             self._emit(
                 "tool_done",
-                tool="bash",
+                tool=tool_name,
                 description=description,
                 exit_code=execution.exit_code,
                 timed_out=execution.timed_out,
@@ -437,9 +448,9 @@ class AgentOptHarness:
         )
 
     def _tool_setup(self) -> tuple[list[Any], list[str]]:
-        """Tool definitions and allowlist. Default is strictly the single bash tool."""
+        """Tool definitions and allowlist. Default is strictly the single shell tool (bash or powershell)."""
         definitions = [self._build_bash_tool()]
-        available_tools = ["custom:bash"]
+        available_tools = [f"custom:{self.shell_spec.tool_name}"]
         if self.config.enable_view_media:
             definitions.append(self._build_view_media_tool())
             available_tools.append("custom:view_media")

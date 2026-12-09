@@ -9,6 +9,8 @@ from typing import Any
 
 from copilot.tools import ToolInvocation
 
+import shellcompat as sh
+
 from agentopt.config import RuntimeConfig
 from agentopt.harness import AgentOptHarness
 from agentopt.permissions import PermissionPolicy
@@ -173,7 +175,7 @@ async def test_harness_stays_in_one_session_across_normal_turns(tmp_path: Path) 
     assert res.meter["turns"] == 2
     assert res2.reply == "second turn ok"
     assert fake.sessions[0].params["github"]["fetch_managed_settings"] is True
-    assert fake.sessions[0].params["tools"]["available_tools"] == ["custom:bash"]
+    assert fake.sessions[0].params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
 
     journal = harness.trajectory.read_all()
     kinds = [e["kind"] for e in journal]
@@ -188,10 +190,11 @@ async def test_harness_reloads_sdk_session_when_model_edits_transcript(tmp_path:
     workdir.mkdir()
     transcript_path = session_dir / "transcript.json"
 
-    edit_cmd = (
-        f"python3 -c 'import json; "
-        f"open({json.dumps(str(transcript_path))}, \"w\").write("
-        f"json.dumps({{\"items\": [{{\"role\": \"user\", \"content\": \"compacted\"}}]}}))'"
+    edit_cmd = sh.python_cmd(
+        "import json\n"
+        f"open({json.dumps(str(transcript_path))}, 'w', encoding='utf-8').write("
+        "json.dumps({'items': [{'role': 'user', 'content': 'compacted'}]}))\n",
+        tmp_path / "scripts",
     )
     fake = FakeClient(
         scripts=[
@@ -254,16 +257,15 @@ async def test_harness_resumes_existing_transcript_without_duplicating_new_promp
 
 
 async def test_harness_records_background_handoff_in_trajectory(tmp_path: Path) -> None:
-    import os
-    import signal
+    from agentopt.bash import kill_process_tree
 
     workdir = tmp_path / "work"
     workdir.mkdir()
     fake = FakeClient(
         scripts=[
             [
-                {"command": "echo bg-start; sleep 5", "description": "Start slow job", "call_id": "b1",
-                 "background_after_s": 1},
+                {"command": sh.seq(sh.echo("bg-start"), sh.sleep(30)), "description": "Start slow job",
+                 "call_id": "b1", "background_after_s": 3},
                 {"reply": "started"},
             ]
         ]
@@ -286,10 +288,7 @@ async def test_harness_records_background_handoff_in_trajectory(tmp_path: Path) 
         assert isinstance(pid, int) and pid > 0
         assert call["output_file"].endswith("t001_c1.log")
         tool_items = [i for i in harness.transcript.items if i.get("role") == "tool"]
-        assert tool_items[-1]["content"].startswith(f"[running in background pid={pid} after 1s; log=")
+        assert tool_items[-1]["content"].startswith(f"[running in background pid={pid} after 3s; log=")
     finally:
         if pid is not None:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            kill_process_tree(SimpleNamespace(pid=pid, kill=lambda: None))

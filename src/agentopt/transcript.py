@@ -167,7 +167,7 @@ class TranscriptStore:
         if not self.path.exists():
             return False
         raw = self.path.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
         items = data["items"] if isinstance(data, dict) and "items" in data else data
         if not isinstance(items, list):
             raise TranscriptError("transcript.json must contain a list or {'items': [...]}")
@@ -238,7 +238,7 @@ class TranscriptStore:
         tail = self.items[self.saved_len :]
         before_count = self.saved_len
         try:
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8-sig"))
             edited_items = data["items"] if isinstance(data, dict) and "items" in data else data
             if not isinstance(edited_items, list) or not all(isinstance(i, dict) for i in edited_items):
                 raise TranscriptError('expected {"items": [{...}, ...]}')

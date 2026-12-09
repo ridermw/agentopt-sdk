@@ -93,6 +93,7 @@ async def _run_single_rollout(
     client_factory: Callable[[Path], Any] | None,
     mcp_servers: dict[str, Any] | None,
     enable_view_media: bool = False,
+    shell: str | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -108,7 +109,7 @@ async def _run_single_rollout(
     try:
         if task.setup_cmd:
             setup_res = await asyncio.to_thread(
-                run_bash_sync, task.setup_cmd, workdir=workdir, timeout_s=task.timeout_s or 120
+                run_bash_sync, task.setup_cmd, workdir=workdir, timeout_s=task.timeout_s or 120, shell=shell
             )
             if setup_res.exit_code != 0:
                 return TaskRunOutcome(
@@ -131,6 +132,7 @@ async def _run_single_rollout(
             copilot_home=copilot_home,
             mcp_servers=mcp_servers,
             enable_view_media=enable_view_media,
+            **({"shell": shell} if shell else {}),
         )
         async with AgentOptHarness(
             cfg,
@@ -255,6 +257,7 @@ async def run_eval_suite(
     rollouts_k: int = 1,
     mcp_servers: dict[str, Any] | None = None,
     enable_view_media: bool = False,
+    shell: str | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory.
 
@@ -296,6 +299,7 @@ async def run_eval_suite(
                 client_factory=client_factory,
                 mcp_servers=mcp_servers,
                 enable_view_media=enable_view_media,
+                shell=shell,
             )
 
     try:

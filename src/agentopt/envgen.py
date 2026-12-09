@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentopt.bash import run_bash_sync
+from agentopt.bash import resolve_shell, run_bash_sync
 from agentopt.evaluators import extract_json_object, score_deterministic
 from agentopt.sleep import SessionDigest, redact_secrets
 from agentopt.tasks import EvalTask
@@ -227,14 +227,18 @@ SYNTH_SYSTEM = (
 )
 
 
-def build_synthesis_prompt(bmap: BehaviorMap, count: int) -> str:
+def build_synthesis_prompt(bmap: BehaviorMap, count: int, shell: str | None = None) -> str:
+    if resolve_shell(shell).is_powershell:
+        shell_name, shell_rule = "PowerShell", "PowerShell"
+    else:
+        shell_name, shell_rule = "bash", "POSIX shell"
     return (
         f"Below is a behavior map of recurring agent failure modes. Write {count} new tasks that each "
         "target one failure mode so an agent that has that weakness is likely to fail and an agent "
         "without it passes.\n\n"
         "Rules:\n"
-        "- Each task runs in a fresh, empty temporary directory with bash. Create any input files with "
-        "setup_cmd (POSIX shell, no network, no sudo, finishes in seconds).\n"
+        f"- Each task runs in a fresh, empty temporary directory with {shell_name}. Create any input files with "
+        f"setup_cmd ({shell_rule}, no network, no sudo, finishes in seconds).\n"
         "- Prefer a shell verifier that checks the end state of the directory and exits 0 only on success. "
         "It MUST fail when run right after setup_cmd, before the agent does anything.\n"
         "- Provide reference_solution_cmd: a shell command that solves the task so the verifier then exits 0.\n"
@@ -346,10 +350,11 @@ def probe_task(task: EvalTask) -> ProbeResult:
     timeout = task.timeout_s or 60
     ref_cmd = str(task.metadata.get("reference_solution_cmd") or "").strip()
     reference_reply = task.reference
+    shell = verifier.get("shell", "auto") if isinstance(verifier, dict) else "auto"
     with tempfile.TemporaryDirectory(prefix=f"agentopt-envgen-{task.id[:40]}-") as tmp:
         workdir = Path(tmp)
         if task.setup_cmd:
-            res = run_bash_sync(task.setup_cmd, workdir=workdir, timeout_s=timeout)
+            res = run_bash_sync(task.setup_cmd, workdir=workdir, timeout_s=timeout, shell=shell)
             if res.timed_out or res.exit_code != 0:
                 return ProbeResult(task.id, False, f"setup_cmd failed (exit={res.exit_code})")
         try:
@@ -361,7 +366,7 @@ def probe_task(task: EvalTask) -> ProbeResult:
         if before.hard >= 1.0:
             return ProbeResult(task.id, False, "verifier passes vacuously before any solution")
         if ref_cmd:
-            res = run_bash_sync(ref_cmd, workdir=workdir, timeout_s=timeout)
+            res = run_bash_sync(ref_cmd, workdir=workdir, timeout_s=timeout, shell=shell)
             if res.timed_out or res.exit_code != 0:
                 return ProbeResult(task.id, False, f"reference_solution_cmd failed (exit={res.exit_code})")
             after = score_deterministic(task, reply=reference_reply or res.raw_output, workdir=workdir)
