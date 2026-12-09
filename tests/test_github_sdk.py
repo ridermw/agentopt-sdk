@@ -8,14 +8,14 @@ import pytest
 from copilot.rpc import ServerRpc
 from rich.console import Console
 
-from agentopt import auth, cli, eval_runner
-from agentopt.bench import BASELINE, compute_transfer_matrix, render_efficiency_table, write_bench_result
-from agentopt.eval_runner import TaskRunOutcome
-from agentopt.evaluators import EvalScore
-from agentopt.harness import _TurnState
-from agentopt.meter import Meter
-from agentopt.tasks import EvalTask
-from agentopt.trajectory import TrajectoryLogger
+from hammer import auth, cli, eval_runner
+from hammer.bench import BASELINE, compute_transfer_matrix, render_efficiency_table, write_bench_result
+from hammer.eval_runner import TaskRunOutcome
+from hammer.evaluators import EvalScore
+from hammer.harness import _TurnState
+from hammer.meter import Meter
+from hammer.tasks import EvalTask
+from hammer.trajectory import TrajectoryLogger
 
 
 def test_usage_cost_and_trajectory(tmp_path):
@@ -77,7 +77,7 @@ def run_cli(args):
 
 
 def test_quota_cli(sdk_client, tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv("AGENTOPT_ACCOUNT", raising=False)
+    monkeypatch.delenv("HAMMER_ACCOUNT", raising=False)
     request, factory = sdk_client
     snapshot = {
         "remainingPercentage": 87.5, "usedRequests": 1, "entitlementRequests": 8,
@@ -99,9 +99,9 @@ def test_quota_cli(sdk_client, tmp_path, capsys, monkeypatch):
 
 def test_normalize_github_host(monkeypatch):
     monkeypatch.delenv("GH_HOST", raising=False)
-    monkeypatch.delenv("AGENTOPT_GITHUB_HOST", raising=False)
+    monkeypatch.delenv("HAMMER_GITHUB_HOST", raising=False)
     assert auth.normalize_github_host(None) == "https://github.com"
-    monkeypatch.setenv("AGENTOPT_GITHUB_HOST", "example.ghe.com/")
+    monkeypatch.setenv("HAMMER_GITHUB_HOST", "example.ghe.com/")
     assert auth.normalize_github_host(None) == "https://example.ghe.com"
     assert auth.normalize_github_host("https://github.com/") == "https://github.com"
     with pytest.raises(ValueError):
@@ -144,7 +144,7 @@ def test_auth_source_priority(monkeypatch, tmp_path):
     names = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
     for name in names:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AGENTOPT_COPILOT_HOME", str(tmp_path))
+    monkeypatch.setenv("HAMMER_COPILOT_HOME", str(tmp_path))
     assert auth.detect_auth_source() == "none"
     config = tmp_path / "config.json"
     config.touch()
@@ -167,9 +167,9 @@ def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):
     harness.__aenter__.return_value = harness
     harness.shell_spec.tool_name = "shell"
     harness.run = AsyncMock(return_value=SimpleNamespace(
-        reply="agentopt-check-ok", session_dir=tmp_path, errors=[], meter={"tool_calls": 1, "input_tokens": 1},
+        reply="hammer-check-ok", session_dir=tmp_path, errors=[], meter={"tool_calls": 1, "input_tokens": 1},
     ))
-    monkeypatch.setattr(cli, "AgentOptHarness", Mock(return_value=harness))
+    monkeypatch.setattr(cli, "HammerHarness", Mock(return_value=harness))
     run_cli(["check", "--copilot-home", str(tmp_path)])
     output = capsys.readouterr().out
     assert "auth: signed in as example (via COPILOT_GITHUB_TOKEN)" in output

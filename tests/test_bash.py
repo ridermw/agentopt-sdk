@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import shellcompat as sh
 
-from agentopt.bash import bash_tool_schema, kill_process_tree, run_bash_sync, truncate_middle, validate_bash_args
+from hammer.bash import bash_tool_schema, kill_process_tree, run_bash_sync, truncate_middle, validate_bash_args
 
 
 def test_validate_bash_args_defaults_and_errors() -> None:

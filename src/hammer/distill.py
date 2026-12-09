@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentopt.skillopt import SKILLLENS_META_SKILL
-from agentopt.skills import parse_frontmatter
+from hammer.skillopt import SKILLLENS_META_SKILL
+from hammer.skills import parse_frontmatter
 
 
 DEFAULT_MAX_TOTAL_CHARS = 120_000

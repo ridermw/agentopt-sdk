@@ -9,5 +9,5 @@ dist/
 build/
 .env
 .env.*
-.agentopt/
+.hammer/
 .DS_Store

@@ -28,11 +28,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, cast
 
-from agentopt.auth import (
+from hammer.auth import (
     AccountSummary, configure_session_account, make_copilot_client, session_accounts, switch_session_account,
     temporary_session, to_model_entries,
 )
-from agentopt.bash import (
+from hammer.bash import (
     ShellSpec,
     current_user,
     kill_process_tree,
@@ -41,7 +41,7 @@ from agentopt.bash import (
     shell_tool_schema,
     validate_bash_args,
 )
-from agentopt.config import (
+from hammer.config import (
     MCP_CONFIG_ENV,
     MCP_MODES,
     RuntimeConfig,
@@ -49,11 +49,11 @@ from agentopt.config import (
     make_session_dir,
     prepare_session_dir,
 )
-from agentopt.locking import SessionBusyError, SessionLock
-from agentopt.meter import Meter
-from agentopt.permissions import PermissionPolicy
-from agentopt.trajectory import TrajectoryLogger
-from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
+from hammer.locking import SessionBusyError, SessionLock
+from hammer.meter import Meter
+from hammer.permissions import PermissionPolicy
+from hammer.trajectory import TrajectoryLogger
+from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
 
 
 # Shell commands can occupy every default executor worker while waiting for termination.
@@ -63,7 +63,7 @@ PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
 BUDGET_ABORT_GRACE_S = 10.0
 
 __all__ = [
-    "AgentOptHarness",
+    "HammerHarness",
     "RunResult",
     "SessionBusyError",
     "mcp_bridge_command",
@@ -102,32 +102,32 @@ def _quote_for_shell(arg: str, *, powershell: bool) -> str:
 
 
 def mcp_bridge_command(*, powershell: bool = False) -> str:
-    """Absolute command prefix that replaces ``agentopt mcp`` in the model's shell.
+    """Absolute command prefix that replaces ``hammer mcp`` in the model's shell.
 
-    Login shells (macOS ``bash -lc``) rebuild PATH from profile files, so a bare ``agentopt``
-    may resolve to nothing or to a different install. Prefer the ``agentopt`` script that sits
-    next to the running interpreter, then one on PATH, then ``<python> -m agentopt.mcp_bridge``.
+    Login shells (macOS ``bash -lc``) rebuild PATH from profile files, so a bare ``hammer``
+    may resolve to nothing or to a different install. Prefer the ``hammer`` script that sits
+    next to the running interpreter, then one on PATH, then ``<python> -m hammer.mcp_bridge``.
     """
     scripts_dir = Path(sys.executable).parent
-    names = ("agentopt.exe", "agentopt") if os.name == "nt" else ("agentopt",)
+    names = ("hammer.exe", "hammer") if os.name == "nt" else ("hammer",)
     exe: str | None = next((str(scripts_dir / n) for n in names if (scripts_dir / n).is_file()), None)
     if exe is None:
-        found = shutil.which("agentopt")
+        found = shutil.which("hammer")
         exe = str(Path(found).resolve()) if found else None
     if exe is not None:
         parts = [_quote_for_shell(exe, powershell=powershell), "mcp"]
     else:
-        parts = [_quote_for_shell(sys.executable, powershell=powershell), "-m", "agentopt.mcp_bridge"]
+        parts = [_quote_for_shell(sys.executable, powershell=powershell), "-m", "hammer.mcp_bridge"]
     if powershell:
         parts.insert(0, "&")  # PowerShell needs the call operator to run a quoted path
     return " ".join(parts)
 
 
 def mcp_cli_prompt_line(server_names: list[str], command: str | None = None) -> str:
-    """One compact system-prompt line pointing the model at the `agentopt mcp` shell bridge."""
-    run_as = f"run as `{command}`; " if command and command != "agentopt mcp" else ""
+    """One compact system-prompt line pointing the model at the `hammer mcp` shell bridge."""
+    run_as = f"run as `{command}`; " if command and command != "hammer mcp" else ""
     return (
-        f"MCP servers reachable from the shell via `agentopt mcp` ({run_as}list, tools <server>, "
+        f"MCP servers reachable from the shell via `hammer mcp` ({run_as}list, tools <server>, "
         "call <server> <tool> '<json>' or --args-file F; stdout pipes to jq/python): "
         f"{', '.join(server_names)}."
     )
@@ -148,7 +148,7 @@ class RunResult:
 Observer = Callable[[str, dict[str, Any]], Any]
 
 
-class AgentOptHarness:
+class HammerHarness:
     """Freehand-style coding agent running natively inside the GitHub Copilot SDK."""
 
     def __init__(
@@ -236,7 +236,7 @@ class AgentOptHarness:
         return bool(self.mcp_servers) and getattr(self.config, "mcp_mode", "cli") != "native"
 
     def _build_mcp_shell_env(self, session_dir: Path) -> dict[str, str] | None:
-        """Shell env for cli-mode MCP: AGENTOPT_MCP_CONFIG -> the exact config, agentopt on PATH."""
+        """Shell env for cli-mode MCP: HAMMER_MCP_CONFIG -> the exact config, hammer on PATH."""
         if not self.mcp_cli_enabled:
             return None
         path = getattr(self.config, "mcp_config_path", None)
@@ -434,7 +434,7 @@ class AgentOptHarness:
 
     async def list_models(self) -> list[Any]:
         """List models via the already-running client (falls back to a fresh auth client)."""
-        from agentopt.auth import list_models as _list_models
+        from hammer.auth import list_models as _list_models
 
         if self.config.account:
             async with self._control_session() as session:
@@ -456,7 +456,7 @@ class AgentOptHarness:
                 self._client = None
                 self._lock.release()
 
-    async def __aenter__(self) -> "AgentOptHarness":
+    async def __aenter__(self) -> "HammerHarness":
         await self.start()
         return self
 
@@ -627,7 +627,7 @@ class AgentOptHarness:
         """Opt-in image viewer (RuntimeConfig.enable_view_media); returns a native ToolBinaryResult."""
         from copilot.tools import Tool
 
-        from agentopt.media import view_media_result, view_media_tool_schema
+        from hammer.media import view_media_result, view_media_tool_schema
 
         schema = view_media_tool_schema()
 
@@ -755,7 +755,7 @@ class AgentOptHarness:
             if self.skill_provider is not None
             else {"enabled": False}
         )
-        # Default cli mode keeps the strict 1-tool allowlist; MCP is reached via `agentopt mcp`.
+        # Default cli mode keeps the strict 1-tool allowlist; MCP is reached via `hammer mcp`.
         mcp_servers = self.mcp_servers if self.mcp_native_enabled else None
         if mcp_servers:
             # In mode="empty" the allowlist covers MCP tools too; per-server "tools" lists
@@ -955,7 +955,7 @@ class AgentOptHarness:
 class _TurnState:
     """Per-send_and_wait event state bridging SDK callbacks to the harness."""
 
-    def __init__(self, harness: AgentOptHarness) -> None:
+    def __init__(self, harness: HammerHarness) -> None:
         self.harness = harness
         self.reload_requested = False
         self.reload_note = ""

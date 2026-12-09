@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import IO, Any
 
-from agentopt.config import prepare_session_dir
+from hammer.config import prepare_session_dir
 
 LOCK_RELPATH = Path(".state") / "session.lock"
 
@@ -42,7 +42,7 @@ class SessionLock:
         except OSError as exc:
             fh.close()
             raise SessionBusyError(
-                f"Session {self.session_dir} is in use by another agentopt process "
+                f"Session {self.session_dir} is in use by another hammer process "
                 f"(lock: {self.path}). Use a different session or wait for it to finish."
             ) from exc
         self._fh = fh

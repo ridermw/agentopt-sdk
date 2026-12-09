@@ -1,4 +1,4 @@
-"""CLI entrypoint for agentopt-sdk."""
+"""CLI entrypoint for hammer."""
 
 from __future__ import annotations
 
@@ -15,12 +15,12 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from agentopt import __version__
-from agentopt.auth import (
+from hammer import __version__
+from hammer.auth import (
     detect_auth_source, get_auth_status, get_quota, list_accounts, list_models,
     login_copilot, logout_copilot, switch_account,
 )
-from agentopt.config import (
+from hammer.config import (
     RuntimeConfig,
     copilot_state_dir,
     default_account,
@@ -30,22 +30,22 @@ from agentopt.config import (
     make_session_dir,
     resolve_session_dir,
 )
-from agentopt.distill import DEFAULT_MAX_FILE_CHARS, DEFAULT_MAX_TOTAL_CHARS, distill_skill, resolve_out_path
-from agentopt.eval_runner import run_eval_suite, write_suite_report
-from agentopt.evalopt import evolve_evaluator, load_preference_pairs
-from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec
-from agentopt.harness import AgentOptHarness
-from agentopt.mcp_bridge import McpError, add_mcp_arguments, run_mcp_command
-from agentopt.skillopt import optimize_skill
-from agentopt.skills import LocalSkillProvider
-from agentopt.sleep import (
+from hammer.distill import DEFAULT_MAX_FILE_CHARS, DEFAULT_MAX_TOTAL_CHARS, distill_skill, resolve_out_path
+from hammer.eval_runner import run_eval_suite, write_suite_report
+from hammer.evalopt import evolve_evaluator, load_preference_pairs
+from hammer.evaluators import CopilotSdkTextCaller, EvaluatorSpec
+from hammer.harness import HammerHarness
+from hammer.mcp_bridge import McpError, add_mcp_arguments, run_mcp_command
+from hammer.skillopt import optimize_skill
+from hammer.skills import LocalSkillProvider
+from hammer.sleep import (
     adopt_staged_proposal,
     digests_to_tasks,
     find_latest_staged_proposal,
     harvest_sessions,
     stage_skill_proposal,
 )
-from agentopt.repl import (
+from hammer.repl import (
     REPL_HELP,
     _cmd_repl,
     format_model_choices,
@@ -57,10 +57,10 @@ from agentopt.repl import (
     resolve_model_choice,
     run_turn_interruptible,
 )
-from agentopt.tasks import load_task_suite
-from agentopt.terminal import TerminalSanitizer, sanitize_terminal_text
+from hammer.tasks import load_task_suite
+from hammer.terminal import TerminalSanitizer, sanitize_terminal_text
 
-# The interactive REPL lives in agentopt.repl; these names stay importable from agentopt.cli.
+# The interactive REPL lives in hammer.repl; these names stay importable from hammer.cli.
 __all__ = [
     "REPL_HELP",
     "format_model_choices",
@@ -99,18 +99,18 @@ def _add_shell_arg(p: argparse.ArgumentParser, *, default: Any = None) -> None:
         choices=SHELL_CHOICES,
         default=default,
         help="Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere), bash, pwsh, "
-        "or powershell (default: AGENTOPT_SHELL or auto).",
+        "or powershell (default: HAMMER_SHELL or auto).",
     )
 
 
 def _shell_from_args(args: argparse.Namespace) -> str | None:
-    """Explicit --shell value, or None to fall back to AGENTOPT_SHELL / auto."""
+    """Explicit --shell value, or None to fall back to HAMMER_SHELL / auto."""
     value = getattr(args, "shell", None)
     return str(value) if value else None
 
 
 def _mcp_config_path_from_args(args: argparse.Namespace) -> Path | None:
-    """Explicit --mcp-config, else $AGENTOPT_MCP_CONFIG, else ~/.agentopt/mcp.json when present."""
+    """Explicit --mcp-config, else $HAMMER_MCP_CONFIG, else ~/.hammer/mcp.json when present."""
     return discover_mcp_config_path(getattr(args, "mcp_config", None))
 
 
@@ -156,15 +156,15 @@ class _RootParser(argparse.ArgumentParser):
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = _RootParser(
-        prog="agentopt",
+        prog="hammer",
         description="Minimal Freehand-style coding agent harness built natively on the GitHub Copilot SDK.",
         allow_abbrev=False,
     )
-    parser.add_argument("--version", action="version", version=f"agentopt {__version__}")
+    parser.add_argument("--version", action="version", version=f"hammer {__version__}")
     parser.add_argument("-p", "--prompt", help="Run one task headlessly and print the final reply on stdout.")
     parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Resume last session in cwd.")
     parser.add_argument("--resume", metavar="SESSION_ID", help="Resume a specific session by ID or prefix.")
-    parser.add_argument("--model", help="Copilot model ID (default: AGENTOPT_MODEL or 'auto').")
+    parser.add_argument("--model", help="Copilot model ID (default: HAMMER_MODEL or 'auto').")
     parser.add_argument("--effort", choices=["low", "medium", "high"], help="Optional reasoning effort.")
     parser.add_argument(
         "--permissions",
@@ -184,11 +184,11 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_budget_args(parser)
     parser.add_argument(
         "--mcp-config", type=Path,
-        help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping; default: ~/.agentopt/mcp.json if present).",
+        help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping; default: ~/.hammer/mcp.json if present).",
     )
     parser.add_argument(
         "--mcp-native", action="store_true",
-        help="Attach MCP servers to the SDK session as native tools instead of the 1-tool `agentopt mcp` shell bridge.",
+        help="Attach MCP servers to the SDK session as native tools instead of the 1-tool `hammer mcp` shell bridge.",
     )
     parser.add_argument(
         "--view-media", action="store_true",
@@ -208,7 +208,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Sign in to GitHub Copilot using device-code OAuth.")
     p_login.add_argument("--allow-plaintext", action="store_true", help="Consent in advance to storing the sign-in file.")
-    p_login.add_argument("--host", help="GitHub host (default: AGENTOPT_GITHUB_HOST, GH_HOST, or https://github.com).")
+    p_login.add_argument("--host", help="GitHub host (default: HAMMER_GITHUB_HOST, GH_HOST, or https://github.com).")
     p_login.add_argument("--no-browser", action="store_true", help="Print the verification URL without opening a browser.")
     p_login.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
 
@@ -232,7 +232,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--model", default="auto", help="Model ID to test (default: auto).")
     p_check.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
 
-    p_eval = sub.add_parser("eval", help="Run a task suite on AgentOptHarness and score every trajectory.")
+    p_eval = sub.add_parser("eval", help="Run a task suite on HammerHarness and score every trajectory.")
     p_eval.add_argument("--suite", required=True, type=Path, help="Path to tasks.jsonl or tasks.json.")
     p_eval.add_argument("--split", choices=["train", "dev", "test"], help="Filter tasks to one split.")
     p_eval.add_argument("--skills", dest="command_skills", metavar="SKILLS", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
@@ -250,7 +250,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument(
         "--mcp-native", action="store_true", default=argparse.SUPPRESS,
-        help="Attach MCP servers as native SDK tools instead of the `agentopt mcp` shell bridge.",
+        help="Attach MCP servers as native SDK tools instead of the `hammer mcp` shell bridge.",
     )
     p_eval.add_argument(
         "--view-media", action="store_true", default=argparse.SUPPRESS,
@@ -323,8 +323,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "envgen", help="Build a failure behavior map and synthesize probed tasks with verifiers (EnvOpt-lite)."
     )
     src = p_envgen.add_mutually_exclusive_group(required=True)
-    src.add_argument("--from-report", type=Path, help="An `agentopt eval --out` JSON report.")
-    src.add_argument("--from-sessions", action="store_true", help="Harvest failures from local agentopt sessions.")
+    src.add_argument("--from-report", type=Path, help="An `hammer eval --out` JSON report.")
+    src.add_argument("--from-sessions", action="store_true", help="Harvest failures from local hammer sessions.")
     p_envgen.add_argument("--project", type=Path, help="With --from-sessions, only harvest sessions started in this path.")
     p_envgen.add_argument("--suite", type=Path, help="Optional suite used to attach task tags/prompts to report failures.")
     p_envgen.add_argument("--out", required=True, type=Path, help="Output tasks JSONL (behavior_map.json is written alongside).")
@@ -363,7 +363,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing = mine_sub.add_parser("ingest", help="Unblind rater answers into PreferencePair JSONL.")
     p_ing.add_argument("--mining-dir", required=True, type=Path, help="Directory written by `mine select`.")
     p_ing.add_argument("--answers", required=True, type=Path, help="Rater answers JSON/JSONL ({question_id, rater, answer}).")
-    p_ing.add_argument("--out", required=True, type=Path, help="Output pairs JSONL for `agentopt evalopt --pairs`.")
+    p_ing.add_argument("--out", required=True, type=Path, help="Output pairs JSONL for `hammer evalopt --pairs`.")
 
     p_mcp = sub.add_parser(
         "mcp", help="Shell bridge to MCP servers: list, tools <server>, call <server> <tool> <json>."
@@ -371,11 +371,11 @@ def _build_parser() -> argparse.ArgumentParser:
     add_mcp_arguments(p_mcp)
 
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
-    p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
+    p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.hammer/staged/).")
 
     for p in (parser, p_acp, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
         p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
-                       help="Copilot account ID, unique login, or host:login (default: AGENTOPT_ACCOUNT).")
+                       help="Copilot account ID, unique login, or host:login (default: HAMMER_ACCOUNT).")
 
     return parser
 
@@ -457,7 +457,7 @@ async def _cmd_login(args: argparse.Namespace) -> int:
             )
             return 2
         print(
-            f"agentopt runs the Copilot SDK runtime in isolated mode (keychain off), so your GitHub sign-in "
+            f"hammer runs the Copilot SDK runtime in isolated mode (keychain off), so your GitHub sign-in "
             f"is stored in a file under {state_dir}."
         )
         ans = input("Keep the sign-in in that file? [y/N] ").strip().lower()
@@ -484,7 +484,7 @@ async def _cmd_accounts(args: argparse.Namespace) -> int:
     state_dir = copilot_state_dir(args.copilot_home)
     if args.action == "use":
         if not args.selector:
-            raise ValueError("Usage: agentopt accounts use <selector>")
+            raise ValueError("Usage: hammer accounts use <selector>")
         selected = await switch_account(args.selector, state_dir)
         print(json.dumps(selected.to_dict(), indent=2) if args.as_json else f"Selected {selected.account_id} in the SDK session.")
     else:
@@ -538,13 +538,13 @@ async def _cmd_quota(args: argparse.Namespace) -> int:
 async def _cmd_check(args: argparse.Namespace) -> int:
     state_dir = copilot_state_dir(args.copilot_home)
     console = Console()
-    console.print(f"agentopt {__version__} check (state: {state_dir})")
+    console.print(f"hammer {__version__} check (state: {state_dir})")
 
     status = await get_auth_status(state_dir, account=args.account)
     if status.host or status.account_id:
         console.print(f"host: {status.host or '-'}  accountId: {status.account_id or '-'}", markup=False)
     if not status.authenticated:
-        console.print("[red]✗ auth:[/red] not signed in. Run `agentopt login` (or set AGENTOPT_COPILOT_HOME).")
+        console.print("[red]✗ auth:[/red] not signed in. Run `hammer login` (or set HAMMER_COPILOT_HOME).")
         return 1
     console.print(f"[green]✓ auth:[/green] signed in as {escape(status.login)} (via {escape(detect_auth_source(state_dir))})")
 
@@ -560,14 +560,14 @@ async def _cmd_check(args: argparse.Namespace) -> int:
         copilot_home=state_dir,
         shell=_shell_from_args(args) or RuntimeConfig().shell,
     )
-    async with AgentOptHarness(cfg, observer=_make_observer(Console(stderr=True), stream_text_to=None)) as harness:
+    async with HammerHarness(cfg, observer=_make_observer(Console(stderr=True), stream_text_to=None)) as harness:
         res = await harness.run(
-            f"Use the {harness.shell_spec.tool_name} tool to run `echo agentopt-check-ok` and then reply with "
-            "only `agentopt-check-ok`."
+            f"Use the {harness.shell_spec.tool_name} tool to run `echo hammer-check-ok` and then reply with "
+            "only `hammer-check-ok`."
         )
 
     ok_tool = res.meter.get("tool_calls", 0) >= 1
-    ok_reply = "agentopt-check-ok" in res.reply
+    ok_reply = "hammer-check-ok" in res.reply
     ok_tokens = res.meter.get("input_tokens", 0) > 0
     console.print(f"[{'green' if ok_tool else 'red'}]{'✓' if ok_tool else '✗'} {harness.shell_spec.tool_name} tool:[/] calls={res.meter.get('tool_calls', 0)}")
     console.print(f"[{'green' if ok_reply else 'red'}]{'✓' if ok_reply else '✗'} reply:[/] {res.reply.strip()!r}")
@@ -625,7 +625,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         shell=_shell_from_args(args),
     )
 
-    table = Table(title=f"agentopt eval ({report.passed}/{report.total} passed)")
+    table = Table(title=f"hammer eval ({report.passed}/{report.total} passed)")
     table.add_column("Task")
     table.add_column("Split")
     table.add_column("Hard", justify="right")
@@ -647,7 +647,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         f"tokens_in={report.total_input_tokens:,}  tokens_out={report.total_output_tokens:,}"
     )
     if args.out is not None:
-        from agentopt.provenance import config_digest
+        from hammer.provenance import config_digest
 
         mcp_kwargs = _mcp_runtime_kwargs(args)
         skills_fp = (
@@ -729,7 +729,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         shell=_shell_from_args(args),
     )
 
-    table = Table(title="agentopt optimize")
+    table = Table(title="hammer optimize")
     table.add_column("Epoch", justify="right")
     table.add_column("Mode")
     table.add_column("Train", justify="right")
@@ -766,7 +766,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
     project = None if args.all_projects else args.project
     digests = harvest_sessions(project=project, max_sessions=args.max_sessions)
     if not digests:
-        out.print("No local agentopt sessions found to harvest.")
+        out.print("No local hammer sessions found to harvest.")
         return 0
 
     tasks = digests_to_tasks(digests)
@@ -814,7 +814,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
         },
     )
     out.print(f"Staged skill proposal at: {staged.proposal_dir}")
-    out.print(f"Review {staged.candidate_skill_path} and run `agentopt adopt` to apply.")
+    out.print(f"Review {staged.candidate_skill_path} and run `hammer adopt` to apply.")
     return 0
 
 
@@ -843,7 +843,7 @@ async def _cmd_distill(args: argparse.Namespace) -> int:
 
 
 async def _cmd_envgen(args: argparse.Namespace) -> int:
-    from agentopt.envgen import run_envgen, signals_from_report, signals_from_sessions
+    from hammer.envgen import run_envgen, signals_from_report, signals_from_sessions
 
     out = Console()
     if args.from_report is not None:
@@ -864,7 +864,7 @@ async def _cmd_envgen(args: argparse.Namespace) -> int:
             signals, caller, out=args.out, source=source, count=args.count, model=args.model, append=args.append
         )
 
-    table = Table(title=f"agentopt envgen behavior map ({res.behavior_map.total_signals} signals)")
+    table = Table(title=f"hammer envgen behavior map ({res.behavior_map.total_signals} signals)")
     table.add_column("Failure mode")
     table.add_column("Count", justify="right")
     table.add_column("Example")
@@ -881,7 +881,7 @@ async def _cmd_envgen(args: argparse.Namespace) -> int:
 
 
 async def _cmd_bench(args: argparse.Namespace) -> int:
-    from agentopt.bench import (
+    from hammer.bench import (
         build_variants,
         render_bench_table,
         render_efficiency_table,
@@ -918,7 +918,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
     out.print(render_efficiency_table(result))
     for c in result.negative_transfers:
         out.print(f"[red]negative transfer:[/red] {c.skill} on {c.model} ({c.delta_hard:+.3f} hard)")
-    from agentopt.provenance import config_digest
+    from hammer.provenance import config_digest
 
     def _variant_fingerprint(v: Any) -> dict[str, Any]:
         prov = v.provider()
@@ -951,7 +951,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
 
 
 async def _cmd_mine(args: argparse.Namespace) -> int:
-    from agentopt.mine import load_pool, run_ingest, run_select
+    from hammer.mine import load_pool, run_ingest, run_select
 
     out = Console()
     if args.mine_command == "select":
@@ -987,7 +987,7 @@ async def _cmd_mine(args: argparse.Namespace) -> int:
 def _cmd_adopt(args: argparse.Namespace) -> int:
     proposal_dir = args.staged or find_latest_staged_proposal()
     if proposal_dir is None:
-        print("No staged skill proposals found under ~/.agentopt/staged/.", file=sys.stderr)
+        print("No staged skill proposals found under ~/.hammer/staged/.", file=sys.stderr)
         return 1
     target, backup = adopt_staged_proposal(proposal_dir)
     print(f"Adopted staged skill into {target}")
@@ -1001,7 +1001,7 @@ def _wants_json(args: argparse.Namespace) -> bool:
 
 
 async def _cmd_acp(args: argparse.Namespace) -> int:
-    from agentopt.acp import AcpServer, serve_stdio
+    from hammer.acp import AcpServer, serve_stdio
 
     cfg = RuntimeConfig(account=args.account, copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
                         reasoning_effort=args.effort, **_budget_kwargs(args))
@@ -1037,7 +1037,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
     err = Console(stderr=True)
     stream_json = bool(getattr(args, "stream_json", False))
     observer = _make_stream_json_observer() if stream_json else _make_observer(err, stream_text_to=None)
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=session_dir,
         observer=observer,

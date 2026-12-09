@@ -23,11 +23,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from agentopt.eval_runner import SuiteReport, run_eval_suite
-from agentopt.evaluators import EvaluatorSpec
-from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
-from agentopt.skills import LocalSkillProvider, parse_frontmatter
-from agentopt.tasks import EvalTask
+from hammer.eval_runner import SuiteReport, run_eval_suite
+from hammer.evaluators import EvaluatorSpec
+from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
+from hammer.skills import LocalSkillProvider, parse_frontmatter
+from hammer.tasks import EvalTask
 
 BASELINE = "baseline"
 
@@ -344,7 +344,7 @@ def render_bench_table(result: BenchResult) -> Any:
     """Build a Rich table: rows are models, columns are baseline plus each skill (hard and delta)."""
     from rich.table import Table
 
-    table = Table(title="agentopt bench: skill transfer matrix (mean hard, delta vs baseline)")
+    table = Table(title="hammer bench: skill transfer matrix (mean hard, delta vs baseline)")
     table.add_column("Model")
     table.add_column(BASELINE, justify="right")
     for skill in result.skills:

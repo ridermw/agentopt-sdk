@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from agentopt.evalopt import load_preference_pairs, split_pairs_by_input
-from agentopt.evaluators import EvaluatorSpec, score_deterministic
-from agentopt.skills import discover_skills
-from agentopt.tasks import load_task_suite
-from agentopt.distill import validate_skill_markdown
+from hammer.evalopt import load_preference_pairs, split_pairs_by_input
+from hammer.evaluators import EvaluatorSpec, score_deterministic
+from hammer.skills import discover_skills
+from hammer.tasks import load_task_suite
+from hammer.distill import validate_skill_markdown
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
@@ -42,7 +42,7 @@ def test_tasks_cover_splits_and_verifiers_pass_on_reference_solutions(
         "    print('FizzBuzz' if i % 15 == 0 else 'Fizz' if i % 3 == 0 else 'Buzz' if i % 5 == 0 else i)\n",
         encoding="utf-8",
     )
-    (tmp_path / "config.json").write_text(json.dumps({"name": "agentopt", "retries": 3}), encoding="utf-8")
+    (tmp_path / "config.json").write_text(json.dumps({"name": "hammer", "retries": 3}), encoding="utf-8")
     replies = {"hello-file": "Created.", "arithmetic": "391", "fizzbuzz-script": "Done.", "json-config": "done"}
     for tid, task in tasks.items():
         score = score_deterministic(task, reply=replies[tid], workdir=tmp_path)

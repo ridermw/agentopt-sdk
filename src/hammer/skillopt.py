@@ -2,7 +2,7 @@
 
 Implements the core controls from SkillOpt (arXiv:2605.23904) and SkillLens
 (arXiv:2605.23899):
-  - Rollout on train split with executor model (via AgentOptHarness)
+  - Rollout on train split with executor model (via HammerHarness)
   - Separate failure/success minibatch reflection with SkillLens meta-skill rubric
   - Bounded structured edits (add / replace / delete under an edit budget)
   - Rejected-edit buffer so the optimizer avoids repeating harmful updates
@@ -19,13 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
-from agentopt.evaluators import (
+from hammer.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
+from hammer.evaluators import (
     CopilotSdkTextCaller, EvaluatorSpec, array_schema, complete_with_schema, extract_json_object, object_schema,
 )
-from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
-from agentopt.skills import LocalSkillProvider, SkillEntry, parse_frontmatter
-from agentopt.tasks import EvalTask
+from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
+from hammer.skills import LocalSkillProvider, SkillEntry, parse_frontmatter
+from hammer.tasks import EvalTask
 
 
 # Validated meta-skill rubric distilled from SkillLens (arXiv:2605.23899):
@@ -38,8 +38,8 @@ Follow these three quality rules when proposing skill edits:
 Keep every rule concise (1-2 sentences) and general across tasks in the domain rather than memorizing one task ID.
 """
 
-LEARNED_START = "<!-- agentopt-learned:start -->"
-LEARNED_END = "<!-- agentopt-learned:end -->"
+LEARNED_START = "<!-- hammer-learned:start -->"
+LEARNED_END = "<!-- hammer-learned:end -->"
 
 
 _EDIT_SCHEMA = object_schema(edits=array_schema(object_schema(

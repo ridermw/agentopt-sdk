@@ -7,16 +7,16 @@ import json
 
 import shellcompat as sh
 
-from agentopt import cli
-from agentopt.bench import BASELINE, BenchCell, BenchResult, write_bench_result
-from agentopt.config import RuntimeConfig
-from agentopt.eval_runner import SuiteReport, TaskRunOutcome, write_suite_report
-from agentopt.evaluators import EvalScore
-from agentopt.harness import AgentOptHarness
-from agentopt.provenance import COST_COLUMNS, append_cost_row, collect_run_metadata, config_digest
-from agentopt.skillopt import optimize_skill
-from agentopt.tasks import EvalTask
-from agentopt.transcript import TranscriptStore
+from hammer import cli
+from hammer.bench import BASELINE, BenchCell, BenchResult, write_bench_result
+from hammer.config import RuntimeConfig
+from hammer.eval_runner import SuiteReport, TaskRunOutcome, write_suite_report
+from hammer.evaluators import EvalScore
+from hammer.harness import HammerHarness
+from hammer.provenance import COST_COLUMNS, append_cost_row, collect_run_metadata, config_digest
+from hammer.skillopt import optimize_skill
+from hammer.tasks import EvalTask
+from hammer.transcript import TranscriptStore
 from test_harness import FakeClient
 
 
@@ -96,7 +96,7 @@ async def test_harness_reload_note_mentions_archive_and_reasoning_reset(tmp_path
     )
     cfg = RuntimeConfig(workdir=tmp_path, permission_mode="auto")
     events: list[tuple[str, dict]] = []
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg, session_dir=tpath.parent, client_factory=lambda _: client, observer=lambda k, d: events.append((k, d))
     ) as harness:
         res = await harness.run("remember alpha=99 then prune")
@@ -219,7 +219,7 @@ async def test_optimize_writes_meta_and_costs(tmp_path):
 
 
 async def test_cli_eval_and_bench_record_distinct_config_hashes(monkeypatch, tmp_path):
-    from agentopt import bench as bench_mod
+    from hammer import bench as bench_mod
 
     suite = tmp_path / "tasks.jsonl"
     suite.write_text(json.dumps(EvalTask(id="t1", prompt="hi", reference="hi", split="dev").to_dict()) + "\n", encoding="utf-8")

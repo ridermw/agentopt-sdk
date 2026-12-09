@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agentopt.meter import Meter
+from hammer.meter import Meter
 
 
 def test_meter_accumulates_usage_and_formats_line() -> None:

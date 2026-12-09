@@ -1,7 +1,7 @@
 """EnvOpt-lite: behavior maps and probed synthetic task/verifier generation.
 
 Pipeline:
-  1. Collect failure signals from an ``agentopt eval`` report or harvested sessions.
+  1. Collect failure signals from an ``hammer eval`` report or harvested sessions.
   2. Cluster them into a BehaviorMap of recurring failure modes (counts + examples).
   3. Ask a Copilot model to synthesize targeted EvalTasks with deterministic verifiers.
   4. Probe each task in an isolated temp directory so only well-posed tasks survive:
@@ -21,12 +21,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentopt.bash import resolve_shell, run_bash_sync
-from agentopt.evaluators import (
+from hammer.bash import resolve_shell, run_bash_sync
+from hammer.evaluators import (
     array_schema, complete_with_schema, extract_json_object, object_schema, score_deterministic,
 )
-from agentopt.sleep import SessionDigest, redact_secrets
-from agentopt.tasks import EvalTask
+from hammer.sleep import SessionDigest, redact_secrets
+from hammer.tasks import EvalTask
 
 SPLITS = ("train", "dev", "test")
 SUPPORTED_VERIFIERS = ("shell", "contains", "regex", "exact", "composite")
@@ -188,7 +188,7 @@ def build_behavior_map(
 
 
 def signals_from_report(report: dict[str, Any], tasks_by_id: dict[str, EvalTask] | None = None) -> list[FailureSignal]:
-    """Extract failure signals from an ``agentopt eval`` JSON report (failed or partial outcomes)."""
+    """Extract failure signals from an ``hammer eval`` JSON report (failed or partial outcomes)."""
     signals: list[FailureSignal] = []
     for outcome in report.get("outcomes") or []:
         score = outcome.get("score") or {}
@@ -367,7 +367,7 @@ def probe_task(task: EvalTask) -> ProbeResult:
     ref_cmd = str(task.metadata.get("reference_solution_cmd") or "").strip()
     reference_reply = task.reference
     shell = verifier.get("shell", "auto") if isinstance(verifier, dict) else "auto"
-    with tempfile.TemporaryDirectory(prefix=f"agentopt-envgen-{task.id[:40]}-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"hammer-envgen-{task.id[:40]}-") as tmp:
         workdir = Path(tmp)
         if task.setup_cmd:
             res = run_bash_sync(task.setup_cmd, workdir=workdir, timeout_s=timeout, shell=shell)

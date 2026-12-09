@@ -6,7 +6,7 @@ from pathlib import Path
 
 from copilot.session import SkillProvider
 
-from agentopt.skills import LocalSkillProvider, SkillEntry, discover_skills, parse_frontmatter
+from hammer.skills import LocalSkillProvider, SkillEntry, discover_skills, parse_frontmatter
 
 
 def test_parse_frontmatter_and_directory_discovery(tmp_path: Path) -> None:

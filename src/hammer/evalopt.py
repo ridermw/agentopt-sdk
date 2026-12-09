@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agentopt.evaluators import (
+from hammer.evaluators import (
     CopilotJudge,
     CopilotSdkTextCaller,
     EvaluatorSpec,

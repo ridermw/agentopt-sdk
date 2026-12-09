@@ -1,4 +1,4 @@
-"""Configuration and session directory layout for agentopt-sdk."""
+"""Configuration and session directory layout for hammer."""
 
 from __future__ import annotations
 
@@ -42,14 +42,14 @@ def ensure_private_dir(path: Path, *, create: bool = True) -> Path:
     return path
 
 
-def agentopt_home() -> Path:
-    """Root state directory (AGENTOPT_HOME or ~/.agentopt); tightened to 0700 on POSIX when it exists."""
-    env = os.environ.get("AGENTOPT_HOME")
-    return ensure_private_dir(Path(env).expanduser() if env else Path.home() / ".agentopt", create=False)
+def hammer_home() -> Path:
+    """Root state directory (HAMMER_HOME or ~/.hammer); tightened to 0700 on POSIX when it exists."""
+    env = os.environ.get("HAMMER_HOME")
+    return ensure_private_dir(Path(env).expanduser() if env else Path.home() / ".hammer", create=False)
 
 
 def _private_home_child(name: str) -> Path:
-    home = agentopt_home()
+    home = hammer_home()
     if not home.exists():
         ensure_private_dir(home)
     return ensure_private_dir(home / name)
@@ -59,7 +59,7 @@ def copilot_state_dir(override: str | Path | None = None) -> Path:
     """State directory for the isolated Copilot SDK runtime (created private, 0700 on POSIX)."""
     if override is not None:
         return ensure_private_dir(Path(override).expanduser())
-    env = os.environ.get("AGENTOPT_COPILOT_HOME")
+    env = os.environ.get("HAMMER_COPILOT_HOME")
     if env:
         return ensure_private_dir(Path(env).expanduser())
     return _private_home_child("copilot-sdk")
@@ -71,7 +71,7 @@ def sessions_root() -> Path:
 
 
 def is_recognized_session_dir(path: Path) -> bool:
-    """Return True when *path* already holds agentopt session state markers."""
+    """Return True when *path* already holds hammer session state markers."""
     return (
         (path / "session.json").is_file()
         or (path / "transcript.json").is_file()
@@ -127,7 +127,7 @@ def prepare_session_dir(session_dir: Path) -> Path:
 
 
 def make_session_dir(cwd: Path, session_id: str | None = None) -> Path:
-    """Create and initialize a new private session directory under ~/.agentopt/sessions/."""
+    """Create and initialize a new private session directory under ~/.hammer/sessions/."""
     sid = session_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
     root = ensure_private_dir(sessions_root() / sid)
     for sub in (root / "log", root / "log" / "outputs", root / ".state"):
@@ -233,14 +233,14 @@ def resolve_session_dir(session_id: str) -> Path:
 
 
 def default_account() -> str | None:
-    return os.environ.get("AGENTOPT_ACCOUNT") or None
+    return os.environ.get("HAMMER_ACCOUNT") or None
 
 
 @dataclass
 class RuntimeConfig:
     """Settings for a Freehand-on-Copilot-SDK run."""
 
-    model: str = field(default_factory=lambda: os.environ.get("AGENTOPT_MODEL", "auto"))
+    model: str = field(default_factory=lambda: os.environ.get("HAMMER_MODEL", "auto"))
     workdir: Path = field(default_factory=Path.cwd)
     bash_timeout_s: int = 120
     turn_timeout_s: float = 3600.0
@@ -252,12 +252,12 @@ class RuntimeConfig:
     fetch_managed_settings: bool = True
     mcp_servers: dict[str, Any] | None = None
     # How configured MCP servers reach the model: "cli" (default) keeps the single shell tool and
-    # points the model at the `agentopt mcp` shell bridge; "native" passes servers to the SDK session.
+    # points the model at the `hammer mcp` shell bridge; "native" passes servers to the SDK session.
     mcp_mode: str = "cli"
-    mcp_config_path: Path | None = None  # config file the `agentopt mcp` bridge should read in cli mode
+    mcp_config_path: Path | None = None  # config file the `hammer mcp` bridge should read in cli mode
     enable_view_media: bool = False  # opt-in second tool: native image viewer (view_media)
     # Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere) | bash | pwsh | powershell.
-    shell: str = field(default_factory=lambda: os.environ.get("AGENTOPT_SHELL") or "auto")
+    shell: str = field(default_factory=lambda: os.environ.get("HAMMER_SHELL") or "auto")
     # Optional per-prompt budgets for headless workers: stop cleanly once this many model turns
     # (LLM calls) or input+output tokens have been used. None means unlimited.
     max_turns: int | None = None
@@ -315,17 +315,17 @@ def load_mcp_config(path: Path) -> dict[str, Any]:
     return normalize_mcp_servers(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
 
 
-MCP_CONFIG_ENV = "AGENTOPT_MCP_CONFIG"
+MCP_CONFIG_ENV = "HAMMER_MCP_CONFIG"
 MCP_MODES = ("cli", "native")
 
 
 def default_mcp_config_path() -> Path:
-    """Default MCP config location: <AGENTOPT_HOME or ~/.agentopt>/mcp.json."""
-    return agentopt_home() / "mcp.json"
+    """Default MCP config location: <HAMMER_HOME or ~/.hammer>/mcp.json."""
+    return hammer_home() / "mcp.json"
 
 
 def discover_mcp_config_path(explicit: str | Path | None = None) -> Path | None:
-    """Resolve the MCP config file: *explicit*, then $AGENTOPT_MCP_CONFIG, then the default if it exists."""
+    """Resolve the MCP config file: *explicit*, then $HAMMER_MCP_CONFIG, then the default if it exists."""
     if explicit:
         return Path(explicit).expanduser()
     env = os.environ.get(MCP_CONFIG_ENV)

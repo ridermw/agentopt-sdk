@@ -1,4 +1,4 @@
-"""Interactive REPL for agentopt: slash commands, the /model picker, and Ctrl+C-interruptible turns."""
+"""Interactive REPL for hammer: slash commands, the /model picker, and Ctrl+C-interruptible turns."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ from typing import Any
 from rich.console import Console
 from rich.markup import escape
 
-from agentopt import __version__
-from agentopt.auth import ModelEntry
-from agentopt.config import RuntimeConfig, SessionInfo, list_sessions, make_session_dir
-from agentopt.harness import AgentOptHarness, RunResult
-from agentopt.permissions import PermissionPolicy
-from agentopt.skills import LocalSkillProvider
-from agentopt.terminal import sanitize_terminal_text
+from hammer import __version__
+from hammer.auth import ModelEntry
+from hammer.config import RuntimeConfig, SessionInfo, list_sessions, make_session_dir
+from hammer.harness import HammerHarness, RunResult
+from hammer.permissions import PermissionPolicy
+from hammer.skills import LocalSkillProvider
+from hammer.terminal import sanitize_terminal_text
 
 
 REPL_HELP = (
@@ -89,7 +89,7 @@ def format_skill_lines(provider: LocalSkillProvider | None, active_md: str | Non
             src = f" ({entry.source_path})" if entry.source_path else ""
             lines.append(f"- {entry.name}: {entry.description}{src}")
     if active_md:
-        from agentopt.skills import parse_frontmatter
+        from hammer.skills import parse_frontmatter
 
         meta, _ = parse_frontmatter(active_md)
         lines.append(f"- [pinned] {meta.get('name') or 'skill-file'}: {meta.get('description') or ''}".rstrip(": "))
@@ -106,7 +106,7 @@ def format_session_lines(sessions: list[SessionInfo], current: Path | None = Non
     return lines
 
 
-async def _cancel_turn(harness: AgentOptHarness, task: "asyncio.Future[Any]") -> None:
+async def _cancel_turn(harness: HammerHarness, task: "asyncio.Future[Any]") -> None:
     if not task.done():
         task.cancel()
     # Kill bash first so a worker thread blocked on the subprocess can finish promptly.
@@ -117,7 +117,7 @@ async def _cancel_turn(harness: AgentOptHarness, task: "asyncio.Future[Any]") ->
 
 
 async def run_turn_interruptible(
-    harness: AgentOptHarness,
+    harness: HammerHarness,
     text: str,
     *,
     install_sigint: bool = True,
@@ -173,7 +173,7 @@ async def run_turn_interruptible(
                 signal.signal(signal.SIGINT, previous_handler)
 
 
-async def _repl_account(harness: AgentOptHarness, selector: str, prompt_session: Any, out: Console) -> None:
+async def _repl_account(harness: HammerHarness, selector: str, prompt_session: Any, out: Console) -> None:
     try:
         if not selector:
             rows = await harness.list_accounts()
@@ -198,7 +198,7 @@ async def _repl_account(harness: AgentOptHarness, selector: str, prompt_session:
         out.print(sanitize_terminal_text(f"Could not switch account: {exc}"), markup=False)
 
 
-async def _repl_pick_model(harness: AgentOptHarness, prompt_session: Any, out: Console) -> None:
+async def _repl_pick_model(harness: HammerHarness, prompt_session: Any, out: Console) -> None:
     try:
         models = await harness.list_models()
     except Exception as exc:
@@ -227,7 +227,7 @@ async def _repl_pick_model(harness: AgentOptHarness, prompt_session: Any, out: C
 
 
 async def _repl_set_model(
-    harness: AgentOptHarness, model_id: str, out: Console, *, models: list[ModelEntry] | None = None
+    harness: HammerHarness, model_id: str, out: Console, *, models: list[ModelEntry] | None = None
 ) -> None:
     live = await harness.set_model(model_id)
     status = "live in-session" if live else "applies on next turn"
@@ -239,7 +239,7 @@ async def _repl_set_model(
 
 
 async def handle_repl_command(
-    harness: AgentOptHarness,
+    harness: HammerHarness,
     cmd: str,
     arg: str,
     *,
@@ -295,7 +295,7 @@ async def handle_repl_command(
         for line in format_session_lines(sessions, current=harness.session_dir):
             out.print(sanitize_terminal_text(line), markup=False, highlight=False)
         if sessions:
-            out.print("[dim]Resume one later with: agentopt --resume <id>[/dim]")
+            out.print("[dim]Resume one later with: hammer --resume <id>[/dim]")
     elif cmd == "clear":
         new_dir = make_session_dir(harness.config.workdir)
         await harness.switch_session(new_dir)
@@ -308,7 +308,7 @@ async def handle_repl_command(
 async def _cmd_repl(args: argparse.Namespace) -> int:
     from prompt_toolkit import PromptSession
 
-    from agentopt.cli import (
+    from hammer.cli import (
         _budget_kwargs,
         _load_skills_from_args,
         _make_observer,
@@ -337,10 +337,10 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
     err = Console(stderr=True)
     prompt_session: PromptSession[str] = PromptSession()
 
-    out.print(f"[bold]agentopt {__version__}[/bold] [dim](model={cfg.model}, session={session_dir.name})[/dim]")
+    out.print(f"[bold]hammer {__version__}[/bold] [dim](model={cfg.model}, session={session_dir.name})[/dim]")
     out.print(f"[dim]{REPL_HELP}. Ctrl+C interrupts a turn; Ctrl+D exits.[/dim]")
 
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=session_dir,
         observer=_make_observer(err, stream_text_to=out),

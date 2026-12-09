@@ -1,4 +1,4 @@
-"""Verify that a pull request strictly increases agentopt.__version__ over its base ref."""
+"""Verify that a pull request strictly increases hammer.__version__ over its base ref."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION_FILE = "src/agentopt/__init__.py"
+VERSION_FILE = "src/hammer/__init__.py"
+LEGACY_VERSION_FILES = ("src/agentopt/__init__.py",)
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
 
@@ -55,6 +56,16 @@ def _read_git_file(ref: str, relpath: str, *, repo: Path) -> str:
     return proc.stdout
 
 
+def _read_base_version_file(ref: str, *, repo: Path) -> str:
+    last_err: Exception | None = None
+    for relpath in (VERSION_FILE, *LEGACY_VERSION_FILES):
+        try:
+            return _read_git_file(ref, relpath, repo=repo)
+        except RuntimeError as exc:
+            last_err = exc
+    raise RuntimeError(f"Could not read version file on {ref}: {last_err}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="Base git ref to compare against (e.g. origin/main).")
@@ -62,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=Path("."), help="Repository root (default: .).")
     args = parser.parse_args(argv)
 
-    base_src = _read_git_file(args.base, VERSION_FILE, repo=args.repo)
+    base_src = _read_base_version_file(args.base, repo=args.repo)
     head_src = (
         _read_git_file(args.head, VERSION_FILE, repo=args.repo)
         if args.head

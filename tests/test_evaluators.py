@@ -7,7 +7,7 @@ from pathlib import Path
 
 import shellcompat as sh
 
-from agentopt.evaluators import (
+from hammer.evaluators import (
     CopilotJudge,
     EvaluatorSpec,
     ObservationField,
@@ -15,7 +15,7 @@ from agentopt.evaluators import (
     extract_json_object,
     score_deterministic,
 )
-from agentopt.tasks import EvalTask
+from hammer.tasks import EvalTask
 
 
 def test_deterministic_verifiers(tmp_path: Path) -> None:

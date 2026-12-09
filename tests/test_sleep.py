@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agentopt.sleep import (
+from hammer.sleep import (
     adopt_staged_proposal,
     digests_to_tasks,
     find_latest_staged_proposal,

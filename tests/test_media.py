@@ -11,10 +11,10 @@ from copilot.tools import ToolBinaryResult, ToolInvocation, ToolResult
 
 import shellcompat as sh
 
-from agentopt.cli import _build_parser
-from agentopt.config import RuntimeConfig
-from agentopt.harness import AgentOptHarness
-from agentopt.media import (
+from hammer.cli import _build_parser
+from hammer.config import RuntimeConfig
+from hammer.harness import HammerHarness
+from hammer.media import (
     DEFAULT_MAX_MEDIA_BYTES,
     MediaError,
     detect_image_mime,
@@ -22,7 +22,7 @@ from agentopt.media import (
     view_media_result,
     view_media_tool_schema,
 )
-from agentopt.permissions import PermissionPolicy
+from hammer.permissions import PermissionPolicy
 
 SAMPLES = {
     "png": (b"\x89PNG\r\n\x1a\n" + b"\x00" * 24, "image/png"),
@@ -34,7 +34,7 @@ SAMPLES = {
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
 
 
 @pytest.mark.parametrize("ext", sorted(SAMPLES))
@@ -134,7 +134,7 @@ class _Client:
 async def _session_params(tmp_path: Path, **cfg_kwargs: Any) -> dict[str, Any]:
     client = _Client()
     cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto", **cfg_kwargs)
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=tmp_path / "sess",
         permission_policy=PermissionPolicy(mode="auto"),

@@ -1,4 +1,4 @@
-"""Task suite evaluation runner over AgentOptHarness with SkillProvider and judges."""
+"""Task suite evaluation runner over HammerHarness with SkillProvider and judges."""
 
 from __future__ import annotations
 
@@ -9,20 +9,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.bash import run_bash_sync
-from agentopt.config import RuntimeConfig, default_account, make_session_dir
-from agentopt.evaluators import (
+from hammer.bash import run_bash_sync
+from hammer.config import RuntimeConfig, default_account, make_session_dir
+from hammer.evaluators import (
     CopilotJudge,
     CopilotSdkTextCaller,
     EvalScore,
     EvaluatorSpec,
     score_deterministic,
 )
-from agentopt.harness import AgentOptHarness, Observer
-from agentopt.permissions import PermissionPolicy
-from agentopt.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
-from agentopt.skills import LocalSkillProvider
-from agentopt.tasks import EvalTask
+from hammer.harness import HammerHarness, Observer
+from hammer.permissions import PermissionPolicy
+from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
+from hammer.skills import LocalSkillProvider
+from hammer.tasks import EvalTask
 
 
 @dataclass
@@ -110,7 +110,7 @@ async def _run_single_rollout(
         skill_provider.reset_read_log()
 
     if isolated_workdir:
-        tmp_ctx = tempfile.TemporaryDirectory(prefix=f"agentopt-eval-{task.id}-")
+        tmp_ctx = tempfile.TemporaryDirectory(prefix=f"hammer-eval-{task.id}-")
         workdir = Path(tmp_ctx.name)
     else:
         tmp_ctx = None
@@ -149,7 +149,7 @@ async def _run_single_rollout(
             max_tokens=max_tokens,
             **({"shell": shell} if shell else {}),
         )
-        async with AgentOptHarness(
+        async with HammerHarness(
             cfg,
             session_dir=session_dir,
             observer=observer,
@@ -279,7 +279,7 @@ async def run_eval_suite(
     max_turns: int | None = None,
     max_tokens: int | None = None,
 ) -> SuiteReport:
-    """Execute a suite of EvalTasks on AgentOptHarness and score every trajectory.
+    """Execute a suite of EvalTasks on HammerHarness and score every trajectory.
 
     ``workers`` bounds how many rollouts run concurrently (asyncio.Semaphore) and
     ``rollouts_k`` repeats every task k times, averaging hard/soft scores. With the

@@ -1,4 +1,4 @@
-"""Offline tests for the `agentopt mcp` shell bridge (stdio + Streamable HTTP MCP transports)."""
+"""Offline tests for the `hammer mcp` shell bridge (stdio + Streamable HTTP MCP transports)."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ import pytest
 
 from test_harness import FakeClient
 
-from agentopt.bash import run_bash_sync
-from agentopt.cli import main as cli_main
-from agentopt.config import RuntimeConfig, discover_mcp_config_path, load_mcp_servers
-from agentopt.harness import AgentOptHarness
-from agentopt.mcp_bridge import (
+from hammer.bash import run_bash_sync
+from hammer.cli import main as cli_main
+from hammer.config import RuntimeConfig, discover_mcp_config_path, load_mcp_servers
+from hammer.harness import HammerHarness
+from hammer.mcp_bridge import (
     HttpMcpClient,
     McpError,
     StdioMcpClient,
@@ -43,8 +43,8 @@ def stdio_cfg(*extra: str, **kw: Any) -> dict[str, Any]:
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("AGENTOPT_MCP_CONFIG", raising=False)
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HAMMER_MCP_CONFIG", raising=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -64,7 +64,7 @@ def test_config_discovery_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
     env_cfg = tmp_path / "env.json"
     env_cfg.write_text(json.dumps({"b": {"url": "http://127.0.0.1:1/mcp"}}), encoding="utf-8")
-    monkeypatch.setenv("AGENTOPT_MCP_CONFIG", str(env_cfg))
+    monkeypatch.setenv("HAMMER_MCP_CONFIG", str(env_cfg))
     assert list(load_mcp_servers()) == ["b"]
 
     explicit = tmp_path / "explicit.json"
@@ -300,7 +300,7 @@ def test_cli_list(config_file: Path, capsys: pytest.CaptureFixture[str], monkeyp
     code, out, _ = run_cli(["mcp", "list", "--config", str(config_file)], capsys)
     assert code == 0
     assert out.split() == ["mock", "stdio", "web", "http"]
-    monkeypatch.setenv("AGENTOPT_MCP_CONFIG", str(config_file))
+    monkeypatch.setenv("HAMMER_MCP_CONFIG", str(config_file))
     code, out, _ = run_cli(["mcp", "list", "--json"], capsys)
     assert json.loads(out) == [{"name": "mock", "transport": "stdio"}, {"name": "web", "transport": "http"}]
 
@@ -339,9 +339,9 @@ def test_cli_call(config_file: Path, tmp_path: Path, capsys: pytest.CaptureFixtu
 def test_cli_call_subprocess_with_stdin_args(config_file: Path) -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join([str(REPO_SRC), env.get("PYTHONPATH", "")])
-    env["AGENTOPT_MCP_CONFIG"] = str(config_file)
+    env["HAMMER_MCP_CONFIG"] = str(config_file)
     proc = subprocess.run(
-        [sys.executable, "-m", "agentopt.mcp_bridge", "call", "mock", "echo", "-"],
+        [sys.executable, "-m", "hammer.mcp_bridge", "call", "mock", "echo", "-"],
         input='{"text": "piped", "upper": true}',
         capture_output=True, text=True, env=env, timeout=60,
     )
@@ -350,14 +350,14 @@ def test_cli_call_subprocess_with_stdin_args(config_file: Path) -> None:
 
 
 async def test_harness_shell_reaches_bridge(tmp_path: Path, config_file: Path) -> None:
-    """The cli-mode shell env points `agentopt mcp` at the exact config the harness was given."""
+    """The cli-mode shell env points `hammer mcp` at the exact config the harness was given."""
     servers = load_mcp_servers(config_file)
     cfg = RuntimeConfig(workdir=tmp_path, permission_mode="auto", mcp_servers=servers, mcp_config_path=config_file)
-    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: FakeClient([])) as harness:
+    async with HammerHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: FakeClient([])) as harness:
         env = harness._shell_env
-        assert env is not None and env["AGENTOPT_MCP_CONFIG"] == str(config_file.resolve())
-        if shutil.which("agentopt", path=env["PATH"]) is None:
-            pytest.skip("agentopt console script not installed in this environment")
-        res = run_bash_sync("agentopt mcp list", workdir=tmp_path, timeout_s=60, shell=harness.shell_spec, env=env)
+        assert env is not None and env["HAMMER_MCP_CONFIG"] == str(config_file.resolve())
+        if shutil.which("hammer", path=env["PATH"]) is None:
+            pytest.skip("hammer console script not installed in this environment")
+        res = run_bash_sync("hammer mcp list", workdir=tmp_path, timeout_s=60, shell=harness.shell_spec, env=env)
         assert res.exit_code == 0, res.raw_output
         assert "mock" in res.raw_output and "web" in res.raw_output

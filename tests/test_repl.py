@@ -16,8 +16,8 @@ import pytest
 import shellcompat as sh
 from rich.console import Console
 
-from agentopt.auth import ModelEntry, to_model_entries
-from agentopt.cli import (
+from hammer.auth import ModelEntry, to_model_entries
+from hammer.cli import (
     format_model_choices,
     format_session_lines,
     format_skill_lines,
@@ -27,11 +27,11 @@ from agentopt.cli import (
     resolve_model_choice,
     run_turn_interruptible,
 )
-from agentopt.config import RuntimeConfig, list_sessions, make_session_dir
-from agentopt.harness import AgentOptHarness
-from agentopt.permissions import PermissionPolicy
-from agentopt.skills import LocalSkillProvider, SkillEntry
-from agentopt.transcript import TranscriptStore
+from hammer.config import RuntimeConfig, list_sessions, make_session_dir
+from hammer.harness import HammerHarness
+from hammer.permissions import PermissionPolicy
+from hammer.skills import LocalSkillProvider, SkillEntry
+from hammer.transcript import TranscriptStore
 from test_harness import FakeClient
 
 MODELS = [
@@ -43,7 +43,7 @@ MODELS = [
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
 
 
 def _console() -> tuple[Console, io.StringIO]:
@@ -51,10 +51,10 @@ def _console() -> tuple[Console, io.StringIO]:
     return Console(file=buf, width=200, color_system=None), buf
 
 
-def _harness(tmp_path: Path, scripts: list[list[dict[str, Any]]], **kw: Any) -> tuple[AgentOptHarness, FakeClient]:
+def _harness(tmp_path: Path, scripts: list[list[dict[str, Any]]], **kw: Any) -> tuple[HammerHarness, FakeClient]:
     fake = FakeClient(scripts)
     cfg = RuntimeConfig(model="gpt-a", workdir=tmp_path, permission_mode="auto")
-    h = AgentOptHarness(
+    h = HammerHarness(
         cfg,
         session_dir=make_session_dir(tmp_path),
         permission_policy=PermissionPolicy(mode="auto"),

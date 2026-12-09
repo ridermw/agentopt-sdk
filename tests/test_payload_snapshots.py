@@ -1,4 +1,4 @@
-"""Inner-ring wire-payload snapshot invariants for AgentOptHarness.create_session().
+"""Inner-ring wire-payload snapshot invariants for HammerHarness.create_session().
 
 Guards against accidental prompt bloat, extra tools, ambient discovery, or
 auto-compaction creeping into the minimal default harness loop.
@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from agentopt.bash import resolve_shell
-from agentopt.config import RuntimeConfig
-from agentopt.harness import AgentOptHarness
-from agentopt.skills import LocalSkillProvider
+from hammer.bash import resolve_shell
+from hammer.config import RuntimeConfig
+from hammer.harness import HammerHarness
+from hammer.skills import LocalSkillProvider
 from test_harness import FakeClient
 
 
@@ -37,7 +37,7 @@ async def _capture_create_session_params(
         enable_view_media=enable_view_media,
         reasoning_effort=reasoning_effort,
     )
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client, skill_provider=skill_provider
     ) as harness:
         res = await harness.run("hi")
@@ -108,7 +108,7 @@ async def test_mcp_cli_vs_native_payload_invariants(tmp_path):
     cli_params = await _capture_create_session_params(tmp_path, shell="auto", mcp_servers=servers, mcp_mode="cli")
     assert cli_params["tools"]["available_tools"] == [f"custom:{tool_name}"]
     assert "mcp" not in cli_params
-    assert "agentopt mcp" in cli_params["system_message"]["content"]
+    assert "hammer mcp" in cli_params["system_message"]["content"]
 
     native_params = await _capture_create_session_params(tmp_path, shell="auto", mcp_servers=servers, mcp_mode="native")
     assert native_params["tools"]["available_tools"] == [f"custom:{tool_name}", "mcp:*"]

@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from agentopt.skillopt import SkillEdit, apply_edits, optimize_skill
-from agentopt.tasks import EvalTask
+from hammer.skillopt import SkillEdit, apply_edits, optimize_skill
+from hammer.tasks import EvalTask
 
 
 def test_apply_edits_respects_budget_frontmatter_and_dedup() -> None:
@@ -189,7 +189,7 @@ async def test_optimize_skill_rejects_bad_edit_buffers_it_and_accepts_good_edit(
 async def test_optimizer_sdk_errors_propagate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
     from unittest.mock import AsyncMock
 
-    from agentopt.skillopt import CopilotSdkTextCaller
+    from hammer.skillopt import CopilotSdkTextCaller
 
     complete = AsyncMock(side_effect=error)
     monkeypatch.setattr(CopilotSdkTextCaller, "complete", complete)

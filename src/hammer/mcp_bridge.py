@@ -1,7 +1,7 @@
-"""Generic shell-callable MCP client: the ``agentopt mcp`` bridge.
+"""Generic shell-callable MCP client: the ``hammer mcp`` bridge.
 
 Keeps the Freehand single-tool premise: instead of registering every MCP tool with the
-model, the agent calls ``agentopt mcp list | tools <server> | call <server> <tool> <json>``
+model, the agent calls ``hammer mcp list | tools <server> | call <server> <tool> <json>``
 from its one shell tool and pipes the output wherever it likes.
 
 Transports (selected per server entry of the usual ``mcpServers`` config):
@@ -30,11 +30,11 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from agentopt import __version__
-from agentopt.config import discover_mcp_config_path, load_mcp_servers
+from hammer import __version__
+from hammer.config import discover_mcp_config_path, load_mcp_servers
 
 PROTOCOL_VERSION = "2025-06-18"
-CLIENT_INFO = {"name": "agentopt-mcp-bridge", "version": __version__}
+CLIENT_INFO = {"name": "hammer-mcp-bridge", "version": __version__}
 
 
 class McpError(RuntimeError):
@@ -523,13 +523,13 @@ def format_call_result(result: dict[str, Any]) -> str:
 
 
 def add_mcp_arguments(parser: argparse.ArgumentParser) -> None:
-    """Attach the list/tools/call subcommands to *parser* (used by ``agentopt mcp``)."""
+    """Attach the list/tools/call subcommands to *parser* (used by ``hammer mcp``)."""
     sub = parser.add_subparsers(dest="mcp_command", required=True)
 
     def common(p: argparse.ArgumentParser, timeout: int | None) -> None:
         p.add_argument(
             "--config", dest="mcp_bridge_config", type=Path, default=None,
-            help="MCP config JSON (default: $AGENTOPT_MCP_CONFIG or ~/.agentopt/mcp.json).",
+            help="MCP config JSON (default: $HAMMER_MCP_CONFIG or ~/.hammer/mcp.json).",
         )
         if timeout is not None:
             p.add_argument(
@@ -564,8 +564,8 @@ def _load(args: argparse.Namespace) -> tuple[Path | None, dict[str, Any]]:
 def _server(args: argparse.Namespace) -> dict[str, Any]:
     path, servers = _load(args)
     if not servers:
-        where = path or "~/.agentopt/mcp.json"
-        raise McpError(f"no MCP servers configured (looked in {where}; set --config or AGENTOPT_MCP_CONFIG)")
+        where = path or "~/.hammer/mcp.json"
+        raise McpError(f"no MCP servers configured (looked in {where}; set --config or HAMMER_MCP_CONFIG)")
     if args.server not in servers:
         raise McpError(f"unknown MCP server {args.server!r}; configured: {', '.join(sorted(servers))}")
     return servers[args.server]
@@ -602,7 +602,7 @@ def _write(text: str) -> None:
 
 
 def run_mcp_command(args: argparse.Namespace, *, http_transport: Any = None) -> int:
-    """Execute a parsed ``agentopt mcp`` command. Returns the process exit code."""
+    """Execute a parsed ``hammer mcp`` command. Returns the process exit code."""
     cmd = args.mcp_command
     if cmd == "list":
         _, servers = _load(args)
@@ -628,8 +628,8 @@ def run_mcp_command(args: argparse.Namespace, *, http_transport: Any = None) -> 
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Standalone entry point: ``python -m agentopt.mcp_bridge list|tools|call ...``."""
-    parser = argparse.ArgumentParser(prog="agentopt mcp", description="Shell bridge to configured MCP servers.")
+    """Standalone entry point: ``python -m hammer.mcp_bridge list|tools|call ...``."""
+    parser = argparse.ArgumentParser(prog="hammer mcp", description="Shell bridge to configured MCP servers.")
     add_mcp_arguments(parser)
     args = parser.parse_args(argv)
     try:
