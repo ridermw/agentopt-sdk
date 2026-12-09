@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, cast
@@ -55,6 +56,8 @@ from agentopt.trajectory import TrajectoryLogger
 from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
 
 
+# Shell commands can occupy every default executor worker while waiting for termination.
+_TERMINATION_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shell-termination")
 _UNSET = object()
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
 BUDGET_ABORT_GRACE_S = 10.0
@@ -333,6 +336,9 @@ class AgentOptHarness:
             self._cancel_epoch += 1
         return self.kill_running_processes()
 
+    async def terminate_running_processes(self) -> int:
+        return await asyncio.get_running_loop().run_in_executor(_TERMINATION_EXECUTOR, self.kill_running_processes)
+
     async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).", *, failed: bool = False) -> int:
         """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
 
@@ -345,7 +351,7 @@ class AgentOptHarness:
             return 0
         with self._procs_lock:
             self._cancel_epoch += 1
-        killed = await asyncio.to_thread(self.kill_running_processes)
+        killed = await self.terminate_running_processes()
         state = self._active_state
         if state is not None:
             state.flush_pending_assistant_to_transcript()

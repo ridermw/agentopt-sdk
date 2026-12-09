@@ -110,7 +110,7 @@ async def _cancel_turn(harness: AgentOptHarness, task: "asyncio.Future[Any]") ->
     if not task.done():
         task.cancel()
     # Kill bash first so a worker thread blocked on the subprocess can finish promptly.
-    await asyncio.to_thread(harness.kill_running_processes)
+    await harness.terminate_running_processes()
     with contextlib.suppress(asyncio.CancelledError, Exception):
         await task
     await harness.cancel()
