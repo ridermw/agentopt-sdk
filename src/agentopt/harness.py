@@ -916,7 +916,9 @@ class _TurnState:
             self.harness.meter.record_usage(data)
             nano_aiu = (data.get("copilotUsage") or {}).get("totalNanoAiu")
             if self.budget_reason is None:
-                self.budget_reason = self.harness._budget_exceeded()
+                budget_fn = getattr(self.harness, "_budget_exceeded", None)
+                if callable(budget_fn):
+                    self.budget_reason = budget_fn()
             if self.budget_reason and self._message_requested_tools:
                 self.request_budget_stop()
             self.harness.trajectory.record(
@@ -931,7 +933,9 @@ class _TurnState:
                 **({"total_nano_aiu": nano_aiu} if nano_aiu is not None else {}),
                 **({"cost": data.get("cost")} if data.get("cost") is not None else {}),
             )
-            self.harness._refresh_transcript_stats()
+            refresh_fn = getattr(self.harness, "_refresh_transcript_stats", None)
+            if callable(refresh_fn):
+                refresh_fn()
             self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())
         elif kind == "assistant.message":
             content = str(data.get("content") or "")
