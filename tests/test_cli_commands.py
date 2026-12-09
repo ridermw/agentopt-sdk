@@ -323,7 +323,12 @@ async def test_turn_state_session_error_records_or_suppresses(tmp_path):
     events: list[tuple[str, dict]] = []
     client = FakeClient([[{"reply": "ok"}]])
     cfg = RuntimeConfig(workdir=tmp_path)
-    harness = AgentOptHarness(cfg, client_factory=lambda _: client, observer=lambda k, d: events.append((k, d)))
+    harness = AgentOptHarness(
+        cfg,
+        session_dir=tmp_path / "sess",
+        client_factory=lambda _: client,
+        observer=lambda k, d: events.append((k, d)),
+    )
     state = _TurnState(harness)
 
     state.on_event({"type": "session.error", "data": {"message": "boom", "errorType": "RateLimit"}})

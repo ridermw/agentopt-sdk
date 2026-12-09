@@ -181,6 +181,13 @@ def _apply_delete(prefix: str, rules: list[str], suffix: str, edit: SkillEdit) -
     return prefix, rules, suffix, False
 
 
+def _replacement_conflicts(replacement: str, rules: list[str], skip_idx: int | None, other_text: list[str]) -> bool:
+    needle = replacement.lower()
+    if any(rule.lower() == needle for i, rule in enumerate(rules) if i != skip_idx):
+        return True
+    return any(needle in text.lower() for text in other_text)
+
+
 def _apply_replace(prefix: str, rules: list[str], suffix: str, edit: SkillEdit) -> tuple[str, list[str], str, bool]:
     target = _clean_bullet(edit.target)
     replacement = _clean_bullet(edit.content)
@@ -188,27 +195,19 @@ def _apply_replace(prefix: str, rules: list[str], suffix: str, edit: SkillEdit) 
         return prefix, rules, suffix, False
     idx = next((i for i, rule in enumerate(rules) if target.lower() in rule.lower()), None)
     if idx is not None:
-        if replacement == rules[idx]:
+        if replacement == rules[idx] or _replacement_conflicts(replacement, rules, idx, [prefix, suffix]):
             return prefix, rules, suffix, False
-        other_text = [prefix, suffix]
-        in_prefix = False
-        before = after = ""
-    else:
-        in_prefix = edit.target in prefix and "---" not in edit.target
-        body, other = (prefix, suffix) if in_prefix else (suffix, prefix)
-        before, match, after = body.partition(edit.target)
-        if not match or match == edit.content:
-            return prefix, rules, suffix, False
-        other_text = [before, after, other]
-
-    if any(rule.lower() == replacement.lower() for i, rule in enumerate(rules) if i != idx):
-        return prefix, rules, suffix, False
-    if any(replacement.lower() in text.lower() for text in other_text):
-        return prefix, rules, suffix, False
-    if idx is not None:
         updated = list(rules)
         updated[idx] = replacement
         return prefix, updated, suffix, True
+
+    in_prefix = edit.target in prefix and "---" not in edit.target
+    body, other = (prefix, suffix) if in_prefix else (suffix, prefix)
+    before, match, after = body.partition(edit.target)
+    if not match or match == edit.content:
+        return prefix, rules, suffix, False
+    if _replacement_conflicts(replacement, rules, None, [before, after, other]):
+        return prefix, rules, suffix, False
     if in_prefix:
         return before + edit.content + after, rules, suffix, True
     return prefix, rules, before + edit.content + after, True

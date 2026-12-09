@@ -158,6 +158,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = _RootParser(
         prog="agentopt",
         description="Minimal Freehand-style coding agent harness built natively on the GitHub Copilot SDK.",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"agentopt {__version__}")
     parser.add_argument("-p", "--prompt", help="Run one task headlessly and print the final reply on stdout.")
