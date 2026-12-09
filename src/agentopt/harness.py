@@ -391,11 +391,11 @@ class AgentOptHarness:
 
     async def list_accounts(self) -> list[AccountSummary]:
         async with self._control_session() as session:
-            return await session_accounts(session)
+            return await session_accounts(self._client, session)
 
     async def switch_account(self, selector: str) -> AccountSummary:
         async with self._control_session() as session:
-            selected = await switch_session_account(session, selector)
+            selected = await switch_session_account(self._client, session, selector)
         self.config.account = selected.account_id
         await self.reset_sdk_session()
         return selected
@@ -407,7 +407,7 @@ class AgentOptHarness:
         if self.config.account:
             async with self._control_session() as session:
                 if self._session is None:
-                    await switch_session_account(session, self.config.account)
+                    await switch_session_account(self._client, session, self.config.account)
                 return to_model_entries((await session.rpc.model.list()).list)
 
         if self._client is not None and hasattr(self._client, "list_models"):
@@ -752,7 +752,7 @@ class AgentOptHarness:
 
         session = await self._client.create_session(**params)
         try:
-            await configure_session_account(session, self.config.account)
+            await configure_session_account(self._client, session, self.config.account)
             if import_items:
                 await self._import_transcript(session, import_items)
         except BaseException:

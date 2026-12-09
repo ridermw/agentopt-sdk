@@ -365,7 +365,7 @@ class CopilotSdkTextCaller:
             github={"fetch_managed_settings": self.fetch_managed_settings},
         )
         try:
-            await configure_session_account(session, self.account)
+            await configure_session_account(self._client, session, self.account)
             try:
                 res = await session.send_and_wait(user_prompt, timeout=300.0)
             except TypeError:

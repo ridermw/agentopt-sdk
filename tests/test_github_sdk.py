@@ -173,5 +173,5 @@ def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):
     run_cli(["check", "--copilot-home", str(tmp_path)])
     output = capsys.readouterr().out
     assert "auth: signed in as example (via COPILOT_GITHUB_TOKEN)" in output
-    assert "https://github.com" in output and "id-1" in output
+    assert "host: https://github.com  accountId: id-1" in output.splitlines()
     assert "dummy-value" not in output

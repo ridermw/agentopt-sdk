@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
-from copilot.rpc import SessionRpc
+from copilot.rpc import ServerRpc, SessionRpc
 from rich.console import Console
 
 from agentopt import auth, cli
@@ -15,11 +15,18 @@ from agentopt.harness import AgentOptHarness
 from test_harness import FakeClient
 
 
-_SWITCH_METHOD = (
-    "session.accounts.setActive"
-    if hasattr(SessionRpc(SimpleNamespace(), "s").accounts, "set_active")
-    else "session.accounts.switchActive"
-)
+_ACCOUNTS_API = SessionRpc(SimpleNamespace(), "s").accounts
+_SESSION_LIST = hasattr(_ACCOUNTS_API, "list")
+_SWITCH_METHOD = "session.accounts.setActive" if hasattr(_ACCOUNTS_API, "set_active") else "session.accounts.switchActive"
+_LIST_CALLS = ([call("session.accounts.list", {"sessionId": "s"})] if _SESSION_LIST else
+               [call("account.list", {}), call("session.accounts.getActive", {"sessionId": "s"})])
+
+
+def targeted_logout_call(account_id):
+    if _SESSION_LIST:
+        return call("session.accounts.logout", {"sessionId": "s", "accountId": account_id})
+    return call("account.logout", {"accountId": account_id})
+
 
 ROWS = [
     {"accountId": "id-1", "host": "https://github.com", "login": "example", "active": True,
@@ -37,7 +44,9 @@ def sdk(monkeypatch, tmp_path):
     transport = SimpleNamespace(request=AsyncMock())
     responses = {
         "session.accounts.list": ROWS,
-        "session.accounts.getActive": {"account": ROWS[0]},
+        "account.list": [{k: v for k, v in row.items() if k not in {"active", "switchable"}} for row in ROWS],
+        "account.logout": {"hasMoreUsers": True},
+        "session.accounts.getActive": {"account": ROWS[0]} if _SESSION_LIST else ROWS[0],
         "session.accounts.switchActive": None,
         "session.accounts.setActive": None,
         "session.accounts.logout": True,
@@ -47,6 +56,7 @@ def sdk(monkeypatch, tmp_path):
     transport.request.side_effect = lambda method, params: responses[method]
     session = SimpleNamespace(rpc=SessionRpc(transport, "s"), session_id="s", disconnect=AsyncMock())
     client = MagicMock()
+    client.rpc = ServerRpc(transport)
     client.start = client.stop = AsyncMock()
     client.create_session = AsyncMock(return_value=session)
     client.delete_session = AsyncMock()
@@ -72,11 +82,12 @@ def test_resolve_account_id():
 async def test_account_projection_and_cleanup(sdk, tmp_path):
     rows = await auth.list_accounts(tmp_path, client_factory=sdk.factory)
     assert rows[1].to_dict() == {"account_id": "id-2", "host": ROWS[1]["host"], "login": "example",
-                                 "active": False, "health": "available", "switchable": True,
+                                 "active": False, "health": "available", "switchable": True if _SESSION_LIST else None,
                                  "label": "Example", "kind": "entraEmu"}
     assert rows[0].health is rows[0].switchable is None
     sdk.factory.assert_called_once_with(tmp_path)
-    sdk.request.assert_awaited_once_with("session.accounts.list", {"sessionId": "s"})
+    assert rows[0].active
+    assert sdk.request.await_args_list == _LIST_CALLS
     with pytest.raises(ValueError, match="Ambiguous"):
         await auth.switch_account("example", tmp_path, client_factory=sdk.factory)
     assert sdk.session.disconnect.await_count == sdk.client.delete_session.await_count == 2
@@ -88,8 +99,9 @@ async def test_account_projection_and_cleanup(sdk, tmp_path):
 @pytest.mark.parametrize("selector", [None, "github.com:example"])
 async def test_logout(sdk, selector):
     await auth.logout_copilot(account=selector, client_factory=sdk.factory)
-    assert sdk.request.await_args_list[:-1] == ([call("session.accounts.list", {"sessionId": "s"})] if selector else []) + [
-        call("session.accounts.logout", {"sessionId": "s", **({"accountId": "id-1"} if selector else {})})]
+    expected = (_LIST_CALLS + [targeted_logout_call("id-1")] if selector else
+                [call("session.accounts.logout", {"sessionId": "s"})])
+    assert sdk.request.await_args_list == expected + [call("session.gitHubAuth.getStatus", {"sessionId": "s"})]
 
 
 def test_environment_and_flags(monkeypatch):
@@ -125,7 +137,7 @@ def test_accounts_cli(sdk, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["active"]
     sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
     run_cli("logout", "--account", "id-2")
-    assert call("session.accounts.logout", {"sessionId": "s", "accountId": "id-2"}) in sdk.request.await_args_list
+    assert targeted_logout_call("id-2") in sdk.request.await_args_list
 
 
 async def test_diagnostics_use_selected_session(sdk):
@@ -149,6 +161,7 @@ async def test_repl_picker_switches_and_reimports(sdk, tmp_path, capsys):
             return session
 
     client = AccountClient([[{"reply": "first"}], [{"reply": "second"}]])
+    client.rpc = sdk.client.rpc
     config = RuntimeConfig(workdir=tmp_path, account="github.com:example")
     async with AgentOptHarness(config, client_factory=lambda _: client) as harness:
         await harness.run("hello")
