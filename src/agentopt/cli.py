@@ -899,7 +899,8 @@ def _wants_json(args: argparse.Namespace) -> bool:
 async def _cmd_acp(args: argparse.Namespace) -> int:
     from agentopt.acp import AcpServer, serve_stdio
 
-    cfg = RuntimeConfig(copilot_home=args.copilot_home)
+    cfg = RuntimeConfig(copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
+                        reasoning_effort=args.effort, **_budget_kwargs(args))
     cfg.model = args.model or cfg.model
     cfg.shell = args.shell or cfg.shell
     provider, pinned = _load_skills_from_args(args)

@@ -115,6 +115,7 @@ class AcpServer:
         self.client_factory = client_factory
         self.sessions: dict[str, AgentOptHarness] = {}
         self.turns: dict[str, asyncio.Task] = {}
+        self.pending_tools: dict[str, set[str]] = {}
         self.outbox: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._bridge_dir: Path
 
@@ -133,9 +134,11 @@ class AcpServer:
         elif event == "reasoning_delta":
             self._chunk(sid, "agent_thought_chunk", data["delta"])
         elif event == "tool_start":
+            self.pending_tools[sid].add(data["call_id"])
             self._update(sid, "tool_call", toolCallId=data["call_id"], title=data["description"] or data["command"],
                          status="in_progress")
         elif event == "tool_done":
+            self.pending_tools[sid].discard(data["call_id"])
             failed = data["timed_out"] or bool(data["exit_code"])
             self._update(sid, "tool_call_update", toolCallId=data["call_id"], status="failed" if failed else "completed")
 
@@ -190,6 +193,7 @@ class AcpServer:
 
     async def _turn(self, sid: str, text: str, request: dict) -> None:
         harness = self.sessions[sid]
+        self.pending_tools[sid] = set()
         try:
             try:
                 result = await harness.run(text)
@@ -208,6 +212,9 @@ class AcpServer:
                 except asyncio.CancelledError:
                     await cleanup
                 raise
+            finally:
+                for call_id in self.pending_tools.pop(sid):
+                    self._update(sid, "tool_call_update", toolCallId=call_id, status="failed")
             if "id" in request:
                 self._send(id=request["id"], result={"stopReason": reason})
         except Exception as exc:
@@ -256,8 +263,13 @@ class AcpServer:
                     await asyncio.sleep(0)
                     return
                 if task:
-                    task.cancel()
-                    await task
+                    if not task.cancelling():
+                        task.cancel()
+                    # Acknowledge after the turn unwinds, without blocking
+                    # input for other sessions on this session's SDK cleanup.
+                    if "id" in req:
+                        task.add_done_callback(lambda _: self._send(id=req["id"], result={}))
+                    return
                 result = {}
             else:
                 if "id" in req:
@@ -288,7 +300,8 @@ class AcpServer:
                 finally:
                     tasks = list(self.turns.values())
                     for task in tasks:
-                        task.cancel()
+                        if not task.cancelling():
+                            task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     await asyncio.gather(*(h.close() for h in self.sessions.values()))
                     self.outbox.put_nowait(None)

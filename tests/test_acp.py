@@ -99,6 +99,7 @@ async def test_acp_skill_options_do_not_enable_extra_tools(tmp_path, monkeypatch
     fake = FakeClient([[{"reply": "ok"}]])
 
     async def drive(server):
+        assert server.config.bash_timeout_s == 5 and server.config.reasoning_effort == "high"
         server.client_factory = lambda _: fake
         peer = Peer(server)
         try:
@@ -111,7 +112,7 @@ async def test_acp_skill_options_do_not_enable_extra_tools(tmp_path, monkeypatch
             await peer.task
 
     monkeypatch.setattr("agentopt.acp.serve_stdio", drive)
-    args = _build_parser().parse_args(["--view-media", "--mcp-native", "acp", "--skills", str(tmp_path),
+    args = _build_parser().parse_args(["--view-media", "--mcp-native", "--timeout", "5", "--effort", "high", "acp", "--skills", str(tmp_path),
                                        "--skill-file", str(pinned)])
     assert await _cmd_acp(args) == 0
     params = fake.sessions[0].params
@@ -230,6 +231,7 @@ async def test_busy_cancel_and_independent_sessions(peer, tmp_path, finish):
         peer.reader.feed_eof()
     else:
         cancel = peer.send("session/cancel", sessionId=sid, notify=finish == "notification")
+    assert await peer.update(sid) == {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "failed"}
     assert (await peer.response(pending))["result"] == {"stopReason": "cancelled"}
     assert slow.sessions[0].aborted
     if finish == "request":
@@ -305,6 +307,7 @@ async def test_failed_prompt_stops_worker_and_repairs_transcript(peer, tmp_path,
         while not harness.running_process_count():
             await asyncio.sleep(0.01)
     timeout.reschedule(asyncio.get_running_loop().time())
+    assert await peer.update(sid) == {"sessionUpdate": "tool_call_update", "toolCallId": "slow", "status": "failed"}
     assert (await peer.response(req))["error"]["code"] == -32603
     assert fake.sessions[0].aborted and fake.sessions[0].disconnected
     async with asyncio.timeout(5):
@@ -316,3 +319,35 @@ async def test_failed_prompt_stops_worker_and_repairs_transcript(peer, tmp_path,
     req = peer.send("session/prompt", sessionId=sid, prompt=blocks)
     assert (await peer.update(sid))["content"]["text"] == "continued"
     assert (await peer.response(req))["result"] == {"stopReason": "end_turn"}
+
+
+async def test_slow_cancel_does_not_block_other_sessions(peer, tmp_path, monkeypatch):
+    slow = FakeClient([[{"command": sh.sleep(30)}]])
+    peer.clients.extend([slow, FakeClient([[{"reply": "ok"}]])])
+    sid = await peer.new(tmp_path)
+    other = await peer.new(tmp_path)
+    blocks = [{"type": "text", "text": "go"}]
+    req = peer.send("session/prompt", sessionId=sid, prompt=blocks)
+    assert (await peer.update(sid))["sessionUpdate"] == "tool_call"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_abort():
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(slow.sessions[0], "abort", slow_abort)
+    cancel = peer.send("session/cancel", sessionId=sid)
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        peer.send("session/cancel", sessionId=sid, notify=True)
+        busy = peer.send("session/prompt", sessionId=sid, prompt=blocks)
+        assert (await peer.response(busy))["error"]["code"] == -32602
+        ok = peer.send("session/prompt", sessionId=other, prompt=blocks)
+        assert (await peer.update(other))["content"]["text"] == "ok"
+        assert (await peer.response(ok))["result"]["stopReason"] == "end_turn"
+        peer.reader.feed_eof()
+    finally:
+        release.set()
+    assert (await peer.update(sid))["status"] == "failed"
+    assert (await peer.response(req))["result"]["stopReason"] == "cancelled"
+    assert (await peer.response(cancel))["result"] == {}
