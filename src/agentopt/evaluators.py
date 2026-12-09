@@ -323,7 +323,7 @@ async def _call_compatible(method: Callable[..., Any], *args: Any, **kwargs: Any
             pending = method(*args, **kwargs)
         except TypeError as exc:
             key = next((k for k in kwargs if f"unexpected keyword argument '{k}'" in str(exc)), None)
-            if key not in ("response_schema", "timeout"):
+            if key not in ("response_schema", "timeout") and not (key == "model" and kwargs[key] is None):
                 raise
             del kwargs[key]
         else:
