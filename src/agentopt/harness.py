@@ -314,12 +314,18 @@ class AgentOptHarness:
         """Kill the process tree of every shell command still running. Returns the number killed."""
         with self._procs_lock:
             procs = list(self._running_procs)
-        killed = 0
+        signalled = []
         for proc in procs:
             if proc.poll() is not None:
                 continue
             kill_process_tree(proc)
-            killed += 1
+            signalled.append(proc)
+        # Sending the signal does not guarantee the shell has exited yet.
+        killed = 0
+        for proc in signalled:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
+                killed += 1
         return killed
 
     def _interrupt_shell(self) -> int:
@@ -337,7 +343,9 @@ class AgentOptHarness:
         if self._client is None:
             # Startup did not complete: we do not own the session lock.
             return 0
-        killed = self._interrupt_shell()
+        with self._procs_lock:
+            self._cancel_epoch += 1
+        killed = await asyncio.to_thread(self.kill_running_processes)
         state = self._active_state
         if state is not None:
             state.flush_pending_assistant_to_transcript()

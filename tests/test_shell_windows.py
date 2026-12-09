@@ -289,10 +289,16 @@ async def test_harness_kill_running_processes_uses_kill_process_tree(
         def poll(self) -> int | None:
             return self.rc
 
+        def wait(self, timeout: float) -> int:
+            assert self.pid in killed and timeout > 0
+            self.rc = 1
+            return self.rc
+
     live, done = P(11, None), P(12, 0)
     h._running_procs = {live, done}  # type: ignore[assignment]
     assert h.kill_running_processes() == 1
     assert killed == [11]
+    assert h.running_process_count() == 0
 
 
 # --------------------------------------------------------------------------- #
