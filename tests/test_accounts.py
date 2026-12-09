@@ -45,6 +45,7 @@ def sdk(monkeypatch, tmp_path):
     responses = {
         "session.accounts.list": ROWS,
         "account.list": [{k: v for k, v in row.items() if k not in {"active", "switchable"}} for row in ROWS],
+        "account.logoutCurrent": True,
         "account.logout": {"hasMoreUsers": True},
         "session.accounts.getActive": {"account": ROWS[0]} if _SESSION_LIST else ROWS[0],
         "session.accounts.switchActive": None,
@@ -104,12 +105,20 @@ async def test_account_projection_and_cleanup(sdk, tmp_path):
     sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
 
 
-@pytest.mark.parametrize("selector", [None, "github.com:example"])
-async def test_logout(sdk, selector):
-    await auth.logout_copilot(account=selector, client_factory=sdk.factory)
-    expected = (_LIST_CALLS + [targeted_logout_call("id-1")] if selector else
-                [call("session.accounts.logout", {"sessionId": "s"})])
-    assert sdk.request.await_args_list == expected + [call("session.gitHubAuth.getStatus", {"sessionId": "s"})]
+async def test_logout_current_clears_saved_identity_without_a_session(sdk):
+    sdk.client.get_auth_status.return_value = SimpleNamespace(is_authenticated=False, login=None)
+    status = await auth.logout_copilot(client_factory=sdk.factory)
+    assert status == auth.AuthStatus(False, "")
+    sdk.request.assert_awaited_once_with("account.logoutCurrent", {})
+    sdk.client.create_session.assert_not_awaited()
+    sdk.client.get_auth_status.assert_awaited_once_with()
+
+
+async def test_targeted_logout(sdk):
+    await auth.logout_copilot(account="github.com:example", client_factory=sdk.factory)
+    assert sdk.request.await_args_list == _LIST_CALLS + [
+        targeted_logout_call("id-1"), call("session.gitHubAuth.getStatus", {"sessionId": "s"}),
+    ]
 
 
 def test_environment_and_flags(monkeypatch):

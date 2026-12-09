@@ -257,16 +257,20 @@ async def logout_copilot(
 ) -> AuthStatus:
     import copilot.rpc as sdk_rpc
 
-    async with _account_session(state_dir, client_factory) as (client, session):
-        account_id = resolve_account_id(account, await session_accounts(client, session)) if account is not None else None
-        if hasattr(sdk_rpc, "AccountsLogoutRequest"):
-            await session.rpc.accounts.logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
-        elif account_id is not None:
-            await client.rpc.account.logout(sdk_rpc.AccountLogoutRequest(account_id=account_id))
+    async with (client_factory or _make_client)(copilot_state_dir(state_dir)) as client:
+        if account is None:
+            # A session-only logout would leave the saved identity available to the next invocation.
+            await client.rpc.account.logout_current()
+            info = await client.get_auth_status()
         else:
-            await session.rpc.accounts.logout()
-        info = await session.rpc.git_hub_auth.get_status()
-        return AuthStatus(authenticated=info.is_authenticated, login=info.login or "", host=info.host)
+            async with temporary_session(client) as session:
+                account_id = resolve_account_id(account, await session_accounts(client, session))
+                if hasattr(sdk_rpc, "AccountsLogoutRequest"):
+                    await session.rpc.accounts.logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
+                else:
+                    await client.rpc.account.logout(sdk_rpc.AccountLogoutRequest(account_id=account_id))
+                info = await session.rpc.git_hub_auth.get_status()
+        return AuthStatus(authenticated=info.is_authenticated, login=info.login or "", host=getattr(info, "host", None))
 
 
 async def login_copilot(
