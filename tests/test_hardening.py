@@ -89,6 +89,20 @@ def test_fresh_home_is_created_private(tmp_path: Path) -> None:
     assert _mode(root) == 0o700
 
 
+@pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
+def test_nested_state_dirs_are_private_before_chmod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "nested"
+    state = root / "state"
+    # Observe creation modes without the follow-up chmod that tightens existing directories.
+    monkeypatch.setattr(os, "chmod", lambda *_: None)
+    original = os.umask(0)
+    try:
+        assert copilot_state_dir(state) == state
+        assert _mode(root) == _mode(state) == 0o700
+    finally:
+        os.umask(original)
+
+
 def test_state_dirs_work_without_chmod_semantics(tmp_path: Path) -> None:
     # Cross-platform: the helpers create directories and never raise (Windows skips chmod).
     assert sessions_root().is_dir()

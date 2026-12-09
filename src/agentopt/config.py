@@ -15,6 +15,17 @@ from typing import Any
 PRIVATE_DIR_MODE = 0o700
 
 
+def _mkdir_private(path: Path) -> None:
+    # Path.mkdir(parents=True) does not apply the supplied mode to missing parents.
+    try:
+        path.mkdir(mode=PRIVATE_DIR_MODE, exist_ok=True)
+    except FileNotFoundError:
+        if path == path.parent:
+            raise
+        _mkdir_private(path.parent)
+        path.mkdir(mode=PRIVATE_DIR_MODE, exist_ok=True)
+
+
 def ensure_private_dir(path: Path, *, create: bool = True) -> Path:
     """Restrict *path* to the current user (0700) on POSIX, creating it first when *create* is set.
 
@@ -24,7 +35,7 @@ def ensure_private_dir(path: Path, *, create: bool = True) -> Path:
     """
     with contextlib.suppress(OSError):
         if create:
-            path.mkdir(parents=True, exist_ok=True)
+            _mkdir_private(path)
         if os.name != "nt" and path.is_dir():
             os.chmod(path, PRIVATE_DIR_MODE)
     return path
