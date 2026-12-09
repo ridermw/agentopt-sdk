@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 import shellcompat as sh
 
-import hammer.bash as bash_mod
+from hammer import bash as bash_mod
 from hammer.bash import (
     POWERSHELL_FLAGS,
     ShellSpec,
@@ -273,7 +273,7 @@ def test_kill_process_tree_posix_uses_killpg(monkeypatch: pytest.MonkeyPatch) ->
 async def test_harness_kill_running_processes_uses_kill_process_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import hammer.harness as harness_mod
+    from hammer import harness as harness_mod
 
     killed: list[int] = []
     monkeypatch.setattr(harness_mod, "kill_process_tree", lambda proc: killed.append(proc.pid))
@@ -360,7 +360,7 @@ async def test_harness_powershell_tool_runs_commands_and_records_tool_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Drive a full tool call through the harness with a stubbed runner (no real shell needed)."""
-    import hammer.harness as harness_mod
+    from hammer import harness as harness_mod
 
     seen: dict[str, Any] = {}
 
@@ -389,7 +389,7 @@ async def test_harness_powershell_tool_runs_commands_and_records_tool_name(
 
 
 def test_shell_verifier_routes_shell_and_powershell_variant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import hammer.evaluators as ev
+    from hammer import evaluators as ev
 
     calls: list[tuple[str, Any]] = []
 
@@ -408,7 +408,7 @@ def test_shell_verifier_routes_shell_and_powershell_variant(tmp_path: Path, monk
 
 
 def test_envgen_probe_routes_verifier_shell(monkeypatch: pytest.MonkeyPatch) -> None:
-    import hammer.envgen as eg
+    from hammer import envgen as eg
 
     shells: list[Any] = []
 

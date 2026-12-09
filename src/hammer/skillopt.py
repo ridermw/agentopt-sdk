@@ -40,6 +40,10 @@ Keep every rule concise (1-2 sentences) and general across tasks in the domain r
 
 LEARNED_START = "<!-- hammer-learned:start -->"
 LEARNED_END = "<!-- hammer-learned:end -->"
+_LEARNED_MARKER_PAIRS = (
+    (LEARNED_START, LEARNED_END),
+    ("<!-- agentopt-learned:start -->", "<!-- agentopt-learned:end -->"),
+)
 
 
 _EDIT_SCHEMA = object_schema(edits=array_schema(object_schema(
@@ -123,15 +127,21 @@ def _split_learned_section(markdown: str) -> tuple[str, list[str], str]:
     lines = markdown.splitlines()
     in_fence = False
     start_idx = end_idx = -1
+    expected_end = ""
     for i, line in enumerate(lines):
-        if line.strip().startswith("```"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
             in_fence = not in_fence
             continue
         if in_fence:
             continue
-        if line.strip() == LEARNED_START and start_idx < 0:
-            start_idx = i
-        elif line.strip() == LEARNED_END and start_idx >= 0:
+        if start_idx < 0:
+            for start_marker, end_marker in _LEARNED_MARKER_PAIRS:
+                if stripped == start_marker:
+                    start_idx = i
+                    expected_end = end_marker
+                    break
+        elif stripped == expected_end:
             end_idx = i
             break
 

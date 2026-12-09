@@ -200,3 +200,21 @@ async def test_optimizer_sdk_errors_propagate(tmp_path: Path, monkeypatch: pytes
         await optimize_skill([task], client_factory=lambda _: client, out_dir=out)
     complete.assert_awaited_once()
     assert not (out / "best_skill.md").exists()
+
+
+def test_apply_edits_recognizes_legacy_agentopt_learned_markers() -> None:
+    legacy_md = (
+        "---\nname: demo\ndescription: d\n---\n\n# Demo\n\n"
+        "<!-- agentopt-learned:start -->\n"
+        "- Old rule about retries.\n"
+        "<!-- agentopt-learned:end -->\n"
+    )
+    updated, applied = apply_edits(
+        legacy_md,
+        [SkillEdit(op="replace", target="Old rule", content="Use exponential backoff for retries.", rationale="sharper")],
+    )
+    assert len(applied) == 1
+    assert "<!-- hammer-learned:start -->" in updated
+    assert "<!-- agentopt-learned:start -->" not in updated
+    assert "- Use exponential backoff for retries." in updated
+    assert "Old rule about retries." not in updated
