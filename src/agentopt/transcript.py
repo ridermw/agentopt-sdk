@@ -231,10 +231,7 @@ class TranscriptStore:
             if match:
                 highest = max(highest, int(match.group(1)))
         archive = outputs_dir / f"transcript-edit-{highest + 1:03d}.json"
-        if self.last_good_path.exists():
-            shutil.copyfile(self.last_good_path, archive)
-        else:
-            write_json_atomic(archive, {"items": before_items})
+        write_json_atomic(archive, {"items": before_items})
         return archive
 
     def detect_and_adopt_edit(self) -> EditCheck:

@@ -456,6 +456,7 @@ async def optimize_skill(
         base_skill += "\n"
 
     shell_kw: dict[str, Any] = {"shell": shell} if shell else {}
+    executed_reports: list[SuiteReport] = []
 
     async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
         if use_skill_provider:
@@ -469,7 +470,7 @@ async def optimize_skill(
                     )
                 ]
             )
-            return await run_eval_suite(
+            rep = await run_eval_suite(
                 split_tasks,
                 model=executor_model,
                 judge_spec=judge_spec,
@@ -483,20 +484,23 @@ async def optimize_skill(
                 mcp_servers=mcp_servers,
                 **shell_kw,
             )
-        return await run_eval_suite(
-            split_tasks,
-            model=executor_model,
-            judge_spec=judge_spec,
-            judge_model=judge_model,
-            active_skill_markdown=skill_md,
-            copilot_home=copilot_home,
-            account=account,
-            client_factory=client_factory,
-            workers=workers,
-            rollouts_k=rollouts_k,
-            mcp_servers=mcp_servers,
-            **shell_kw,
-        )
+        else:
+            rep = await run_eval_suite(
+                split_tasks,
+                model=executor_model,
+                judge_spec=judge_spec,
+                judge_model=judge_model,
+                active_skill_markdown=skill_md,
+                copilot_home=copilot_home,
+                account=account,
+                client_factory=client_factory,
+                workers=workers,
+                rollouts_k=rollouts_k,
+                mcp_servers=mcp_servers,
+                **shell_kw,
+            )
+        executed_reports.append(rep)
+        return rep
 
     best_skill = base_skill
     best_dev = await _eval_skill(dev_tasks, best_skill)
@@ -636,25 +640,29 @@ async def optimize_skill(
             "test_report": test_report.to_dict() if test_report is not None else None,
         }
         (out_dir / "history.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        opt_config = {
+            "skill_name": skill_name,
+            "initial_skill_digest": config_digest(base_skill),
+            "tasks_digest": config_digest([t.to_dict() for t in tasks]),
+            "preferences_digest": config_digest(preferences) if preferences else None,
+            "judge_digest": config_digest(judge_spec.to_dict()) if judge_spec is not None else None,
+            "judge_model": judge_model,
+            "executor_model": executor_model,
+            "optimizer_model": optimizer_model,
+            "epochs": epochs,
+            "edit_budget": edit_budget,
+            "rollouts_k": rollouts_k,
+            "no_regression": no_regression,
+            "slow_update_patience": slow_update_patience,
+            "use_skill_provider": use_skill_provider,
+            "mcp_servers": sorted((mcp_servers or {}).keys()),
+            "shell": shell,
+        }
         meta = collect_run_metadata(
             "optimize",
-            skill_name=skill_name,
-            executor_model=executor_model,
-            optimizer_model=optimizer_model,
-            epochs=epochs,
-            edit_budget=edit_budget,
-            rollouts_k=rollouts_k,
-            config_hash=config_digest(
-                {
-                    "skill_name": skill_name,
-                    "executor_model": executor_model,
-                    "optimizer_model": optimizer_model,
-                    "epochs": epochs,
-                    "edit_budget": edit_budget,
-                    "rollouts_k": rollouts_k,
-                    "no_regression": no_regression,
-                }
-            ),
+            executed_eval_phases=len(executed_reports),
+            config_hash=config_digest(opt_config),
+            **opt_config,
         )
         write_run_meta(out_dir / "meta.json", meta)
         append_cost_row(
@@ -668,11 +676,11 @@ async def optimize_skill(
                 "total": best_dev.total,
                 "mean_hard": best_dev.mean_hard,
                 "mean_soft": best_dev.mean_soft,
-                "input_tokens": best_dev.total_input_tokens,
-                "output_tokens": best_dev.total_output_tokens,
-                "cache_read_tokens": best_dev.cache_read_tokens,
-                "premium_cost": round(best_dev.total_premium_cost, 6),
-                "nano_aiu": round(best_dev.total_nano_aiu, 2),
+                "input_tokens": sum(r.total_input_tokens for r in executed_reports),
+                "output_tokens": sum(r.total_output_tokens for r in executed_reports),
+                "cache_read_tokens": sum(r.cache_read_tokens for r in executed_reports),
+                "premium_cost": round(sum(r.total_premium_cost for r in executed_reports), 6),
+                "nano_aiu": round(sum(r.total_nano_aiu for r in executed_reports), 2),
             },
         )
 

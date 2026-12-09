@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
-from pathlib import Path
 
 import shellcompat as sh
 
+from agentopt import cli
 from agentopt.bench import BASELINE, BenchCell, BenchResult, write_bench_result
 from agentopt.config import RuntimeConfig
 from agentopt.eval_runner import SuiteReport, TaskRunOutcome, write_suite_report
@@ -54,6 +54,27 @@ def test_transcript_archive_preserves_pre_edit_history_monotonically(tmp_path):
     assert archived_2["items"][0]["content"] == "pruned summary"
     # Archive 001 remains untouched.
     assert json.loads(first.archive_path.read_text(encoding="utf-8"))["items"][0]["content"] == "initial fact: secret-code-42"
+
+
+def test_transcript_archive_multi_edit_before_mark_accepted_uses_live_before_items(tmp_path):
+    store = TranscriptStore(tmp_path)
+    store.append_user("turn 0")
+    store.save(mark_good=True)
+
+    # First edit leaves edited_pending=True (simulating mid-run reload).
+    store.path.write_text(json.dumps({"items": [{"role": "user", "content": "after edit 1"}]}) + "\n", encoding="utf-8")
+    first = store.detect_and_adopt_edit()
+    assert first.valid and first.archive_path is not None
+    store.append_assistant("derived fact after edit 1")
+    store.save(mark_good=False)
+
+    # Second edit BEFORE mark_edit_accepted() must archive the intermediate items, NOT stale last_good_path.
+    store.path.write_text(json.dumps({"items": [{"role": "user", "content": "after edit 2"}]}) + "\n", encoding="utf-8")
+    second = store.detect_and_adopt_edit()
+    assert second.valid and second.archive_path is not None
+    archived_2 = json.loads(second.archive_path.read_text(encoding="utf-8"))["items"]
+    assert any("derived fact after edit 1" in str(it.get("content")) for it in archived_2)
+    assert all("turn 0" not in str(it.get("content")) for it in archived_2)
 
 
 async def test_harness_reload_note_mentions_archive_and_reasoning_reset(tmp_path):
@@ -172,7 +193,77 @@ async def test_optimize_writes_meta_and_costs(tmp_path):
     meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
     assert meta["kind"] == "optimize"
     assert meta["skill_name"] == "demo"
-    assert (out_dir / "costs.csv").is_file()
+    assert meta["executed_eval_phases"] >= 2
+    assert meta["tasks_digest"] and meta["initial_skill_digest"]
+
+    # costs.csv accumulates across all executed eval phases (baseline dev + train), not just best_dev.
+    with (out_dir / "costs.csv").open(encoding="utf-8", newline="") as handle:
+        opt_rows = list(csv.DictReader(handle))
+    assert len(opt_rows) == 1
+    assert int(opt_rows[0]["input_tokens"]) >= 300  # FakeClient emits 150 input tokens per eval phase
+
+    # Changing starting skill or preferences produces a distinct config_hash.
+    out_dir_2 = tmp_path / "opt_out_2"
+    await optimize_skill(
+        tasks,
+        initial_skill="---\nname: demo\ndescription: d\n---\nDifferent skill.\n",
+        skill_name="demo",
+        preferences="Prefer concise replies.",
+        epochs=1,
+        out_dir=out_dir_2,
+        client_factory=lambda _: FakeClient([[{"reply": "hi"}], [{"reply": "hi"}], [{"reply": '{"edits": []}'}]]),
+    )
+    meta2 = json.loads((out_dir_2 / "meta.json").read_text(encoding="utf-8"))
+    assert meta2["config_hash"] != meta["config_hash"]
+    assert meta2["preferences_digest"] is not None
+
+
+async def test_cli_eval_and_bench_record_distinct_config_hashes(monkeypatch, tmp_path):
+    from agentopt import bench as bench_mod
+
+    suite = tmp_path / "tasks.jsonl"
+    suite.write_text(json.dumps(EvalTask(id="t1", prompt="hi", reference="hi", split="dev").to_dict()) + "\n", encoding="utf-8")
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: demo\ndescription: d\n---\nrule\n", encoding="utf-8")
+
+    sample_rep = SuiteReport(
+        total=1, passed=1, mean_hard=1.0, mean_soft=1.0,
+        total_input_tokens=100, total_output_tokens=10, outcomes=[],
+    )
+
+    async def fake_eval(tasks, **kwargs):
+        return sample_rep
+
+    monkeypatch.setattr(cli, "run_eval_suite", fake_eval)
+    parser = cli._build_parser()
+    base_out = tmp_path / "eval_base.json"
+    skill_out = tmp_path / "eval_skill.json"
+    assert await cli._cmd_eval(parser.parse_args(["eval", "--suite", str(suite), "--out", str(base_out)])) == 0
+    assert await cli._cmd_eval(
+        parser.parse_args(["eval", "--suite", str(suite), "--skill-file", str(skill), "--out", str(skill_out)])
+    ) == 0
+    base_meta = json.loads(base_out.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    skill_meta = json.loads(skill_out.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert base_meta["config_hash"] and skill_meta["config_hash"]
+    assert base_meta["config_hash"] != skill_meta["config_hash"]
+
+    base_cell = BenchCell(model="m1", skill=BASELINE, mean_hard=1.0, mean_soft=1.0, passed=1, total=1)
+    bench_res = BenchResult(
+        models=["m1"], skills=[], cells=[base_cell],
+        target_evolvability={"m1": {"mean_delta_hard": 0.0, "mean_delta_soft": 0.0}},
+        skill_efficacy={},
+    )
+
+    async def fake_bench(tasks, models, variants, **kwargs):
+        return bench_res
+
+    monkeypatch.setattr(bench_mod, "run_transfer_bench", fake_bench)
+    bench_out = tmp_path / "bench_cli.json"
+    assert await cli._cmd_bench(
+        parser.parse_args(["bench", "--suite", str(suite), "--models", "m1", "--out", str(bench_out)])
+    ) == 0
+    bench_meta = json.loads(bench_out.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert bench_meta["config_hash"] is not None
 
 
 def test_collect_run_metadata_outside_git_and_append_cost_row_defaults(tmp_path):
