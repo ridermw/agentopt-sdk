@@ -991,84 +991,96 @@ class _TurnState:
         self._pending_assistant = None
         self.harness.transcript.append_assistant(text, tool_calls or None)
 
+    def _on_usage(self, data: dict[str, Any]) -> None:
+        self.harness.meter.record_usage(data)
+        nano_aiu = (data.get("copilotUsage") or {}).get("totalNanoAiu")
+        if self.budget_reason is None:
+            budget_fn = getattr(self.harness, "_budget_exceeded", None)
+            if callable(budget_fn):
+                self.budget_reason = budget_fn()
+        if self.budget_reason and self._message_requested_tools:
+            self.request_budget_stop()
+        extra = {}
+        if nano_aiu is not None:
+            extra["total_nano_aiu"] = nano_aiu
+        if data.get("cost") is not None:
+            extra["cost"] = data.get("cost")
+        self.harness.trajectory.record(
+            "usage",
+            model=data.get("responseModel") or data.get("model"),
+            input_tokens=data.get("inputTokens") or 0,
+            output_tokens=data.get("outputTokens") or 0,
+            cache_read_tokens=data.get("cacheReadTokens") or 0,
+            cache_write_tokens=data.get("cacheWriteTokens") or 0,
+            max_prompt_tokens=data.get("maxPromptTokens") or 0,
+            finish_reason=data.get("finishReason"),
+            **extra,
+        )
+        refresh_fn = getattr(self.harness, "_refresh_transcript_stats", None)
+        if callable(refresh_fn):
+            refresh_fn()
+        self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())
+
+    def _on_assistant_message(self, data: dict[str, Any]) -> None:
+        content = str(data.get("content") or "")
+        raw_calls = data.get("toolRequests") or []
+        tool_calls = [
+            {
+                "id": str(c.get("toolCallId") or ""),
+                "type": "function",
+                "function": {
+                    "name": str(c.get("name") or ""),
+                    "arguments": json.dumps(c.get("arguments") or {}),
+                },
+            }
+            for c in raw_calls
+        ]
+        self._message_requested_tools = bool(tool_calls)
+        self._pending_assistant = (content, tool_calls)
+        if not tool_calls and content:
+            self.final_text = content
+        self.harness.trajectory.record(
+            "assistant",
+            text=content,
+            tool_calls=[c["function"]["name"] for c in tool_calls],
+        )
+        if tool_calls and self.budget_reason:
+            self.request_budget_stop()
+
+    def _on_session_error(self, data: dict[str, Any]) -> None:
+        # Ignore abort errors triggered intentionally by our own transcript-reload handoff.
+        if self.reload_requested or self.budget_stop:
+            return
+        msg = str(data.get("message") or data.get("errorType") or "Unknown SDK session error")
+        self.errors.append(msg)
+        self.harness.trajectory.record("error", message=msg, error_type=data.get("errorType"))
+        self.harness._emit("error", message=msg)
+
+    def _emit_delta(self, event_name: str, data: dict[str, Any]) -> None:
+        delta = str(data.get("deltaContent") or "")
+        if delta:
+            self.harness._emit(event_name, delta=delta)
+
     def on_event(self, event: Any) -> None:
         ev = event if isinstance(event, dict) else event.to_dict()
         kind = ev.get("type")
         data = ev.get("data") or {}
         if ev.get("agentId") or data.get("agentId"):
             return
-
         if kind == "assistant.turn_start":
             self.harness._emit("turn_start")
             self._message_requested_tools = False
         elif kind == "assistant.message_delta":
-            delta = str(data.get("deltaContent") or "")
-            if delta:
-                self.harness._emit("text_delta", delta=delta)
+            self._emit_delta("text_delta", data)
         elif kind == "assistant.reasoning_delta":
-            delta = str(data.get("deltaContent") or "")
-            if delta:
-                self.harness._emit("reasoning_delta", delta=delta)
+            self._emit_delta("reasoning_delta", data)
         elif kind == "assistant.usage":
-            self.harness.meter.record_usage(data)
-            nano_aiu = (data.get("copilotUsage") or {}).get("totalNanoAiu")
-            if self.budget_reason is None:
-                budget_fn = getattr(self.harness, "_budget_exceeded", None)
-                if callable(budget_fn):
-                    self.budget_reason = budget_fn()
-            if self.budget_reason and self._message_requested_tools:
-                self.request_budget_stop()
-            self.harness.trajectory.record(
-                "usage",
-                model=data.get("responseModel") or data.get("model"),
-                input_tokens=data.get("inputTokens") or 0,
-                output_tokens=data.get("outputTokens") or 0,
-                cache_read_tokens=data.get("cacheReadTokens") or 0,
-                cache_write_tokens=data.get("cacheWriteTokens") or 0,
-                max_prompt_tokens=data.get("maxPromptTokens") or 0,
-                finish_reason=data.get("finishReason"),
-                **({"total_nano_aiu": nano_aiu} if nano_aiu is not None else {}),
-                **({"cost": data.get("cost")} if data.get("cost") is not None else {}),
-            )
-            refresh_fn = getattr(self.harness, "_refresh_transcript_stats", None)
-            if callable(refresh_fn):
-                refresh_fn()
-            self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())
+            self._on_usage(data)
         elif kind == "assistant.message":
-            content = str(data.get("content") or "")
-            raw_calls = data.get("toolRequests") or []
-            tool_calls = [
-                {
-                    "id": str(c.get("toolCallId") or ""),
-                    "type": "function",
-                    "function": {
-                        "name": str(c.get("name") or ""),
-                        "arguments": json.dumps(c.get("arguments") or {}),
-                    },
-                }
-                for c in raw_calls
-            ]
-            self._message_requested_tools = bool(tool_calls)
-            self._pending_assistant = (content, tool_calls)
-            if not tool_calls and content:
-                self.final_text = content
-            self.harness.trajectory.record(
-                "assistant",
-                text=content,
-                tool_calls=[c["function"]["name"] for c in tool_calls],
-            )
-            if tool_calls and self.budget_reason:
-                self.request_budget_stop()
-        elif kind == "tool.execution_complete":
-            if self.reload_requested:
-                # Abort the current SDK session after the tool completes so the outer loop
-                # can reload the edited transcript.json before the next LLM call.
-                self._schedule_abort()
+            self._on_assistant_message(data)
+        elif kind == "tool.execution_complete" and self.reload_requested:
+            # Abort the current SDK session after the tool completes so the outer loop
+            # can reload the edited transcript.json before the next LLM call.
+            self._schedule_abort()
         elif kind == "session.error":
-            # Ignore abort errors triggered intentionally by our own transcript-reload handoff.
-            if self.reload_requested or self.budget_stop:
-                return
-            msg = str(data.get("message") or data.get("errorType") or "Unknown SDK session error")
-            self.errors.append(msg)
-            self.harness.trajectory.record("error", message=msg, error_type=data.get("errorType"))
-            self.harness._emit("error", message=msg)
+            self._on_session_error(data)

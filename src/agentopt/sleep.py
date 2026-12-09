@@ -74,6 +74,80 @@ class SessionDigest:
         }
 
 
+def _find_session_dirs(root: Path, target_cwd: str | None) -> list[tuple[Path, dict[str, Any]]]:
+    candidates: list[tuple[float, Path, dict[str, Any]]] = []
+    for entry in root.iterdir():
+        meta_path = entry / "session.json"
+        if not entry.is_dir() or not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if target_cwd is not None and str(meta.get("cwd") or "") != target_cwd:
+            continue
+        ts = float(meta.get("created_at") or entry.stat().st_mtime)
+        candidates.append((ts, entry, meta))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [(entry, meta) for _, entry, meta in candidates]
+
+
+def _extract_item_text(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    if isinstance(content, list):
+        raw = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    else:
+        raw = str(content or "")
+    return redact_secrets(raw).strip()
+
+
+def _read_transcript_messages(transcript_path: Path) -> tuple[list[str], str]:
+    if not transcript_path.exists():
+        return [], ""
+    try:
+        tdata = json.loads(transcript_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], ""
+    items = tdata.get("items") if isinstance(tdata, dict) else tdata
+    user_msgs: list[str] = []
+    final_reply = ""
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        text = _extract_item_text(item)
+        if not text or text.startswith("[harness]"):
+            continue
+        role = item.get("role")
+        if role == "user":
+            user_msgs.append(text)
+        elif role == "assistant" and not item.get("tool_calls"):
+            final_reply = text
+    return user_msgs, final_reply
+
+
+def _read_journal_summary(journal_path: Path) -> tuple[set[str], set[str], list[str]]:
+    tools_used: set[str] = set()
+    skills_used: set[str] = set()
+    errors: list[str] = []
+    if not journal_path.exists():
+        return tools_used, skills_used, errors
+    for line in journal_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        kind = ev.get("kind")
+        if kind == "tool_call" and ev.get("tool"):
+            tools_used.add(str(ev["tool"]))
+        elif kind == "run_complete":
+            skills_used.update(str(sk) for sk in (ev.get("skills_read") or []))
+        elif (kind in ("error", "tool_error") and ev.get("message")) or ev.get("error"):
+            errors.append(redact_secrets(str(ev.get("message") or ev.get("error"))))
+    return tools_used, skills_used, errors
+
+
 def harvest_sessions(
     *,
     sessions_dir: Path | None = None,
@@ -86,87 +160,19 @@ def harvest_sessions(
         return []
 
     target_cwd = str(project.resolve()) if project is not None else None
-    candidates: list[tuple[float, Path]] = []
-    for entry in root.iterdir():
-        if not entry.is_dir():
-            continue
-        meta_path = entry / "session.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        cwd = str(meta.get("cwd") or "")
-        if target_cwd is not None and cwd != target_cwd:
-            continue
-        ts = float(meta.get("created_at") or entry.stat().st_mtime)
-        candidates.append((ts, entry))
-
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
     digests: list[SessionDigest] = []
-
-    for _, sdir in candidates[:max_sessions]:
-        meta = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
-        transcript_path = sdir / "transcript.json"
-        journal_path = sdir / "log" / "journal.jsonl"
-
-        user_msgs: list[str] = []
-        final_reply = ""
-        if transcript_path.exists():
-            try:
-                tdata = json.loads(transcript_path.read_text(encoding="utf-8"))
-                items = tdata.get("items") if isinstance(tdata, dict) else tdata
-                for item in items or []:
-                    if not isinstance(item, dict):
-                        continue
-                    role = item.get("role")
-                    content = item.get("content")
-                    if isinstance(content, list):
-                        text = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-                    else:
-                        text = str(content or "")
-                    text = redact_secrets(text).strip()
-                    if not text or text.startswith("[harness]"):
-                        continue
-                    if role == "user":
-                        user_msgs.append(text)
-                    elif role == "assistant" and not item.get("tool_calls"):
-                        final_reply = text
-            except (OSError, ValueError):
-                pass
-
+    for sdir, meta in _find_session_dirs(root, target_cwd)[:max_sessions]:
+        user_msgs, final_reply = _read_transcript_messages(sdir / "transcript.json")
         if not user_msgs:
             continue
-
-        tools_used: set[str] = set()
-        skills_used: set[str] = set()
-        errors: list[str] = []
-        if journal_path.exists():
-            for line in journal_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                kind = ev.get("kind")
-                if kind == "tool_call" and ev.get("tool"):
-                    tools_used.add(str(ev["tool"]))
-                elif kind == "run_complete":
-                    for sk in ev.get("skills_read") or []:
-                        skills_used.add(str(sk))
-                elif kind in ("error", "tool_error") and ev.get("message") or ev.get("error"):
-                    errors.append(redact_secrets(str(ev.get("message") or ev.get("error"))))
-
-        intent = user_msgs[0]
+        tools_used, skills_used, errors = _read_journal_summary(sdir / "log" / "journal.jsonl")
         follow_ups = user_msgs[1:]
         feedback = [msg for msg in follow_ups if _FEEDBACK_RE.search(msg)]
         digests.append(
             SessionDigest(
                 session_id=str(meta.get("id") or sdir.name),
                 cwd=str(meta.get("cwd") or ""),
-                intent=intent[:1000],
+                intent=user_msgs[0][:1000],
                 follow_ups=[m[:500] for m in follow_ups[:5]],
                 feedback_signals=[m[:500] for m in feedback[:5]],
                 tools_used=sorted(tools_used),

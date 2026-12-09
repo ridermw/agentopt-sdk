@@ -41,6 +41,73 @@ class TranscriptError(ValueError):
     """Raised when a transcript cannot be converted to valid SDK history events."""
 
 
+def _extract_content_and_attachments(index: int, content: Any) -> tuple[str, list[dict[str, Any]]]:
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        raise TranscriptError(f"Item {index} content must be a string or list of parts.")
+    text_parts: list[str] = []
+    attachments: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            raise TranscriptError(f"Item {index} has a non-object content part.")
+        ptype = part.get("type")
+        if ptype in ("text", "input_text", "output_text"):
+            text_parts.append(str(part.get("text") or ""))
+        elif ptype in ("image_url", "input_image"):
+            raw_url = part.get("image_url")
+            url = raw_url.get("url", "") if isinstance(raw_url, dict) else str(raw_url or "")
+            if not url.startswith("data:") or ";base64," not in url:
+                raise TranscriptError(
+                    "Copilot image inputs must be inline data URLs (data:<mime>;base64,...)."
+                )
+            head, b64 = url.split(";base64,", 1)
+            attachments.append({"type": "blob", "mimeType": head[5:], "data": b64, "displayName": "image"})
+        else:
+            raise TranscriptError(f"Unsupported content part type: {ptype!r}")
+    return "".join(text_parts), attachments
+
+
+def _parse_tool_calls(index: int, raw_calls: Any) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for call in raw_calls or []:
+        if not isinstance(call, dict):
+            raise TranscriptError(f"Item {index} has an invalid tool_call entry.")
+        fn = call.get("function") or {}
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+            except ValueError as exc:
+                raise TranscriptError(f"Item {index} tool_call arguments are invalid JSON: {exc}") from exc
+        elif isinstance(raw_args, dict):
+            parsed_args = raw_args
+        else:
+            parsed_args = {}
+        calls.append({"toolCallId": str(call["id"]), "name": str(fn["name"]), "arguments": parsed_args})
+    return calls
+
+
+def _assistant_events(index: int, content_str: str, raw_calls: Any) -> list[dict[str, Any]]:
+    calls = _parse_tool_calls(index, raw_calls)
+    events: list[dict[str, Any]] = [
+        {
+            "type": "assistant.message",
+            "data": {"messageId": f"agentopt-{index}", "content": content_str, "toolRequests": calls},
+        }
+    ]
+    for call in calls:
+        events.append(
+            {
+                "type": "tool.execution_start",
+                "data": {"toolCallId": call["toolCallId"], "toolName": call["name"], "arguments": call["arguments"]},
+            }
+        )
+    return events
+
+
 def items_to_sdk_events(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert editable Chat-Completions-shaped transcript items to SDK import_conversation events."""
     events: list[dict[str, Any]] = []
@@ -48,89 +115,12 @@ def items_to_sdk_events(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise TranscriptError(f"Item {index} must be a JSON object.")
         role = item.get("role")
-        content = item.get("content")
-        if content is None:
-            content = ""
-        attachments: list[dict[str, Any]] = []
-
-        if isinstance(content, list):
-            text_parts: list[str] = []
-            for part in content:
-                if not isinstance(part, dict):
-                    raise TranscriptError(f"Item {index} has a non-object content part.")
-                ptype = part.get("type")
-                if ptype in ("text", "input_text", "output_text"):
-                    text_parts.append(str(part.get("text") or ""))
-                elif ptype in ("image_url", "input_image"):
-                    raw_url = part.get("image_url")
-                    url = raw_url.get("url", "") if isinstance(raw_url, dict) else str(raw_url or "")
-                    if not url.startswith("data:") or ";base64," not in url:
-                        raise TranscriptError(
-                            "Copilot image inputs must be inline data URLs (data:<mime>;base64,...)."
-                        )
-                    head, b64 = url.split(";base64,", 1)
-                    attachments.append(
-                        {
-                            "type": "blob",
-                            "mimeType": head[5:],
-                            "data": b64,
-                            "displayName": "image",
-                        }
-                    )
-                else:
-                    raise TranscriptError(f"Unsupported content part type: {ptype!r}")
-            content_str = "".join(text_parts)
-        elif isinstance(content, str):
-            content_str = content
-        else:
-            raise TranscriptError(f"Item {index} content must be a string or list of parts.")
+        content_str, attachments = _extract_content_and_attachments(index, item.get("content"))
 
         if role == "user":
             events.append({"type": "user.message", "data": {"content": content_str, "attachments": attachments}})
         elif role == "assistant":
-            calls: list[dict[str, Any]] = []
-            for call in item.get("tool_calls") or []:
-                if not isinstance(call, dict):
-                    raise TranscriptError(f"Item {index} has an invalid tool_call entry.")
-                fn = call.get("function") or {}
-                raw_args = fn.get("arguments")
-                if isinstance(raw_args, str):
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                    except ValueError as exc:
-                        raise TranscriptError(f"Item {index} tool_call arguments are invalid JSON: {exc}") from exc
-                elif isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                else:
-                    parsed_args = {}
-                calls.append(
-                    {
-                        "toolCallId": str(call["id"]),
-                        "name": str(fn["name"]),
-                        "arguments": parsed_args,
-                    }
-                )
-            events.append(
-                {
-                    "type": "assistant.message",
-                    "data": {
-                        "messageId": f"agentopt-{index}",
-                        "content": content_str,
-                        "toolRequests": calls,
-                    },
-                }
-            )
-            for c in calls:
-                events.append(
-                    {
-                        "type": "tool.execution_start",
-                        "data": {
-                            "toolCallId": c["toolCallId"],
-                            "toolName": c["name"],
-                            "arguments": c["arguments"],
-                        },
-                    }
-                )
+            events.extend(_assistant_events(index, content_str, item.get("tool_calls")))
         elif role == "tool":
             tool_call_id = item.get("tool_call_id")
             if not tool_call_id:
