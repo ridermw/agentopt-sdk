@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from agentopt.config import copilot_state_dir
 
@@ -22,6 +24,46 @@ class ModelEntry:
     id: str
     name: str
     supports_reasoning_effort: bool = False
+
+
+def normalize_github_host(host: str | None) -> str:
+    if host is None:
+        host = os.environ.get("AGENTOPT_GITHUB_HOST") or "https://github.com"
+    origin = host.strip().rstrip("/")
+    if "://" not in origin:
+        origin = "https://" + origin
+    parsed = urlsplit(origin)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.path or parsed.query or parsed.fragment or "\\" in origin
+            or any(c.isspace() for c in origin)):
+        raise ValueError("GitHub host must be an HTTPS origin without credentials or a path.")
+    return origin
+
+
+def _is_verification_url(url: str, host: str) -> bool:
+    if "\\" in url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
+    try:
+        target = urlsplit(url)
+        origin = urlsplit(host)
+        return (
+            target.scheme == origin.scheme == "https"
+            and target.username is None
+            and target.hostname == origin.hostname
+            and (443 if target.port is None else target.port) == (443 if origin.port is None else origin.port)
+            and target.path == "/login/device"
+            and not target.fragment
+        )
+    except ValueError:
+        return False
+
+
+def detect_auth_source(state_dir: Path | None = None) -> str:
+    for name in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        if os.environ.get(name):
+            return name
+    config = copilot_state_dir(state_dir) / "config.json"
+    return f"copilot-sdk file ({config})" if config.is_file() else "none"
 
 
 def _make_client(state_dir: Path) -> Any:
@@ -40,6 +82,14 @@ async def get_auth_status(state_dir: Path | None = None) -> AuthStatus:
     async with client:
         info = await client.get_auth_status()
         return AuthStatus(authenticated=bool(info.is_authenticated), login=str(info.login or ""))
+
+
+async def get_quota(state_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    from copilot.rpc import AccountGetQuotaRequest
+
+    async with _make_client(copilot_state_dir(state_dir)) as client:
+        result = await client.rpc.account.get_quota(AccountGetQuotaRequest())
+        return {name: snapshot.to_dict() for name, snapshot in result.quota_snapshots.items()}
 
 
 async def list_models(state_dir: Path | None = None) -> list[ModelEntry]:
@@ -77,6 +127,7 @@ async def logout_copilot(state_dir: Path | None = None) -> AuthStatus:
 async def login_copilot(
     *,
     state_dir: Path | None = None,
+    host: str | None = None,
     allow_plaintext: bool = False,
     open_browser: bool = True,
     on_device_code: Callable[[str, str], None] | None = None,
@@ -85,6 +136,8 @@ async def login_copilot(
     import copilot.rpc as sdk
     from copilot._generated.rpc import _InternalServerRpc
 
+    normalized_host = normalize_github_host(host)
+
     base = state_dir or copilot_state_dir()
     client = _make_client(base)
     async with client:
@@ -92,7 +145,7 @@ async def login_copilot(
         flow = None
         answered = False
         try:
-            flow = await api._begin(sdk.AccountDeviceCodeLoginBeginRequest(host="https://github.com"))
+            flow = await api._begin(sdk.AccountDeviceCodeLoginBeginRequest(host=normalized_host))
             step = flow.step
             while True:
                 data = step.to_dict()
@@ -114,8 +167,8 @@ async def login_copilot(
                 elif kind == "device-code":
                     url = str(data.get("verificationUri") or "")
                     code = str(data.get("userCode") or "")
-                    if url.rstrip("/") != "https://github.com/login/device":
-                        raise RuntimeError(f"Unexpected verification URL from Copilot runtime: {url}")
+                    if not _is_verification_url(url, normalized_host):
+                        raise RuntimeError("Unexpected verification URL from Copilot runtime.")
                     if on_device_code is not None:
                         on_device_code(url, code)
                     if open_browser:
