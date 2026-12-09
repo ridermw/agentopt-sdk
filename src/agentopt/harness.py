@@ -322,13 +322,16 @@ class AgentOptHarness:
             self._cancel_epoch += 1
         return self.kill_running_processes()
 
-    async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).") -> int:
+    async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).", *, failed: bool = False) -> int:
         """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
 
         The SDK session is discarded afterwards so the next turn re-imports the repaired
         transcript.json and stays consistent with what is on disk. Returns the number of
         killed bash processes.
         """
+        if self._client is None:
+            # Startup did not complete: we do not own the session lock.
+            return 0
         killed = self._interrupt_shell()
         state = self._active_state
         if state is not None:
@@ -338,11 +341,11 @@ class AgentOptHarness:
             with contextlib.suppress(Exception):
                 await self._session.abort()
         await self._destroy_session()
-        self.transcript.close_dangling_tool_calls("[cancelled by user before completion]")
+        self.transcript.close_dangling_tool_calls("[turn failed before completion]" if failed else "[cancelled by user before completion]")
         if note:
             self.transcript.append_assistant(note)
         self.transcript.save(mark_good=True)
-        self.trajectory.record("user_interrupt", killed_processes=killed)
+        self.trajectory.record("turn_failed" if failed else "user_interrupt", killed_processes=killed)
         self._emit("interrupted", killed_processes=killed)
         return killed
 

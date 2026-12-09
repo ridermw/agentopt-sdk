@@ -199,6 +199,15 @@ class AcpServer:
             except asyncio.CancelledError:
                 await harness.cancel(note="[harness] Turn cancelled by client.")
                 reason = "cancelled"
+            except Exception:
+                # A failed SDK await can leave a shell worker and an unanswered
+                # tool call behind. Finish cleanup even if EOF/cancel races it.
+                cleanup = asyncio.create_task(harness.cancel(note="[harness] Turn failed.", failed=True))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                raise
             if "id" in request:
                 self._send(id=request["id"], result={"stopReason": reason})
         except Exception as exc:
@@ -230,7 +239,7 @@ class AcpServer:
                     raise InvalidParams("Expected a positive protocolVersion")
                 result = {"protocolVersion": 1, "agentInfo": {"name": "agentopt", "version": __version__},
                           "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True},
-                                                "promptCapabilities": {"image": False, "embeddedContext": True}}}
+                                                "promptCapabilities": {"image": False, "embeddedContext": False}}}
             elif method in ("session/new", "session/load"):
                 result = await self._open(params, load=method == "session/load")
             elif method in ("session/prompt", "session/cancel"):

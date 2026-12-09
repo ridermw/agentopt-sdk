@@ -85,7 +85,7 @@ def test_stdio_initialize_and_cli_options(tmp_path):
         "jsonrpc": "2.0", "id": "init", "result": {
             "protocolVersion": 1, "agentInfo": {"name": "agentopt", "version": __version__},
             "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True},
-                                  "promptCapabilities": {"embeddedContext": True, "image": False}},
+                                  "promptCapabilities": {"embeddedContext": False, "image": False}},
         },
     }
 
@@ -125,6 +125,10 @@ async def test_bad_frames_do_not_end_connection(peer, tmp_path):
     peer.reader.feed_data(b"{\n")
     assert (await peer.response(None))["error"]["code"] == -32700
     assert (await peer.response(peer.send("no/such/method")))["error"]["code"] == -32601
+    sid = await peer.new(tmp_path)
+    blob = {"type": "resource", "resource": {"uri": "data:sample", "blob": "AA=="}}
+    bad = peer.send("session/prompt", sessionId=sid, prompt=[blob])
+    assert (await peer.response(bad))["error"]["code"] == -32602
     for cwd in [".", str(tmp_path / "missing")]:
         assert (await peer.response(peer.send("session/new", cwd=cwd)))["error"]["code"] == -32602
     bad = peer.send("session/new", cwd=str(tmp_path), mcpServers=[{"name": "s", "command": "x", "env": {}}])
@@ -271,3 +275,44 @@ async def test_prompt_transcript_edit_outcome(peer, tmp_path, edit):
         assert (await peer.update(sid))["sessionUpdate"] == "tool_call"
         assert (await peer.update(sid))["status"] == "completed"
         assert (await peer.response(req))["error"]["code"] == -32603
+
+
+@pytest.mark.parametrize("command", [["acp"], ["eval", "--suite", "s"], ["bench", "--suite", "s", "--models", "m"]])
+def test_skills_preserve_command_line_order(command):
+    parser = _build_parser()
+    args = parser.parse_args(["--skills", "a", "--skills", "b", *command, "--skills", "c", "--skills", "d"])
+    assert [str(path) for path in args.skills] == ["a", "b", "c", "d"]
+    assert not parser.parse_args(command).skills
+
+
+async def test_failed_prompt_stops_worker_and_repairs_transcript(peer, tmp_path, monkeypatch):
+    sid = await peer.new(tmp_path)
+    harness = peer.server.sessions[sid]
+    fake = FakeClient([[{"command": sh.sleep(30), "call_id": "slow"}], [{"reply": "continued"}]])
+    peer.clients.append(fake)
+    original = FakeSession.send_and_wait
+    timeout = asyncio.timeout(None)
+
+    async def sdk_timeout(self, prompt):
+        async with timeout:
+            return await original(self, prompt)
+
+    monkeypatch.setattr(FakeSession, "send_and_wait", sdk_timeout)
+    blocks = [{"type": "text", "text": "go"}]
+    req = peer.send("session/prompt", sessionId=sid, prompt=blocks)
+    assert (await peer.update(sid))["sessionUpdate"] == "tool_call"
+    async with asyncio.timeout(5):
+        while not harness.running_process_count():
+            await asyncio.sleep(0.01)
+    timeout.reschedule(asyncio.get_running_loop().time())
+    assert (await peer.response(req))["error"]["code"] == -32603
+    assert fake.sessions[0].aborted and fake.sessions[0].disconnected
+    async with asyncio.timeout(5):
+        while harness.running_process_count():
+            await asyncio.sleep(0.01)
+    items = json.loads(harness.transcript.path.read_text(encoding="utf-8"))["items"]
+    assert any(i.get("tool_call_id") == "slow" and i["role"] == "tool" and i["success"] is False for i in items)
+    monkeypatch.setattr(FakeSession, "send_and_wait", original)
+    req = peer.send("session/prompt", sessionId=sid, prompt=blocks)
+    assert (await peer.update(sid))["content"]["text"] == "continued"
+    assert (await peer.response(req))["result"] == {"stopReason": "end_turn"}

@@ -140,8 +140,17 @@ def _budget_kwargs(args: argparse.Namespace) -> dict[str, int | None]:
     return {"max_turns": getattr(args, "max_turns", None), "max_tokens": getattr(args, "max_tokens", None)}
 
 
+class _RootParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        # Argparse parses subcommands in a fresh namespace. Keep their skill
+        # paths separate until both sides of the command have been parsed.
+        parsed.skills = parsed.skills + vars(parsed).pop("command_skills", [])
+        return parsed
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _RootParser(
         prog="agentopt",
         description="Minimal Freehand-style coding agent harness built natively on the GitHub Copilot SDK.",
     )
@@ -181,12 +190,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     _add_shell_arg(parser)
-    sub = parser.add_subparsers(dest="subcommand")
+    sub = parser.add_subparsers(dest="subcommand", parser_class=argparse.ArgumentParser)
 
     p_acp = sub.add_parser("acp", help="Serve Agent Client Protocol v1 over stdio.")
     p_acp.add_argument("--model", default=argparse.SUPPRESS, help="Copilot model ID.")
     _add_shell_arg(p_acp, default=argparse.SUPPRESS)
-    p_acp.add_argument("--skills", action="append", type=Path, default=argparse.SUPPRESS,
+    p_acp.add_argument("--skills", dest="command_skills", metavar="SKILLS", action="append", type=Path, default=argparse.SUPPRESS,
                        help="Include local skills as prompt text (repeatable).")
     p_acp.add_argument("--skill-file", type=Path, default=argparse.SUPPRESS, help="Pin a skill into the prompt.")
     p_acp.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Copilot SDK state directory.")
@@ -214,7 +223,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("eval", help="Run a task suite on AgentOptHarness and score every trajectory.")
     p_eval.add_argument("--suite", required=True, type=Path, help="Path to tasks.jsonl or tasks.json.")
     p_eval.add_argument("--split", choices=["train", "dev", "test"], help="Filter tasks to one split.")
-    p_eval.add_argument("--skills", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
+    p_eval.add_argument("--skills", dest="command_skills", metavar="SKILLS", action="append", type=Path, default=[], help="Skill directory or SKILL.md path (repeatable).")
     p_eval.add_argument("--skill-file", type=Path, help="Pin a single SKILL.md into every task prompt.")
     p_eval.add_argument("--judge", type=Path, help="Path to an EvalOpt EvaluatorSpec JSON file.")
     p_eval.add_argument("--model", default="auto", help="Executor model ID (default: auto).")
@@ -319,7 +328,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--suite", required=True, type=Path, help="Task suite JSONL/JSON.")
     p_bench.add_argument("--models", required=True, help="Comma-separated model IDs, e.g. M1,M2.")
     p_bench.add_argument("--skill-file", action="append", type=Path, default=[], help="Pinned SKILL.md variant (repeatable).")
-    p_bench.add_argument("--skills", action="append", type=Path, default=[], help="SkillProvider directory variant (repeatable).")
+    p_bench.add_argument("--skills", dest="command_skills", metavar="SKILLS", action="append", type=Path, default=[], help="SkillProvider directory variant (repeatable).")
     p_bench.add_argument("--split", choices=["train", "dev", "test"], default="dev", help="Suite split to evaluate (default: dev).")
     p_bench.add_argument("--judge", type=Path, help="Optional EvaluatorSpec JSON for open-ended scoring.")
     p_bench.add_argument("--out", type=Path, default=Path("bench.json"), help="Output JSON (default: bench.json).")
