@@ -11,7 +11,7 @@ Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) resea
 - **Built for the full AgentOpt loop:**
   - **Phase 1 (implemented):** Freehand-on-Copilot-SDK core CLI, editable `transcript.json` with on-edit session sync, per-turn meter, policy-compliant permissions, and structured JSONL trajectories.
   - **Phase 2 (implemented):** Pluggable Copilot SDK `SkillProvider` (`--skills`, `--skill-file`), deterministic verifiers + EvalOpt-style structured rubric judges (`agentopt eval`), and depth-first preference-driven evaluator evolution (`agentopt evalopt`).
-  - **Phase 3 (planned):** Closed-loop SkillOpt text-space skill optimizer over the same Copilot SDK runtime.
+  - **Phase 3 (implemented):** Closed-loop SkillOpt text-space skill optimizer (`agentopt optimize`) with the SkillLens meta-skill rubric, bounded edits, rejected-edit buffer, held-out validation gate, slow updates, plus local session harvesting and staged skill adoption (`agentopt sleep` / `agentopt adopt`).
 
 ## Requirements
 
@@ -43,6 +43,9 @@ agentopt -p "review" --skills ./skills  # attach skills via Copilot SDK SkillPro
 agentopt -c                           # resume the most recent session for this directory
 agentopt eval --suite tasks.jsonl --skills ./skills --out report.json
 agentopt evalopt --seed seed.json --pairs pairs.jsonl --out runs/evalopt
+agentopt optimize --suite tasks.jsonl --out runs/opt --executor auto --optimizer auto
+agentopt sleep --project . --skill ./skills/local/SKILL.md
+agentopt adopt
 ```
 
 ### Environment Variables

@@ -1,0 +1,541 @@
+"""Closed-loop SkillOpt text-space skill optimizer over the GitHub Copilot SDK.
+
+Implements the core controls from SkillOpt (arXiv:2605.23904) and SkillLens
+(arXiv:2605.23899):
+  - Rollout on train split with executor model (via AgentOptHarness)
+  - Separate failure/success minibatch reflection with SkillLens meta-skill rubric
+  - Bounded structured edits (add / replace / delete under an edit budget)
+  - Rejected-edit buffer so the optimizer avoids repeating harmful updates
+  - Held-out validation gate on dev split (with optional no-regression check)
+  - Slow-update longitudinal consolidation when consecutive epochs stall
+  - Portable best_skill.md export
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from agentopt.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
+from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec, extract_json_object
+from agentopt.skills import LocalSkillProvider, SkillEntry, parse_frontmatter
+from agentopt.tasks import EvalTask
+
+
+# Validated meta-skill rubric distilled from SkillLens (arXiv:2605.23899):
+# concrete failure mechanisms, actionable specificity, and high-risk action blacklists.
+SKILLLENS_META_SKILL = """\
+Follow these three quality rules when proposing skill edits:
+1. Failure-mechanism encoding: State the concrete failure trigger and why it fails, not vague advice like "be careful".
+2. Actionable specificity: Give exact, executable rules, commands, formats, or verification steps the agent can follow immediately.
+3. High-risk action blacklist: Explicitly forbid recurring anti-patterns observed in failed trajectories.
+Keep every rule concise (1-2 sentences) and general across tasks in the domain rather than memorizing one task ID.
+"""
+
+LEARNED_START = "<!-- agentopt-learned:start -->"
+LEARNED_END = "<!-- agentopt-learned:end -->"
+
+
+@dataclass(frozen=True)
+class SkillEdit:
+    """One bounded text-space edit to a SKILL.md document."""
+
+    op: str  # "add" | "replace" | "delete"
+    content: str = ""
+    target: str = ""
+    rationale: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SkillEdit":
+        op = str(data.get("op") or "").strip().lower()
+        if op not in ("add", "replace", "delete"):
+            raise ValueError(f"Unsupported skill edit op: {op!r}")
+        return cls(
+            op=op,
+            content=str(data.get("content") or "").strip(),
+            target=str(data.get("target") or "").strip(),
+            rationale=str(data.get("rationale") or "").strip(),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op": self.op,
+            "content": self.content,
+            "target": self.target,
+            "rationale": self.rationale,
+        }
+
+
+@dataclass
+class RejectedEntry:
+    epoch: int
+    edits: list[SkillEdit]
+    dev_before: float
+    dev_after: float
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "edits": [e.to_dict() for e in self.edits],
+            "dev_before": self.dev_before,
+            "dev_after": self.dev_after,
+            "reason": self.reason,
+        }
+
+
+def _split_learned_section(markdown: str) -> tuple[str, list[str], str]:
+    """Extract (prefix_before_block, rule_lines, suffix_after_block) from a SKILL.md."""
+    # Ignore markers inside fenced code blocks by locating markers on their own lines.
+    lines = markdown.splitlines()
+    in_fence = False
+    start_idx = end_idx = -1
+    for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.strip() == LEARNED_START and start_idx < 0:
+            start_idx = i
+        elif line.strip() == LEARNED_END and start_idx >= 0:
+            end_idx = i
+            break
+
+    if start_idx >= 0 and end_idx > start_idx:
+        prefix = "\n".join(lines[:start_idx]).rstrip()
+        raw_rules = lines[start_idx + 1 : end_idx]
+        rules = [_clean_bullet(r) for r in raw_rules if r.strip()]
+        suffix = "\n".join(lines[end_idx + 1 :]).lstrip()
+        return prefix, rules, suffix
+
+    return markdown.rstrip(), [], ""
+
+
+def _clean_bullet(line: str) -> str:
+    return re.sub(r"^\s*[-*]\s+", "", line).strip()
+
+
+def _render_skill(prefix: str, rules: list[str], suffix: str) -> str:
+    parts: list[str] = []
+    if prefix:
+        parts.append(prefix)
+    if rules:
+        block = [LEARNED_START, *(f"- {r}" for r in rules), LEARNED_END]
+        parts.append("\n".join(block))
+    if suffix:
+        parts.append(suffix)
+    return "\n\n".join(parts).rstrip() + "\n"
+
+
+def apply_edits(
+    skill_markdown: str,
+    edits: list[SkillEdit],
+    *,
+    budget: int = 4,
+) -> tuple[str, list[SkillEdit]]:
+    """Apply up to *budget* bounded edits while preserving frontmatter and avoiding duplicates."""
+    meta, _ = parse_frontmatter(skill_markdown)
+    prefix, rules, suffix = _split_learned_section(skill_markdown)
+    applied: list[SkillEdit] = []
+
+    for edit in edits:
+        if len(applied) >= budget:
+            break
+        if edit.op == "add":
+            rule = _clean_bullet(edit.content)
+            if not rule:
+                continue
+            if any(r.lower() == rule.lower() for r in rules) or rule.lower() in prefix.lower():
+                continue
+            rules.append(rule)
+            applied.append(edit)
+        elif edit.op == "delete":
+            target = _clean_bullet(edit.target or edit.content)
+            if not target:
+                continue
+            new_rules = [r for r in rules if target.lower() not in r.lower()]
+            if len(new_rules) < len(rules):
+                rules = new_rules
+                applied.append(edit)
+            elif target in prefix and "---" not in target:
+                prefix = prefix.replace(target, "", 1).rstrip()
+                applied.append(edit)
+            elif target in suffix:
+                suffix = suffix.replace(target, "", 1).lstrip()
+                applied.append(edit)
+        elif edit.op == "replace":
+            target = _clean_bullet(edit.target)
+            replacement = _clean_bullet(edit.content)
+            if not target or not replacement:
+                continue
+            replaced = False
+            for idx, existing in enumerate(rules):
+                if target.lower() in existing.lower():
+                    rules[idx] = replacement
+                    replaced = True
+                    break
+            if not replaced and edit.target in prefix and "---" not in edit.target:
+                prefix = prefix.replace(edit.target, edit.content, 1)
+                replaced = True
+            elif not replaced and edit.target in suffix:
+                suffix = suffix.replace(edit.target, edit.content, 1)
+                replaced = True
+            if replaced:
+                applied.append(edit)
+
+    # Ensure YAML frontmatter remains untouched at top of file.
+    updated = _render_skill(prefix, rules, suffix)
+    if meta and not updated.startswith("---"):
+        updated = skill_markdown
+    return updated, applied
+
+
+@dataclass
+class EpochRecord:
+    epoch: int
+    mode: str  # "normal" | "slow_update"
+    train_hard: float
+    train_soft: float
+    dev_before_hard: float
+    dev_before_soft: float
+    dev_after_hard: float
+    dev_after_soft: float
+    accepted: bool
+    reason: str
+    applied_edits: list[SkillEdit]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self.epoch,
+            "mode": self.mode,
+            "train_hard": self.train_hard,
+            "train_soft": self.train_soft,
+            "dev_before_hard": self.dev_before_hard,
+            "dev_before_soft": self.dev_before_soft,
+            "dev_after_hard": self.dev_after_hard,
+            "dev_after_soft": self.dev_after_soft,
+            "accepted": self.accepted,
+            "reason": self.reason,
+            "applied_edits": [e.to_dict() for e in self.applied_edits],
+        }
+
+
+@dataclass
+class OptimizationResult:
+    best_skill: str
+    baseline_dev_hard: float
+    baseline_dev_soft: float
+    best_dev_hard: float
+    best_dev_soft: float
+    test_report: SuiteReport | None = None
+    history: list[EpochRecord] = field(default_factory=list)
+    rejected: list[RejectedEntry] = field(default_factory=list)
+
+
+def _passes_gate(
+    before: SuiteReport,
+    after: SuiteReport,
+    *,
+    no_regression: bool = False,
+) -> tuple[bool, str]:
+    if no_regression:
+        before_by_id = {o.task_id: o.score.hard for o in before.outcomes}
+        regressed = [
+            o.task_id
+            for o in after.outcomes
+            if before_by_id.get(o.task_id, 0.0) >= 1.0 and o.score.hard < 1.0
+        ]
+        if regressed:
+            return False, f"blocked by no-regression gate: regressed tasks {regressed}"
+
+    if after.mean_hard > before.mean_hard:
+        return True, f"dev mean_hard improved ({before.mean_hard:.4f} -> {after.mean_hard:.4f})"
+    if after.mean_hard == before.mean_hard and after.mean_soft > before.mean_soft:
+        return True, f"dev mean_soft improved at equal hard ({before.mean_soft:.4f} -> {after.mean_soft:.4f})"
+    return (
+        False,
+        f"no dev gain (hard {before.mean_hard:.4f} -> {after.mean_hard:.4f}, "
+        f"soft {before.mean_soft:.4f} -> {after.mean_soft:.4f})",
+    )
+
+
+def _summarize_outcomes(outcomes: list[TaskRunOutcome], limit: int = 6) -> list[dict[str, Any]]:
+    rows = []
+    for o in outcomes[:limit]:
+        rows.append(
+            {
+                "task_id": o.task_id,
+                "hard": o.score.hard,
+                "soft": o.score.soft,
+                "rationale": o.score.rationale[:300],
+                "reply_excerpt": o.reply[:300],
+                "skills_read": o.skills_read,
+            }
+        )
+    return rows
+
+
+def _build_reflection_prompt(
+    current_skill: str,
+    train_report: SuiteReport,
+    rejected: list[RejectedEntry],
+    *,
+    edit_budget: int,
+    preferences: str = "",
+    slow_update: bool = False,
+) -> str:
+    failures = [o for o in train_report.outcomes if o.score.hard < 1.0]
+    successes = [o for o in train_report.outcomes if o.score.hard >= 1.0]
+    mode_note = (
+        "This is a SLOW UPDATE consolidation pass after stalled epochs. "
+        "Synthesize patterns across failures and rejected edits; consider replacing or pruning weak rules."
+        if slow_update
+        else "Analyze the failure minibatch while preserving behaviors that worked in the success minibatch."
+    )
+    pref_block = f"\nUser preferences / house rules:\n{preferences.strip()}\n" if preferences.strip() else ""
+    rej_block = json.dumps([r.to_dict() for r in rejected[-6:]], indent=2) if rejected else "[]"
+
+    return (
+        "You are a SkillOpt text-space optimizer improving a reusable SKILL.md for a frozen coding agent.\n"
+        f"{mode_note}\n\n"
+        f"{SKILLLENS_META_SKILL}\n"
+        f"{pref_block}\n"
+        f"Current SKILL.md:\n```markdown\n{current_skill}\n```\n\n"
+        f"Train summary: {train_report.passed}/{train_report.total} passed "
+        f"(mean_hard={train_report.mean_hard:.4f}, mean_soft={train_report.mean_soft:.4f})\n\n"
+        f"Failed train trajectories:\n{json.dumps(_summarize_outcomes(failures), indent=2)}\n\n"
+        f"Succeeded train trajectories:\n{json.dumps(_summarize_outcomes(successes), indent=2)}\n\n"
+        f"Previously rejected edits (do NOT repeat these):\n{rej_block}\n\n"
+        f"Propose at most {edit_budget} bounded edits.\n"
+        "Respond ONLY with a single valid JSON object:\n"
+        '{"edits": [{"op": "add"|"replace"|"delete", "target": "<existing substring for replace/delete>", '
+        '"content": "<concise actionable rule>", "rationale": "<failure mechanism addressed>"}]}\n'
+    )
+
+
+async def optimize_skill(
+    tasks: list[EvalTask],
+    *,
+    initial_skill: str = "",
+    skill_name: str = "optimized-skill",
+    executor_model: str = "auto",
+    optimizer_model: str = "auto",
+    judge_spec: EvaluatorSpec | None = None,
+    judge_model: str | None = None,
+    epochs: int = 3,
+    edit_budget: int = 4,
+    no_regression: bool = False,
+    slow_update_patience: int = 2,
+    preferences: str = "",
+    use_skill_provider: bool = False,
+    copilot_home: Path | None = None,
+    out_dir: Path | None = None,
+    client_factory: Callable[[Path], Any] | None = None,
+) -> OptimizationResult:
+    """Run the closed-loop SkillOpt optimization over train/dev/(optional test) splits."""
+    train_tasks = [t for t in tasks if t.split == "train"]
+    dev_tasks = [t for t in tasks if t.split == "dev"]
+    test_tasks = [t for t in tasks if t.split == "test"]
+    if not train_tasks:
+        # Auto-split if caller gave only dev tasks: first half train, second half dev.
+        mid = max(1, len(tasks) // 2)
+        train_tasks = tasks[:mid]
+        dev_tasks = tasks[mid:] or tasks
+    if not dev_tasks:
+        dev_tasks = train_tasks
+
+    base_skill = initial_skill.strip()
+    if not base_skill:
+        base_skill = f"---\nname: {skill_name}\ndescription: Learned operating skill\n---\n\n# {skill_name}\n"
+    elif not base_skill.endswith("\n"):
+        base_skill += "\n"
+
+    async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
+        if use_skill_provider:
+            meta, _ = parse_frontmatter(skill_md)
+            provider = LocalSkillProvider.from_entries(
+                [
+                    SkillEntry(
+                        name=meta.get("name") or skill_name,
+                        description=meta.get("description") or "Optimized skill",
+                        markdown=skill_md,
+                    )
+                ]
+            )
+            return await run_eval_suite(
+                split_tasks,
+                model=executor_model,
+                judge_spec=judge_spec,
+                judge_model=judge_model,
+                skill_provider=provider,
+                copilot_home=copilot_home,
+                client_factory=client_factory,
+            )
+        return await run_eval_suite(
+            split_tasks,
+            model=executor_model,
+            judge_spec=judge_spec,
+            judge_model=judge_model,
+            active_skill_markdown=skill_md,
+            copilot_home=copilot_home,
+            client_factory=client_factory,
+        )
+
+    best_skill = base_skill
+    best_dev = await _eval_skill(dev_tasks, best_skill)
+    baseline_dev_hard = best_dev.mean_hard
+    baseline_dev_soft = best_dev.mean_soft
+
+    history: list[EpochRecord] = []
+    rejected: list[RejectedEntry] = []
+    stalled = 0
+
+    async with CopilotSdkTextCaller(
+        model=optimizer_model,
+        copilot_home=copilot_home,
+        client_factory=client_factory,
+    ) as optimizer_caller:
+        for epoch in range(1, epochs + 1):
+            train_report = await _eval_skill(train_tasks, best_skill)
+            if train_report.passed == train_report.total and train_report.mean_soft >= 1.0:
+                history.append(
+                    EpochRecord(
+                        epoch=epoch,
+                        mode="normal",
+                        train_hard=train_report.mean_hard,
+                        train_soft=train_report.mean_soft,
+                        dev_before_hard=best_dev.mean_hard,
+                        dev_before_soft=best_dev.mean_soft,
+                        dev_after_hard=best_dev.mean_hard,
+                        dev_after_soft=best_dev.mean_soft,
+                        accepted=False,
+                        reason="train split already at 100%; stopping early",
+                        applied_edits=[],
+                    )
+                )
+                break
+
+            is_slow = stalled >= slow_update_patience
+            reflect_prompt = _build_reflection_prompt(
+                best_skill,
+                train_report,
+                rejected,
+                edit_budget=edit_budget,
+                preferences=preferences,
+                slow_update=is_slow,
+            )
+            raw = await optimizer_caller.complete(
+                "You are a disciplined text-space skill optimizer. Output only valid JSON.",
+                reflect_prompt,
+            )
+            try:
+                parsed = extract_json_object(raw)
+                raw_edits = parsed.get("edits") if isinstance(parsed.get("edits"), list) else []
+                proposed = [SkillEdit.from_dict(e) for e in raw_edits]
+            except Exception as exc:
+                stalled += 1
+                history.append(
+                    EpochRecord(
+                        epoch=epoch,
+                        mode="slow_update" if is_slow else "normal",
+                        train_hard=train_report.mean_hard,
+                        train_soft=train_report.mean_soft,
+                        dev_before_hard=best_dev.mean_hard,
+                        dev_before_soft=best_dev.mean_soft,
+                        dev_after_hard=best_dev.mean_hard,
+                        dev_after_soft=best_dev.mean_soft,
+                        accepted=False,
+                        reason=f"optimizer returned invalid edit JSON: {exc}",
+                        applied_edits=[],
+                    )
+                )
+                continue
+
+            candidate_skill, applied = apply_edits(best_skill, proposed, budget=edit_budget)
+            if not applied:
+                stalled += 1
+                history.append(
+                    EpochRecord(
+                        epoch=epoch,
+                        mode="slow_update" if is_slow else "normal",
+                        train_hard=train_report.mean_hard,
+                        train_soft=train_report.mean_soft,
+                        dev_before_hard=best_dev.mean_hard,
+                        dev_before_soft=best_dev.mean_soft,
+                        dev_after_hard=best_dev.mean_hard,
+                        dev_after_soft=best_dev.mean_soft,
+                        accepted=False,
+                        reason="no applicable edits proposed",
+                        applied_edits=[],
+                    )
+                )
+                continue
+
+            cand_dev = await _eval_skill(dev_tasks, candidate_skill)
+            accepted, reason = _passes_gate(best_dev, cand_dev, no_regression=no_regression)
+            prev_dev_hard, prev_dev_soft = best_dev.mean_hard, best_dev.mean_soft
+
+            if accepted:
+                best_skill = candidate_skill
+                best_dev = cand_dev
+                stalled = 0
+            else:
+                stalled += 1
+                rejected.append(
+                    RejectedEntry(
+                        epoch=epoch,
+                        edits=applied,
+                        dev_before=prev_dev_hard,
+                        dev_after=cand_dev.mean_hard,
+                        reason=reason,
+                    )
+                )
+
+            history.append(
+                EpochRecord(
+                    epoch=epoch,
+                    mode="slow_update" if is_slow else "normal",
+                    train_hard=train_report.mean_hard,
+                    train_soft=train_report.mean_soft,
+                    dev_before_hard=prev_dev_hard,
+                    dev_before_soft=prev_dev_soft,
+                    dev_after_hard=cand_dev.mean_hard,
+                    dev_after_soft=cand_dev.mean_soft,
+                    accepted=accepted,
+                    reason=reason,
+                    applied_edits=applied,
+                )
+            )
+
+    test_report: SuiteReport | None = None
+    if test_tasks:
+        test_report = await _eval_skill(test_tasks, best_skill)
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "best_skill.md").write_text(best_skill, encoding="utf-8")
+        summary = {
+            "baseline_dev_hard": baseline_dev_hard,
+            "baseline_dev_soft": baseline_dev_soft,
+            "best_dev_hard": best_dev.mean_hard,
+            "best_dev_soft": best_dev.mean_soft,
+            "history": [h.to_dict() for h in history],
+            "rejected": [r.to_dict() for r in rejected],
+            "test_report": test_report.to_dict() if test_report is not None else None,
+        }
+        (out_dir / "history.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    return OptimizationResult(
+        best_skill=best_skill,
+        baseline_dev_hard=baseline_dev_hard,
+        baseline_dev_soft=baseline_dev_soft,
+        best_dev_hard=best_dev.mean_hard,
+        best_dev_soft=best_dev.mean_soft,
+        test_report=test_report,
+        history=history,
+        rejected=rejected,
+    )

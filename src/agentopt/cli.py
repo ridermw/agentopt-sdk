@@ -26,7 +26,15 @@ from agentopt.evalopt import evolve_evaluator, load_preference_pairs
 from agentopt.evaluators import CopilotSdkTextCaller, EvaluatorSpec
 from agentopt.harness import AgentOptHarness
 from agentopt.permissions import PermissionPolicy
+from agentopt.skillopt import optimize_skill
 from agentopt.skills import LocalSkillProvider
+from agentopt.sleep import (
+    adopt_staged_proposal,
+    digests_to_tasks,
+    find_latest_staged_proposal,
+    harvest_sessions,
+    stage_skill_proposal,
+)
 from agentopt.tasks import load_task_suite
 
 
@@ -90,6 +98,40 @@ def _build_parser() -> argparse.ArgumentParser:
     p_evalopt.add_argument("--steps", type=int, default=4, help="Maximum evolution steps (default: 4).")
     p_evalopt.add_argument("--max-stage", type=int, default=2, help="Max staged attempts per direction (default: 2).")
     p_evalopt.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_opt = sub.add_parser("optimize", help="Run closed-loop SkillOpt optimization to produce a gated best_skill.md.")
+    p_opt.add_argument("--suite", required=True, type=Path, help="Task suite JSONL/JSON with train/dev/(optional test) splits.")
+    p_opt.add_argument("--skill", type=Path, help="Initial SKILL.md to optimize (optional; starts from empty template).")
+    p_opt.add_argument("--skill-name", default="optimized-skill", help="Skill name if --skill is omitted.")
+    p_opt.add_argument("--out", required=True, type=Path, help="Output directory for best_skill.md and history.json.")
+    p_opt.add_argument("--executor", default="auto", help="Frozen executor model ID (default: auto).")
+    p_opt.add_argument("--optimizer", default="auto", help="Optimizer/reflection model ID (default: auto).")
+    p_opt.add_argument("--judge", type=Path, help="Optional EvalOpt EvaluatorSpec JSON for open-ended scoring.")
+    p_opt.add_argument("--judge-model", help="Optional judge model ID override.")
+    p_opt.add_argument("--epochs", type=int, default=3, help="Number of optimization epochs (default: 3).")
+    p_opt.add_argument("--edit-budget", type=int, default=4, help="Max bounded edits per epoch (default: 4).")
+    p_opt.add_argument("--no-regression", action="store_true", help="Reject edits that regress any passing dev task.")
+    p_opt.add_argument("--via-provider", action="store_true", help="Serve candidate skill via SDK SkillProvider instead of pinned prompt.")
+    p_opt.add_argument("--preferences", default="", help="Optional house rules / user preferences for reflection.")
+    p_opt.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_sleep = sub.add_parser("sleep", help="Harvest recent local sessions, optimize a skill, and stage a proposal.")
+    p_sleep.add_argument("--project", type=Path, default=Path.cwd(), help="Filter harvested sessions to this project path.")
+    p_sleep.add_argument("--all-projects", action="store_true", help="Harvest across all local sessions.")
+    p_sleep.add_argument("--skill", type=Path, required=True, help="Target SKILL.md path to stage updates for.")
+    p_sleep.add_argument("--max-sessions", type=int, default=20, help="Maximum recent sessions to harvest (default: 20).")
+    p_sleep.add_argument("--executor", default="auto", help="Executor model ID (default: auto).")
+    p_sleep.add_argument("--optimizer", default="auto", help="Optimizer model ID (default: auto).")
+    p_sleep.add_argument("--judge", type=Path, help="Optional EvalOpt EvaluatorSpec JSON for scoring harvested tasks.")
+    p_sleep.add_argument("--epochs", type=int, default=2, help="Optimization epochs (default: 2).")
+    p_sleep.add_argument("--edit-budget", type=int, default=4, help="Max bounded edits per epoch (default: 4).")
+    p_sleep.add_argument("--preferences", default="", help="Optional house rules for reflection.")
+    p_sleep.add_argument("--dry-run", action="store_true", help="Harvest and print mined tasks without running optimization.")
+    p_sleep.add_argument("--export-tasks", type=Path, help="Write harvested tasks to a reviewable JSONL file.")
+    p_sleep.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+
+    p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
+    p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
 
     return parser
 
@@ -294,6 +336,129 @@ async def _cmd_evalopt(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_optimize(args: argparse.Namespace) -> int:
+    tasks = load_task_suite(args.suite)
+    initial_md = args.skill.read_text(encoding="utf-8") if args.skill is not None else ""
+    judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
+    out = Console()
+
+    res = await optimize_skill(
+        tasks,
+        initial_skill=initial_md,
+        skill_name=args.skill_name,
+        executor_model=args.executor,
+        optimizer_model=args.optimizer,
+        judge_spec=judge_spec,
+        judge_model=args.judge_model,
+        epochs=args.epochs,
+        edit_budget=args.edit_budget,
+        no_regression=args.no_regression,
+        preferences=args.preferences,
+        use_skill_provider=args.via_provider,
+        copilot_home=args.copilot_home,
+        out_dir=args.out,
+    )
+
+    table = Table(title="agentopt optimize")
+    table.add_column("Epoch", justify="right")
+    table.add_column("Mode")
+    table.add_column("Train", justify="right")
+    table.add_column("Dev Before", justify="right")
+    table.add_column("Dev After", justify="right")
+    table.add_column("Gate")
+    table.add_column("Reason")
+    for h in res.history:
+        table.add_row(
+            str(h.epoch),
+            h.mode,
+            f"{h.train_hard:.3f}",
+            f"{h.dev_before_hard:.3f}",
+            f"{h.dev_after_hard:.3f}",
+            "[green]ACCEPT[/green]" if h.accepted else "[yellow]REJECT[/yellow]",
+            h.reason[:70],
+        )
+    out.print(table)
+    out.print(
+        f"Dev hard: {res.baseline_dev_hard:.4f} -> {res.best_dev_hard:.4f} | "
+        f"soft: {res.baseline_dev_soft:.4f} -> {res.best_dev_soft:.4f}"
+    )
+    if res.test_report is not None:
+        out.print(
+            f"Held-out test: {res.test_report.passed}/{res.test_report.total} "
+            f"(mean_hard={res.test_report.mean_hard:.4f}, mean_soft={res.test_report.mean_soft:.4f})"
+        )
+    out.print(f"Exported best skill to {args.out / 'best_skill.md'}")
+    return 0
+
+
+async def _cmd_sleep(args: argparse.Namespace) -> int:
+    out = Console()
+    project = None if args.all_projects else args.project
+    digests = harvest_sessions(project=project, max_sessions=args.max_sessions)
+    if not digests:
+        out.print("No local agentopt sessions found to harvest.")
+        return 0
+
+    tasks = digests_to_tasks(digests)
+    if args.export_tasks is not None:
+        args.export_tasks.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(t.to_dict(), ensure_ascii=False) for t in tasks]
+        args.export_tasks.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        out.print(f"Exported {len(tasks)} harvested tasks to {args.export_tasks}")
+
+    if args.dry_run:
+        out.print(f"Dry run: harvested {len(digests)} sessions into {len(tasks)} tasks.")
+        for d in digests[:10]:
+            out.print(f"- {d.session_id}: {d.intent[:90]} (feedback={len(d.feedback_signals)}, errors={len(d.errors)})")
+        return 0
+
+    initial_md = args.skill.read_text(encoding="utf-8") if args.skill.exists() else ""
+    judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
+    res = await optimize_skill(
+        tasks,
+        initial_skill=initial_md,
+        skill_name=args.skill.parent.name if args.skill.name.lower() == "skill.md" else args.skill.stem,
+        executor_model=args.executor,
+        optimizer_model=args.optimizer,
+        judge_spec=judge_spec,
+        epochs=args.epochs,
+        edit_budget=args.edit_budget,
+        no_regression=True,
+        preferences=args.preferences,
+        copilot_home=args.copilot_home,
+    )
+    if res.best_skill == initial_md:
+        out.print("Sleep cycle finished: no candidate improved the held-out gate; nothing staged.")
+        return 0
+
+    staged = stage_skill_proposal(
+        args.skill,
+        res.best_skill,
+        metadata={
+            "harvested_sessions": len(digests),
+            "baseline_dev_hard": res.baseline_dev_hard,
+            "best_dev_hard": res.best_dev_hard,
+            "baseline_dev_soft": res.baseline_dev_soft,
+            "best_dev_soft": res.best_dev_soft,
+        },
+    )
+    out.print(f"Staged skill proposal at: {staged.proposal_dir}")
+    out.print(f"Review {staged.candidate_skill_path} and run `agentopt adopt` to apply.")
+    return 0
+
+
+def _cmd_adopt(args: argparse.Namespace) -> int:
+    proposal_dir = args.staged or find_latest_staged_proposal()
+    if proposal_dir is None:
+        print("No staged skill proposals found under ~/.agentopt/staged/.", file=sys.stderr)
+        return 1
+    target, backup = adopt_staged_proposal(proposal_dir)
+    print(f"Adopted staged skill into {target}")
+    if backup is not None:
+        print(f"Backed up previous skill to {backup}")
+    return 0
+
+
 async def _cmd_headless(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     session_dir = _select_session(args, cwd)
@@ -415,6 +580,12 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_eval(args))
         elif args.subcommand == "evalopt":
             code = asyncio.run(_cmd_evalopt(args))
+        elif args.subcommand == "optimize":
+            code = asyncio.run(_cmd_optimize(args))
+        elif args.subcommand == "sleep":
+            code = asyncio.run(_cmd_sleep(args))
+        elif args.subcommand == "adopt":
+            code = _cmd_adopt(args)
         elif args.prompt is not None:
             code = asyncio.run(_cmd_headless(args))
         else:
