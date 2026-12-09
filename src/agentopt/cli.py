@@ -358,7 +358,7 @@ STREAM_JSON_EVENTS = frozenset(
 
 
 def _emit_json_line(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, default=str, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(payload, default=str) + "\n")
     sys.stdout.flush()
 
 

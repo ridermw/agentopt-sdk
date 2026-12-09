@@ -354,8 +354,6 @@ def parse_edit_proposal(raw: str) -> list[SkillEdit]:
     """Parse an optimizer reply into SkillEdits; raises ValueError on malformed JSON or edits."""
     parsed = extract_json_object(raw)
     raw_edits = parsed.get("edits")
-    if raw_edits is None:
-        return []
     if not isinstance(raw_edits, list):
         raise ValueError("'edits' must be a JSON array.")
     edits: list[SkillEdit] = []

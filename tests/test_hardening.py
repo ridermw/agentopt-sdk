@@ -507,6 +507,9 @@ def test_parse_edit_proposal_rejects_bad_shapes() -> None:
         parse_edit_proposal('{"edits": {"op": "add"}}')
     with pytest.raises(ValueError):
         parse_edit_proposal('{"edits": [{"op": "add", "content": null}]}')
+    for raw in ('{}', '{"edits": null}', '{"edits": [{"op": "add", "content": "Run tests."}'):
+        with pytest.raises(ValueError):
+            parse_edit_proposal(raw)
     assert parse_edit_proposal('{"edits": []}') == []
 
 
@@ -795,3 +798,29 @@ def test_replace_prefix_with_substring_unless_duplicated_elsewhere() -> None:
     assert apply_edits(skill, [edit]) == ("Run tests first.\n", [edit])
     repeated = skill * 2
     assert apply_edits(repeated, [edit]) == (repeated, [])
+
+
+def test_budget_stop_kills_tracked_and_late_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    harness = _harness(_cfg(tmp_path), tmp_path / "session", FakeClient([]))
+    state = harness_mod._TurnState(harness)
+    epoch = harness._cancel_epoch
+    running, late = Mock(), Mock()
+    running.poll.return_value = None
+    killed = []
+    monkeypatch.setattr(harness_mod, "kill_process_tree", killed.append)
+    harness._track_process(running, epoch)
+    state.request_budget_stop()
+    harness._track_process(late, epoch)
+    assert killed == [running, late]
+    assert harness._cancel_epoch != epoch
+
+
+def test_json_line_roundtrips_unicode_on_ascii_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", stream)
+    payload = {"delta": "中文 😀"}
+    cli._emit_json_line(payload)
+    assert json.loads(raw.getvalue()) == payload

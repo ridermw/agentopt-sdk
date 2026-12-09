@@ -280,9 +280,13 @@ class AgentOptHarness:
     # Interactive controls (cancel, reset, switch session, list models)
     # ------------------------------------------------------------------ #
 
-    def _track_process(self, proc: subprocess.Popen[str]) -> None:
+    def _track_process(self, proc: subprocess.Popen[str], epoch: int) -> None:
         with self._procs_lock:
-            self._running_procs.add(proc)
+            if epoch == self._cancel_epoch:
+                self._running_procs.add(proc)
+                return
+        # The worker spawned its child after cancellation took the process snapshot.
+        kill_process_tree(proc)
 
     def _untrack_process(self, proc: subprocess.Popen[str]) -> None:
         with self._procs_lock:
@@ -304,6 +308,11 @@ class AgentOptHarness:
             killed += 1
         return killed
 
+    def _interrupt_shell(self) -> int:
+        with self._procs_lock:
+            self._cancel_epoch += 1
+        return self.kill_running_processes()
+
     async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).") -> int:
         """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
 
@@ -311,8 +320,7 @@ class AgentOptHarness:
         transcript.json and stays consistent with what is on disk. Returns the number of
         killed bash processes.
         """
-        self._cancel_epoch += 1
-        killed = self.kill_running_processes()
+        killed = self._interrupt_shell()
         state = self._active_state
         if state is not None:
             state.flush_pending_assistant_to_transcript()
@@ -436,7 +444,7 @@ class AgentOptHarness:
                 max_chars=self.config.tool_output_max_chars,
                 output_file=output_file,
                 description=description,
-                on_process=self._track_process,
+                on_process=lambda proc: self._track_process(proc, epoch),
                 background_after_s=background_after_s,
                 shell=self.shell_spec,
                 env=self._shell_env,
@@ -445,10 +453,9 @@ class AgentOptHarness:
                 with self._procs_lock:
                     self._running_procs = {p for p in self._running_procs if p.pid != execution.pid}
             if epoch != self._cancel_epoch:
-                # The user cancelled this turn while bash was running; the transcript was
-                # already repaired by cancel(), so do not append a stale tool result.
+                # Cancellation or a budget stop owns transcript repair for this turn.
                 return ToolResult(
-                    text_result_for_llm="[cancelled by user]",
+                    text_result_for_llm="[turn cancelled]",
                     result_type="failure",
                     skip_large_output_processing=True,
                 )
@@ -886,6 +893,7 @@ class _TurnState:
         if self.budget_stop:
             return
         self.budget_stop = True
+        self.harness._interrupt_shell()
         self._schedule_abort()
         self.stop_event.set()
 
