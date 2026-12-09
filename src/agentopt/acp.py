@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -16,6 +18,7 @@ from typing import Any
 from agentopt import __version__
 from agentopt.config import RuntimeConfig, make_session_dir, sessions_root
 from agentopt.harness import AgentOptHarness
+from agentopt.transcript import items_to_sdk_events
 
 
 class InvalidParams(ValueError):
@@ -166,22 +169,32 @@ class AcpServer:
         self.sessions[sid] = harness
         if not load:
             return {"sessionId": sid}
-        for item in harness.transcript.items:
-            role = item["role"]
-            if role not in ("assistant", "user"):
-                continue
-            text = item.get("content")
-            if isinstance(text, list):
-                text = "".join(p["text"] for p in text if p.get("type") in ("text", "input_text", "output_text"))
-            if text:
-                self._chunk(sid, "agent_message_chunk" if role == "assistant" else "user_message_chunk", text)
+        for event in items_to_sdk_events(harness.transcript.items):
+            kind, data = event["type"], event["data"]
+            if kind in ("assistant.message", "user.message") and data["content"]:
+                chunk = "agent_message_chunk" if kind == "assistant.message" else "user_message_chunk"
+                self._chunk(sid, chunk, data["content"])
+            elif kind == "tool.execution_start":
+                args = data["arguments"] if isinstance(data["arguments"], dict) else {}
+                self._update(sid, "tool_call", toolCallId=data["toolCallId"], status="in_progress",
+                             title=args.get("description") or args.get("command") or data["toolName"])
+            elif kind == "tool.execution_complete":
+                # SDK success describes tool invocation, not the shell exit code.
+                output = data["result"]["content"]
+                exit_code = re.match(r"^\[exit_code=(-?\d+) elapsed=", output)
+                failed = not data["success"] or (exit_code and int(exit_code[1]) != 0)
+                self._update(sid, "tool_call_update", toolCallId=data["toolCallId"],
+                             status="failed" if failed else "completed",
+                             content=[{"type": "content", "content": {"type": "text", "text": output}}])
         return {}
 
     async def _turn(self, sid: str, text: str, request: dict) -> None:
         harness = self.sessions[sid]
         try:
             try:
-                await harness.run(text)
+                result = await harness.run(text)
+                if result.terminal_error:
+                    raise RuntimeError(result.terminal_error)
                 reason = "end_turn"
             except asyncio.CancelledError:
                 await harness.cancel(note="[harness] Turn cancelled by client.")
@@ -287,11 +300,21 @@ async def serve_stdio(server: AcpServer) -> None:
             # Shell commands also use workers. Reserve I/O capacity so even a
             # full shell pool cannot prevent the client from cancelling a turn.
             loop = asyncio.get_running_loop()
-            with ThreadPoolExecutor(max_workers=2) as io:
-                await server.serve(
-                    lambda: loop.run_in_executor(io, sys.stdin.buffer.readline),
-                    lambda frame: loop.run_in_executor(io, write, frame),
-                )
+            # A blocking read on an inherited Windows stdin pipe cannot be
+            # cancelled by asyncio. Isolate that read in a relay we can stop:
+            # terminating it closes the only writer to the input worker's pipe.
+            relay = "import sys\nfor line in sys.stdin.buffer: sys.stdout.buffer.write(line)"
+            with subprocess.Popen([sys.executable, "-I", "-S", "-u", "-c", relay], stdout=subprocess.PIPE) as reader:
+                assert reader.stdout is not None
+                with ThreadPoolExecutor(max_workers=2) as io:
+                    try:
+                        await server.serve(
+                            lambda: loop.run_in_executor(io, reader.stdout.readline),
+                            lambda frame: loop.run_in_executor(io, write, frame),
+                        )
+                    finally:
+                        if reader.poll() is None:
+                            reader.kill()
         finally:
             sys.stdout.flush()
             os.dup2(wire.fileno(), fd)

@@ -178,6 +178,12 @@ async def test_stream_mcp_and_load(peer, tmp_path, monkeypatch):
         assert (await peer.response(req))["error"]["code"] == -32602
     req = peer.send("session/load", sessionId=sid, cwd=str(tmp_path), mcpServers=[servers[1]])
     assert await peer.update(sid) == {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt}}
+    for tid, title, status in [("t1", "Echo ok", "completed"), ("t2", "Run command", "failed")]:
+        assert await peer.update(sid) == {"sessionUpdate": "tool_call", "toolCallId": tid,
+                                          "title": title, "status": "in_progress"}
+        done = await peer.update(sid)
+        assert (done["sessionUpdate"], done["toolCallId"], done["status"]) == ("tool_call_update", tid, status)
+        assert "exit_code=" in done["content"][0]["content"]["text"]
     assert await peer.update(sid) == answer
     assert (await peer.response(req))["result"] == {}
     assert fake.stopped and peer.server.sessions[sid].mcp_servers.keys() == {"remote"}
@@ -230,3 +236,38 @@ async def test_busy_cancel_and_independent_sessions(peer, tmp_path, finish):
     peer.reader.feed_eof()
     await peer.task
     assert slow.stopped and fast.stopped and peer.frames.empty()
+
+
+def test_stdio_output_failure_exits_with_stdin_open():
+    with subprocess.Popen([sys.executable, "-m", "agentopt.cli", "acp"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            proc.stdout.close()
+            proc.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n')
+            proc.stdin.flush()
+            # The CLI may handle a broken pipe as a clean client disconnect.
+            # It must exit without waiting for us to close stdin.
+            proc.wait(timeout=15)
+        finally:
+            proc.kill()
+
+
+@pytest.mark.parametrize("edit", ["recoverable", "reload-limit"])
+async def test_prompt_transcript_edit_outcome(peer, tmp_path, edit):
+    sid = await peer.new(tmp_path)
+    h = peer.server.sessions[sid]
+    h.config.max_reloads = 0
+    prompt = [{"type": "text", "text": "go"}]
+    if edit == "recoverable":
+        h.transcript.path.write_text("invalid JSON", encoding="utf-8")
+        peer.clients.append(FakeClient([[{"reply": "ok"}]]))
+        req = peer.send("session/prompt", sessionId=sid, prompt=prompt)
+        assert (await peer.update(sid))["content"]["text"] == "ok"
+        assert (await peer.response(req))["result"] == {"stopReason": "end_turn"}
+    else:
+        cmd = sh.python_cmd(f"open({str(h.transcript.path)!r}, 'w').write('[]')", tmp_path / "scripts")
+        peer.clients.append(FakeClient([[{"command": cmd}]]))
+        req = peer.send("session/prompt", sessionId=sid, prompt=prompt)
+        assert (await peer.update(sid))["sessionUpdate"] == "tool_call"
+        assert (await peer.update(sid))["status"] == "completed"
+        assert (await peer.response(req))["error"]["code"] == -32603

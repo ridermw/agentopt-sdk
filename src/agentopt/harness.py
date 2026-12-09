@@ -134,6 +134,7 @@ class RunResult:
     skills_read: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     budget_exceeded: str | None = None  # set when --max-turns/--max-tokens stopped the run early
+    terminal_error: str | None = None
 
 
 Observer = Callable[[str, dict[str, Any]], Any]
@@ -763,6 +764,7 @@ class AgentOptHarness:
         pending_prompt = user_prompt
         items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
         final_reply = ""
+        terminal_error = None
 
         while True:
             state = _TurnState(self)
@@ -807,7 +809,8 @@ class AgentOptHarness:
             if state.reload_requested:
                 reloads += 1
                 if reloads > self.config.max_reloads:
-                    errors.append(f"Exceeded max transcript reloads ({self.config.max_reloads}).")
+                    terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
+                    errors.append(terminal_error)
                     break
                 # Next loop creates a fresh SDK session importing the edited transcript.json,
                 # then sends the harness reload note as the continuation trigger.
@@ -821,6 +824,8 @@ class AgentOptHarness:
             else:
                 self.transcript.save(mark_good=True)
 
+            if state.errors:
+                terminal_error = state.errors[-1]
             if state.final_text:
                 final_reply = state.final_text
             elif res is not None and hasattr(res, "data") and getattr(res.data, "content", None):
@@ -849,6 +854,7 @@ class AgentOptHarness:
             skills_read=skills_read,
             errors=errors,
             budget_exceeded=budget_reason,
+            terminal_error=terminal_error,
         )
 
     async def _stop_for_budget(self, reason: str, errors: list[str]) -> None:
