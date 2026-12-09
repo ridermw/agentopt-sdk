@@ -1,4 +1,11 @@
-# hammer
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hammer-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hammer-logo-light.svg" />
+    <img alt="hammer logo" src="docs/assets/hammer-logo-dark.svg" width="38" align="absmiddle" />
+  </picture>
+  hammer
+</h1>
 
 [![CI](https://github.com/ridermw/hammer/actions/workflows/ci.yml/badge.svg)](https://github.com/ridermw/hammer/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
@@ -41,7 +48,7 @@ hammer -p "inspect this repo and summarize the test suite"
 hammer -c                                 # resume last session in cwd
 ```
 
-Multi-account selection works natively through the Copilot SDK: run `hammer accounts` to list accounts, `hammer accounts use <selector>` to switch the default, or pass `--account <id|login|host:login>` (or `HAMMER_ACCOUNT`) per command.
+Multi-account selection works natively through the Copilot SDK: run `hammer accounts` to list accounts, `hammer accounts use <selector>` to validate/switch within a short-lived SDK session, or pass `--account <id|login|host:login>` / set `HAMMER_ACCOUNT` to select the account for each new session and command.
 
 ## Architecture
 
@@ -68,7 +75,7 @@ See **[docs/workflows.md](docs/workflows.md)** for full CLI examples, REPL comma
 ## Key Capabilities
 
 - **Headless workers:** `--max-turns`, `--max-tokens`, `--json`, and `--stream-json` (NDJSON events ending with `result`), advisory `.state/session.lock` locking, `0700` POSIX session dirs, and terminal escape sanitization.
-- **Editor & orchestrator integration (`hammer acp`):** Serves ACP v1 over stdio (`initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`) while preserving the 1-tool inner loop. In Zed:
+- **Editor & orchestrator integration (`hammer acp`):** Serves ACP v1 over stdio (`initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`) while preserving the 1-tool inner loop. Use only with trusted clients and workspaces: shell commands run with automatic permission approval (`permission_mode="auto"`). In Zed:
   ```json
   { "agent_servers": { "Hammer": { "type": "custom", "command": "hammer", "args": ["acp"] } } }
   ```
