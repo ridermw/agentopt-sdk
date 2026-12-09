@@ -15,13 +15,13 @@ from typing import Any
 import pytest
 import shellcompat as sh
 
-import agentopt.cli as cli
-import agentopt.harness as harness_mod
-from agentopt.config import RuntimeConfig, agentopt_home, copilot_state_dir, make_session_dir, sessions_root
-from agentopt.locking import LOCK_RELPATH, SessionBusyError, SessionLock
-from agentopt.meter import Meter
-from agentopt.permissions import PermissionPolicy
-from agentopt.skillopt import (
+import hammer.cli as cli
+import hammer.harness as harness_mod
+from hammer.config import RuntimeConfig, hammer_home, copilot_state_dir, make_session_dir, sessions_root
+from hammer.locking import LOCK_RELPATH, SessionBusyError, SessionLock
+from hammer.meter import Meter
+from hammer.permissions import PermissionPolicy
+from hammer.skillopt import (
     DEFAULT_PARSE_RETRIES,
     SkillEdit,
     _propose_edits,
@@ -29,8 +29,8 @@ from agentopt.skillopt import (
     optimize_skill,
     parse_edit_proposal,
 )
-from agentopt.sleep import redact_secrets
-from agentopt.terminal import TerminalSanitizer, sanitize_terminal_text
+from hammer.sleep import redact_secrets
+from hammer.terminal import TerminalSanitizer, sanitize_terminal_text
 from test_harness import FakeClient, FakeSession
 
 POSIX = os.name != "nt"
@@ -38,9 +38,9 @@ POSIX = os.name != "nt"
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("AGENTOPT_COPILOT_HOME", raising=False)
-    monkeypatch.delenv("AGENTOPT_MCP_CONFIG", raising=False)
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HAMMER_COPILOT_HOME", raising=False)
+    monkeypatch.delenv("HAMMER_MCP_CONFIG", raising=False)
 
 
 def _mode(path: Path) -> int:
@@ -51,8 +51,8 @@ def _cfg(workdir: Path, **kw: Any) -> RuntimeConfig:
     return RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto", **kw)
 
 
-def _harness(cfg: RuntimeConfig, session_dir: Path, client: Any, **kw: Any) -> harness_mod.AgentOptHarness:
-    return harness_mod.AgentOptHarness(
+def _harness(cfg: RuntimeConfig, session_dir: Path, client: Any, **kw: Any) -> harness_mod.HammerHarness:
+    return harness_mod.HammerHarness(
         cfg,
         session_dir=session_dir,
         permission_policy=PermissionPolicy(mode="auto"),
@@ -76,7 +76,7 @@ def test_state_dirs_are_private_on_posix(tmp_path: Path) -> None:
     finally:
         os.umask(old_mask)
     assert _mode(home) == 0o710
-    assert agentopt_home() == home
+    assert hammer_home() == home
     assert _mode(home) == 0o700
     assert _mode(copilot_state_dir()) == 0o700
     assert _mode(sessions_root()) == 0o700
@@ -192,7 +192,7 @@ def test_mcp_bridge_command_is_absolute() -> None:
     if tokens[0] == "&":
         tokens = tokens[1:]
     first = tokens[0].strip("'")
-    if cmd.endswith(" -m agentopt.mcp_bridge"):
+    if cmd.endswith(" -m hammer.mcp_bridge"):
         assert first == sys.executable or Path(first).is_absolute()
     else:
         assert cmd.endswith(" mcp")
@@ -205,16 +205,16 @@ def test_mcp_bridge_command_falls_back_to_python_module(tmp_path: Path, monkeypa
     monkeypatch.setattr(harness_mod.sys, "executable", str(fake_python))
     monkeypatch.setattr(harness_mod.shutil, "which", lambda _name: None)
     bash_cmd = harness_mod.mcp_bridge_command(powershell=False)
-    assert bash_cmd.endswith("-m agentopt.mcp_bridge")
+    assert bash_cmd.endswith("-m hammer.mcp_bridge")
     assert str(fake_python) in bash_cmd and bash_cmd.startswith("'")  # quoted because of the space
     ps_cmd = harness_mod.mcp_bridge_command(powershell=True)
-    assert ps_cmd.startswith("& '") and ps_cmd.endswith("-m agentopt.mcp_bridge")
+    assert ps_cmd.startswith("& '") and ps_cmd.endswith("-m hammer.mcp_bridge")
 
 
 def test_mcp_prompt_line_mentions_absolute_command() -> None:
-    line = harness_mod.mcp_cli_prompt_line(["docs"], command="/abs/bin/agentopt mcp")
+    line = harness_mod.mcp_cli_prompt_line(["docs"], command="/abs/bin/hammer mcp")
     assert "\n" not in line.strip()
-    assert "`agentopt mcp`" in line and "/abs/bin/agentopt mcp" in line
+    assert "`hammer mcp`" in line and "/abs/bin/hammer mcp" in line
 
 
 async def test_harness_prompt_uses_resolved_bridge_command(tmp_path: Path) -> None:
@@ -225,7 +225,7 @@ async def test_harness_prompt_uses_resolved_bridge_command(tmp_path: Path) -> No
     params = client.sessions[0].params
     prompt = params["system_message"]["content"]
     expected = harness_mod.mcp_bridge_command(powershell=sh.IS_PS)
-    assert expected in prompt or expected == "agentopt mcp"
+    assert expected in prompt or expected == "hammer mcp"
     # Still exactly one model-facing tool.
     assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
 
@@ -367,12 +367,12 @@ async def test_switch_session_rotates_lock(tmp_path: Path) -> None:
 
 
 def _patch_cli_harness(monkeypatch: pytest.MonkeyPatch, client: Any) -> None:
-    real = harness_mod.AgentOptHarness
+    real = harness_mod.HammerHarness
 
-    def factory(cfg: RuntimeConfig, **kw: Any) -> harness_mod.AgentOptHarness:
+    def factory(cfg: RuntimeConfig, **kw: Any) -> harness_mod.HammerHarness:
         return real(cfg, client_factory=lambda _: client, **kw)
 
-    monkeypatch.setattr(cli, "AgentOptHarness", factory)
+    monkeypatch.setattr(cli, "HammerHarness", factory)
 
 
 def _run_main(argv: list[str]) -> int:
@@ -442,7 +442,7 @@ def test_json_error_output_is_valid_json(
         async def __aexit__(self, *_: Any) -> None:
             return None
 
-    monkeypatch.setattr(cli, "AgentOptHarness", Exploding)
+    monkeypatch.setattr(cli, "HammerHarness", Exploding)
     code = _run_main(["-p", "hi", "--json"])
     payload = json.loads(capsys.readouterr().out)
     assert code == expected_code
@@ -495,7 +495,7 @@ def test_stream_json_error_still_ends_with_result_event(
     def boom(*_: Any, **__: Any) -> Any:
         raise RuntimeError("no client")
 
-    monkeypatch.setattr(cli, "AgentOptHarness", boom)
+    monkeypatch.setattr(cli, "HammerHarness", boom)
     code = _run_main(["-p", "hi", "--stream-json"])
     events = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
     assert code == 1
@@ -645,7 +645,7 @@ def _command_script(n: int) -> list[dict[str, Any]]:
     return steps
 
 
-def _assert_budget_stop(harness: harness_mod.AgentOptHarness, res: Any, needle: str) -> None:
+def _assert_budget_stop(harness: harness_mod.HammerHarness, res: Any, needle: str) -> None:
     assert res.budget_exceeded and needle in res.budget_exceeded
     assert any(e.startswith("budget_exceeded") for e in res.errors)
     kinds = [e["kind"] for e in harness.trajectory.read_all()]
@@ -758,12 +758,12 @@ async def test_harness_updates_transcript_stats(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# REPL extraction keeps the public names importable from agentopt.cli
+# REPL extraction keeps the public names importable from hammer.cli
 # ---------------------------------------------------------------------------
 
 
 def test_repl_symbols_reexported_from_cli() -> None:
-    import agentopt.repl as repl
+    import hammer.repl as repl
 
     for name in (
         "format_model_choices",
@@ -783,7 +783,7 @@ def test_repl_symbols_reexported_from_cli() -> None:
 def test_eval_runner_accepts_budgets() -> None:
     import inspect
 
-    from agentopt.eval_runner import run_eval_suite
+    from hammer.eval_runner import run_eval_suite
 
     params = inspect.signature(run_eval_suite).parameters
     assert params["max_turns"].default is None and params["max_tokens"].default is None
@@ -792,7 +792,7 @@ def test_eval_runner_accepts_budgets() -> None:
 def test_mcp_bridge_command_quotes_executable_apostrophes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     scripts = tmp_path / "O'Connor & Co"
     scripts.mkdir()
-    exe = scripts / ("agentopt.exe" if os.name == "nt" else "agentopt")
+    exe = scripts / ("hammer.exe" if os.name == "nt" else "hammer")
     exe.touch()
     monkeypatch.setattr(harness_mod.sys, "executable", str(scripts / "python"))
     assert harness_mod.mcp_bridge_command(powershell=True) == "& '" + str(exe).replace("'", "''") + "' mcp"
@@ -810,7 +810,7 @@ async def test_programmatic_mcp_config_follows_lock(tmp_path: Path) -> None:
         assert json.loads(config.read_text()) == {"mcpServers": {"a": {}}}
         await first.switch_session(tmp_path / "two")
         async with other:
-            current = Path(first._shell_env["AGENTOPT_MCP_CONFIG"])
+            current = Path(first._shell_env["HAMMER_MCP_CONFIG"])
             assert current == tmp_path / "two" / ".state" / "mcp.json"
             assert json.loads(current.read_text()) == {"mcpServers": {"a": {}}}
             assert json.loads(config.read_text()) == {"mcpServers": {"b": {}}}

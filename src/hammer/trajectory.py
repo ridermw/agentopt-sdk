@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agentopt.config import ensure_private_dir
+from hammer.config import ensure_private_dir
 
 
 class TrajectoryLogger:

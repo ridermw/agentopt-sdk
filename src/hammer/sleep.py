@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agentopt.config import agentopt_home, sessions_root
-from agentopt.tasks import EvalTask
+from hammer.config import hammer_home, sessions_root
+from hammer.tasks import EvalTask
 
 
 _SECRET_PATTERNS = [
@@ -48,7 +48,7 @@ def redact_secrets(text: str) -> str:
 
 @dataclass
 class SessionDigest:
-    """Compact, redacted summary of one local agentopt session."""
+    """Compact, redacted summary of one local hammer session."""
 
     session_id: str
     cwd: str
@@ -154,7 +154,7 @@ def harvest_sessions(
     project: Path | None = None,
     max_sessions: int = 20,
 ) -> list[SessionDigest]:
-    """Read local agentopt sessions (read-only) and return redacted SessionDigests."""
+    """Read local hammer sessions (read-only) and return redacted SessionDigests."""
     root = sessions_dir or sessions_root()
     if not root.exists():
         return []
@@ -210,7 +210,7 @@ def digests_to_tasks(digests: list[SessionDigest]) -> list[EvalTask]:
 
 
 def staged_root() -> Path:
-    return agentopt_home() / "staged"
+    return hammer_home() / "staged"
 
 
 @dataclass
@@ -228,7 +228,7 @@ def stage_skill_proposal(
     metadata: dict[str, Any],
     base_dir: Path | None = None,
 ) -> StagedProposal:
-    """Write a proposed skill update to ~/.agentopt/staged/ without touching live files."""
+    """Write a proposed skill update to ~/.hammer/staged/ without touching live files."""
     root = base_dir or staged_root()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     pdir = root / f"proposal-{stamp}"

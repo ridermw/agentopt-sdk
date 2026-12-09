@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from agentopt.terminal import sanitize_terminal_text
+from hammer.terminal import sanitize_terminal_text
 
 
 def _prompt_stderr(prompt: str) -> str:

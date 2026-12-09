@@ -1,6 +1,6 @@
-# agentopt-sdk
+# hammer
 
-[![CI](https://github.com/ridermw/agentopt-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/ridermw/agentopt-sdk/actions/workflows/ci.yml)
+[![CI](https://github.com/ridermw/hammer/actions/workflows/ci.yml/badge.svg)](https://github.com/ridermw/hammer/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#windows-and-powershell)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -17,31 +17,31 @@ Everything the model sees during a task stays minimal inside the **inner loop**.
 
 ```text
   [ Resource2Skill / Skill Store ] ──(Copilot SDK SkillProvider)──┐
-     agentopt distill                                              ▼
+     hammer distill                                              ▼
                  ▲                                    [ Minimal 1-Tool Harness ]
          (gated SKILL.md)                              - ~200-word prompt (mode="replace")
                  │                                     - 1 shell tool (bash / powershell)
        [ SkillOpt Optimizer ]                          - editable transcript.json + meter
-     agentopt optimize / sleep                         - policy-compliant Copilot SDK loop
+     hammer optimize / sleep                         - policy-compliant Copilot SDK loop
                  ▲                                                 │
          (scores + failure map)                       (structured JSONL trajectories)
                  │                                                 ▼
                  ├──────── [ EvalOpt & Verifiers ] ◀── [ Trajectory & Eval Store ]
-                 │          agentopt eval / mine / evalopt         │
+                 │          hammer eval / mine / evalopt         │
                  └──────── [ EnvOpt-lite & SkillLens ] ◀───────────┘
-                            agentopt envgen / bench
+                            hammer envgen / bench
 ```
 
 ### Coverage of the AgentOpt Series
 
-| AgentOpt Paper | Role | Subcommands in `agentopt-sdk` |
+| AgentOpt Paper | Role | Subcommands in `hammer` |
 |---|---|---|
-| **Freehand** | Minimal 1-tool harness with editable context and meter | `agentopt`, `agentopt -p`, `agentopt -c`, `agentopt check` |
-| **Resource2Skill** | Distill docs/code into reusable skills + MCP tooling | `agentopt distill`, `agentopt mcp`, `--skills`, `--mcp-config` |
-| **SkillOpt** | Text-space skill optimization with held-out validation gates | `agentopt optimize`, `agentopt sleep`, `agentopt adopt` |
-| **SkillLens** | Cross-model transfer matrix + negative-transfer detection | `agentopt bench` (plus the 3-part SkillLens rubric in `optimize`/`distill`) |
-| **EvalOpt** | Disagreement preference mining + depth-first judge evolution | `agentopt mine select`, `agentopt mine ingest`, `agentopt evalopt` |
-| **EnvOpt** | Failure behavior maps + probed synthetic tasks/verifiers | `agentopt envgen` |
+| **Freehand** | Minimal 1-tool harness with editable context and meter | `hammer`, `hammer -p`, `hammer -c`, `hammer check` |
+| **Resource2Skill** | Distill docs/code into reusable skills + MCP tooling | `hammer distill`, `hammer mcp`, `--skills`, `--mcp-config` |
+| **SkillOpt** | Text-space skill optimization with held-out validation gates | `hammer optimize`, `hammer sleep`, `hammer adopt` |
+| **SkillLens** | Cross-model transfer matrix + negative-transfer detection | `hammer bench` (plus the 3-part SkillLens rubric in `optimize`/`distill`) |
+| **EvalOpt** | Disagreement preference mining + depth-first judge evolution | `hammer mine select`, `hammer mine ingest`, `hammer evalopt` |
+| **EnvOpt** | Failure behavior maps + probed synthetic tasks/verifiers | `hammer envgen` |
 
 ---
 
@@ -58,8 +58,8 @@ Everything the model sees during a task stays minimal inside the **inner loop**.
 Install from a local checkout with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-git clone https://github.com/ridermw/agentopt-sdk.git
-cd agentopt-sdk
+git clone https://github.com/ridermw/hammer.git
+cd hammer
 uv tool install --python 3.12 .
 ```
 
@@ -78,43 +78,43 @@ First use automatically downloads the pinned standalone Copilot SDK native runti
 
 ```bash
 # 1. Authenticate via device-code OAuth and verify end-to-end connectivity
-agentopt login
-agentopt models
-agentopt check
+hammer login
+hammer models
+hammer check
 
 # 2. Run an interactive session or a headless single-task run
-agentopt
-agentopt -p "inspect this repo and summarize the test suite"
-agentopt -c                                      # resume last session in cwd
+hammer
+hammer -p "inspect this repo and summarize the test suite"
+hammer -c                                      # resume last session in cwd
 ```
 
-For GitHub Enterprise or EMU, use `agentopt login --host example.ghe.com`. Login checks
-`--host`, `AGENTOPT_GITHUB_HOST`, then `GH_HOST`, and defaults to `https://github.com`.
+For GitHub Enterprise or EMU, use `hammer login --host example.ghe.com`. Login checks
+`--host`, `HAMMER_GITHUB_HOST`, then `GH_HOST`, and defaults to `https://github.com`.
 
-Run `agentopt accounts` to see the SDK's account IDs, hosts and logins (`--json` for scripts).
-`agentopt accounts use <selector>` selects an account in a short-lived SDK session. Use an exact account ID,
+Run `hammer accounts` to see the SDK's account IDs, hosts and logins (`--json` for scripts).
+`hammer accounts use <selector>` selects an account in a short-lived SDK session. Use an exact account ID,
 unique login, or `host:login`. To select the account for each new session, pass `--account SELECTOR`
-or set `AGENTOPT_ACCOUNT`. The flag also works on `check`, `quota`, `models`, `eval`, and `logout`.
-For example, `agentopt quota --account example.ghe.com:example` checks only that account's quota.
+or set `HAMMER_ACCOUNT`. The flag also works on `check`, `quota`, `models`, `eval`, and `logout`.
+For example, `hammer quota --account example.ghe.com:example` checks only that account's quota.
 
 ### CLI Overview
 
 | Command | Purpose |
 |---|---|
-| `agentopt` | Start an interactive REPL in the current directory |
-| `agentopt -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` or `--stream-json` for structured output) |
-| `agentopt login` / `logout` | Sign in or out using the isolated Copilot SDK runtime |
-| `agentopt quota [--json] [--copilot-home PATH]` | Show remaining quota, usage, entitlement, and reset dates |
-| `agentopt models` / `check` | List available Copilot models / run a live auth, shell, and meter check |
-| `agentopt mcp list\|tools\|call` | Call configured stdio or HTTP MCP servers from the shell (1-tool mode) |
-| `agentopt distill` | Distill local docs or source files into a `SKILL.md` under the SkillLens rubric |
-| `agentopt eval` | Execute a JSONL/JSON task suite with deterministic verifiers and/or an `EvaluatorSpec` judge |
-| `agentopt bench` | Run a `models x skills` transfer and token-efficiency matrix against a bare 1-tool baseline |
-| `agentopt mine select\|ingest` | Select high-disagreement candidate pairs for blinded rating and adjudicate answers into `pairs.jsonl` |
-| `agentopt evalopt` | Evolve a structured `EvaluatorSpec` (`final.json`) from pairwise human preferences |
-| `agentopt optimize` | Run closed-loop SkillOpt optimization with bounded edits, rejected-edit buffer, and held-out dev gate |
-| `agentopt envgen` | Cluster failures into `behavior_map.json` and synthesize probed tasks with verifiers |
-| `agentopt sleep` / `adopt` | Harvest local sessions (with secret redaction), stage a skill proposal, and apply it with `.bak` backup |
+| `hammer` | Start an interactive REPL in the current directory |
+| `hammer -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` or `--stream-json` for structured output) |
+| `hammer login` / `logout` | Sign in or out using the isolated Copilot SDK runtime |
+| `hammer quota [--json] [--copilot-home PATH]` | Show remaining quota, usage, entitlement, and reset dates |
+| `hammer models` / `check` | List available Copilot models / run a live auth, shell, and meter check |
+| `hammer mcp list\|tools\|call` | Call configured stdio or HTTP MCP servers from the shell (1-tool mode) |
+| `hammer distill` | Distill local docs or source files into a `SKILL.md` under the SkillLens rubric |
+| `hammer eval` | Execute a JSONL/JSON task suite with deterministic verifiers and/or an `EvaluatorSpec` judge |
+| `hammer bench` | Run a `models x skills` transfer and token-efficiency matrix against a bare 1-tool baseline |
+| `hammer mine select\|ingest` | Select high-disagreement candidate pairs for blinded rating and adjudicate answers into `pairs.jsonl` |
+| `hammer evalopt` | Evolve a structured `EvaluatorSpec` (`final.json`) from pairwise human preferences |
+| `hammer optimize` | Run closed-loop SkillOpt optimization with bounded edits, rejected-edit buffer, and held-out dev gate |
+| `hammer envgen` | Cluster failures into `behavior_map.json` and synthesize probed tasks with verifiers |
+| `hammer sleep` / `adopt` | Harvest local sessions (with secret redaction), stage a skill proposal, and apply it with `.bak` backup |
 
 ---
 
@@ -122,38 +122,38 @@ For example, `agentopt quota --account example.ghe.com:example` checks only that
 
 By default, every session sends the model:
 
-1. **A ~200-word descriptive prompt (`src/agentopt/prompt.md`):** describes only the loop, the single shell tool, `transcript.json`, and the meter. Ambient Copilot SDK discovery, repository hooks, memory, skills, and automatic compaction are disabled by default.
-2. **One shell tool (`src/agentopt/bash.py`):**
+1. **A ~200-word descriptive prompt (`src/hammer/prompt.md`):** describes only the loop, the single shell tool, `transcript.json`, and the meter. Ambient Copilot SDK discovery, repository hooks, memory, skills, and automatic compaction are disabled by default.
+2. **One shell tool (`src/hammer/bash.py`):**
    - Takes `command`, `description`, optional `timeout_s` (kills the full process tree on timeout), and optional `background_after_s`.
    - When `background_after_s` is set and the command outlives the cutoff, the process stays running in the background streaming to `log/outputs/tNNN_cK.log` and returns `[running in background pid=<pid> after <N>s; log=<path>]`.
    - Oversized outputs are middle-truncated with `skip_large_output_processing=True`, spilling full logs to `log/outputs/`.
-3. **Hybrid SDK loop + model-editable `transcript.json` (`src/agentopt/harness.py`, `src/agentopt/transcript.py`):**
+3. **Hybrid SDK loop + model-editable `transcript.json` (`src/hammer/harness.py`, `src/hammer/transcript.py`):**
    - Normal turns stay inside a single continuous Copilot SDK session for high prompt-cache hit rates.
    - When the model edits `transcript.json` on disk (to prune stale output or attach an inline image), the harness adopts the edit into a fresh SDK session via `session.rpc.history.import_conversation` and rolls back to `.state/transcript.last_good.json` if validation fails.
-4. **Per-turn meter (`src/agentopt/meter.py`):** appends turn count, context size, cumulative input/output/cached tokens, elapsed time, and transcript size (for example `transcript 6 items (4.2 KB)`) after each tool call, so long sessions can see when to prune `transcript.json`.
-5. **Structured trajectories (`src/agentopt/trajectory.py`):** writes `log/journal.jsonl` per session under `$AGENTOPT_HOME/sessions/`.
+4. **Per-turn meter (`src/hammer/meter.py`):** appends turn count, context size, cumulative input/output/cached tokens, elapsed time, and transcript size (for example `transcript 6 items (4.2 KB)`) after each tool call, so long sessions can see when to prune `transcript.json`.
+5. **Structured trajectories (`src/hammer/trajectory.py`):** writes `log/journal.jsonl` per session under `$HAMMER_HOME/sessions/`.
 
 ### Windows and PowerShell
 
-`agentopt` runs natively on Windows without WSL:
+`hammer` runs natively on Windows without WSL:
 - On Windows, the single tool is named `powershell` (`available_tools=["custom:powershell"]`) and invokes `pwsh` if installed (falling back to `powershell.exe`) with `-NoLogo -NoProfile -NonInteractive -Command`, UTF-8 output encoding, and `$LASTEXITCODE` propagation.
 - Timeouts terminate the entire process tree via `taskkill /T /F`, `background_after_s` detaches cleanly, `transcript.json` tolerates UTF-8 BOMs, and REPL Ctrl+C falls back cleanly from `loop.add_signal_handler`.
-- Override shell selection anywhere with `--shell auto|bash|pwsh|powershell` or `AGENTOPT_SHELL`. Task suite shell verifiers support an optional `"command_powershell"` alongside `"command"` (see `examples/tasks.jsonl`).
+- Override shell selection anywhere with `--shell auto|bash|pwsh|powershell` or `HAMMER_SHELL`. Task suite shell verifiers support an optional `"command_powershell"` alongside `"command"` (see `examples/tasks.jsonl`).
 
 ### Optional Image Viewer (`--view-media`)
 
-Default sessions expose only one tool (`bash` or `powershell`). Pass `--view-media` on `agentopt` or `agentopt eval` to add a compact `view_media(path, description?)` tool that validates PNG, JPEG, GIF, and WebP magic bytes (up to 4 MiB) and returns a native Copilot SDK `ToolBinaryResult`.
+Default sessions expose only one tool (`bash` or `powershell`). Pass `--view-media` on `hammer` or `hammer eval` to add a compact `view_media(path, description?)` tool that validates PNG, JPEG, GIF, and WebP magic bytes (up to 4 MiB) and returns a native Copilot SDK `ToolBinaryResult`.
 
 ### Headless Workers (`--max-turns`, `--max-tokens`, `--stream-json`)
 
-`agentopt -p` is designed to run as a scripted worker without adding any model-facing tools:
+`hammer -p` is designed to run as a scripted worker without adding any model-facing tools:
 
 ```bash
-# Cap a run at 20 model turns or 200k tokens, whichever comes first (also accepted by `agentopt eval`)
-agentopt -p "Fix the failing test" --max-turns 20 --max-tokens 200000 --json
+# Cap a run at 20 model turns or 200k tokens, whichever comes first (also accepted by `hammer eval`)
+hammer -p "Fix the failing test" --max-turns 20 --max-tokens 200000 --json
 
 # Stream newline-delimited JSON events as they happen
-agentopt -p "Summarize the repo" --stream-json
+hammer -p "Summarize the repo" --stream-json
 ```
 
 - `--max-turns N` / `--max-tokens N` are per-prompt budgets. When one is reached the harness aborts the SDK session, answers any pending tool call with a "not run" result, records a `budget_exceeded` entry in `errors` and `log/journal.jsonl`, and returns cleanly.
@@ -163,23 +163,23 @@ agentopt -p "Summarize the repo" --stream-json
 
 ---
 
-## Editor & Orchestrator Integration (`agentopt acp`)
+## Editor & Orchestrator Integration (`hammer acp`)
 
-`agentopt acp` serves Agent Client Protocol v1 over stdio. For example, add this custom agent to your Zed settings with `agentopt` on the editor's PATH:
+`hammer acp` serves Agent Client Protocol v1 over stdio. For example, add this custom agent to your Zed settings with `hammer` on the editor's PATH:
 
 ```json
 {
   "agent_servers": {
-    "AgentOpt": { "type": "custom", "command": "agentopt", "args": ["acp"] }
+    "Hammer": { "type": "custom", "command": "hammer", "args": ["acp"] }
   }
 }
 ```
 
-Clients can create or load sessions, stream replies and tool progress, and cancel a turn. ACP is an outer transport: the model still gets exactly one shell tool. Client-supplied MCP servers stay behind `agentopt mcp`, and `--skills` and `--skill-file` supply prompt text rather than tools. Use trusted clients and workspaces: shell commands run with automatic permission approval.
+Clients can create or load sessions, stream replies and tool progress, and cancel a turn. ACP is an outer transport: the model still gets exactly one shell tool. Client-supplied MCP servers stay behind `hammer mcp`, and `--skills` and `--skill-file` supply prompt text rather than tools. Use trusted clients and workspaces: shell commands run with automatic permission approval.
 
 ## Interactive REPL
 
-Run `agentopt` with no arguments to start an interactive session in the current directory. Press **Ctrl+C** mid-turn to abort the active SDK turn, kill any running shell process tree, and return to the `>` prompt; press **Ctrl+D** or `/exit` to quit.
+Run `hammer` with no arguments to start an interactive session in the current directory. Press **Ctrl+C** mid-turn to abort the active SDK turn, kill any running shell process tree, and return to the `>` prompt; press **Ctrl+D** or `/exit` to quit.
 
 | Command | Action |
 |---|---|
@@ -188,7 +188,7 @@ Run `agentopt` with no arguments to start an interactive session in the current 
 | `/model <id>` | Switch model directly |
 | `/effort <low\|medium\|high\|off>` | Change reasoning effort while preserving conversation history |
 | `/skills` | List skills attached via `--skills` or `--skill-file` |
-| `/sessions` | List recent sessions for this directory (resume later with `agentopt --resume <id>`) |
+| `/sessions` | List recent sessions for this directory (resume later with `hammer --resume <id>`) |
 | `/clear` | Start a new empty session |
 | `/status`, `/transcript`, `/help`, `/exit` | Print meter/session info, show `transcript.json` path, show help, quit |
 
@@ -196,7 +196,7 @@ Run `agentopt` with no arguments to start an interactive session in the current 
 
 ## MCP Servers: 1-Tool Shell Bridge vs. `--mcp-native`
 
-Server configs are discovered from `--mcp-config PATH`, then `$AGENTOPT_MCP_CONFIG`, then `~/.agentopt/mcp.json` (accepting `{"mcpServers": {...}}` or a plain `{name: config}` mapping):
+Server configs are discovered from `--mcp-config PATH`, then `$HAMMER_MCP_CONFIG`, then `~/.hammer/mcp.json` (accepting `{"mcpServers": {...}}` or a plain `{name: config}` mapping):
 
 ```json
 {
@@ -209,69 +209,69 @@ Server configs are discovered from `--mcp-config PATH`, then `$AGENTOPT_MCP_CONF
 
 - **Default (`cli` mode, 1-tool Freehand design):** The model keeps **only one shell tool** (`custom:bash` or `custom:powershell`). No MCP tool schemas are injected into the model's tool catalog. The prompt adds one line listing available server names, and the model invokes MCP servers from the shell and pipes JSON through `jq` or Python in the same turn:
   ```bash
-  agentopt mcp list [--json]
-  agentopt mcp tools docs [--json] [--timeout 30]
-  agentopt mcp call docs search '{"query": "retry"}' [--raw]
-  agentopt mcp call docs search --args-file args.json   # or '-' to read JSON from stdin
+  hammer mcp list [--json]
+  hammer mcp tools docs [--json] [--timeout 30]
+  hammer mcp call docs search '{"query": "retry"}' [--raw]
+  hammer mcp call docs search --args-file args.json   # or '-' to read JSON from stdin
   ```
-  The built-in JSON-RPC 2.0 client (`src/agentopt/mcp_bridge.py`) supports stdio (newline and `Content-Length` framing, diagnostic stdout filtering) and Streamable HTTP/SSE (`Mcp-Session-Id` propagation).
-- **Native SDK pass-through (`--mcp-native`):** Pass `--mcp-native` to `agentopt` or `agentopt eval` to forward servers directly to Copilot SDK `create_session(mcp={"servers": ...})` with `mcp:*` in `available_tools`.
+  The built-in JSON-RPC 2.0 client (`src/hammer/mcp_bridge.py`) supports stdio (newline and `Content-Length` framing, diagnostic stdout filtering) and Streamable HTTP/SSE (`Mcp-Session-Id` propagation).
+- **Native SDK pass-through (`--mcp-native`):** Pass `--mcp-native` to `hammer` or `hammer eval` to forward servers directly to Copilot SDK `create_session(mcp={"servers": ...})` with `mcp:*` in `available_tools`.
 
 ---
 
 ## AgentOpt Workflows
 
-### Distill Skills (`agentopt distill`)
+### Distill Skills (`hammer distill`)
 
 Turn local docs, runbooks, or source directories into a portable `SKILL.md` with YAML frontmatter under the SkillLens rubric (failure mechanisms, actionable specificity, high-risk action blacklist):
 
 ```bash
-agentopt distill --from README.md --from docs/ --name release-runbook \
+hammer distill --from README.md --from docs/ --name release-runbook \
   --goal "cut and verify a release" --out skills/release-runbook --model auto
 ```
 
-### Evaluate Suites (`agentopt eval`) and Benchmark Transfer (`agentopt bench`)
+### Evaluate Suites (`hammer eval`) and Benchmark Transfer (`hammer bench`)
 
 Run task suites with deterministic verifiers (`exact`, `contains`, `regex`, `shell`, `tool_called`, `skill_used`, `composite`) and/or a structured `EvaluatorSpec` judge. Both `eval`, `optimize`, and `bench` support `--workers N` (bounded concurrency in isolated temp directories) and `--rollouts-k K` (averaged multi-sample rollouts).
 
 ```bash
-agentopt eval --suite examples/tasks.jsonl --skills examples/skills --workers 2 --out report.json
+hammer eval --suite examples/tasks.jsonl --skills examples/skills --workers 2 --out report.json
 
-agentopt bench --suite examples/tasks.jsonl \
+hammer bench --suite examples/tasks.jsonl \
   --models claude-opus-5.5,gpt-6.2-astra,gemini-4-carbon \
   --skill-file examples/skills/concise-coder/SKILL.md \
   --split dev --workers 2 --out bench.json
 ```
 
-`agentopt bench` prints two tables:
+`hammer bench` prints two tables:
 1. **Skill transfer matrix:** mean hard score, delta vs. bare 1-tool baseline (flagging negative transfer when `delta_hard < 0`), per-model Target Evolvability, and per-skill Efficacy.
 2. **Token efficiency:** `avg_tokens_per_task`, `token_ratio_vs_baseline`, `cache_hit_pct`, and `avg_turns_per_task`.
 
-### Preference Mining (`agentopt mine`) and Judge Evolution (`agentopt evalopt`)
+### Preference Mining (`hammer mine`) and Judge Evolution (`hammer evalopt`)
 
 Select high-disagreement pairs (+ anchor pairs) from a candidate pool for blinded human annotation, adjudicate answers into `pairs.jsonl`, and evolve a reusable `EvaluatorSpec`:
 
 ```bash
-agentopt mine select --pool pool.json --out runs/mine --max-pairs 20 --anchor-ratio 0.2
-agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl
-agentopt evalopt --seed examples/seed_evaluator.json --pairs pairs.jsonl --out runs/evalopt --steps 4
+hammer mine select --pool pool.json --out runs/mine --max-pairs 20 --anchor-ratio 0.2
+hammer mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl
+hammer evalopt --seed examples/seed_evaluator.json --pairs pairs.jsonl --out runs/evalopt --steps 4
 ```
 
-### Closed-Loop Skill Optimization (`agentopt optimize`, `sleep`, `adopt`) and Task Generation (`agentopt envgen`)
+### Closed-Loop Skill Optimization (`hammer optimize`, `sleep`, `adopt`) and Task Generation (`hammer envgen`)
 
 ```bash
 # Synthesize and probe new benchmark tasks from prior failures
-agentopt envgen --from-report report.json --out runs/envgen/tasks.jsonl --count 6
+hammer envgen --from-report report.json --out runs/envgen/tasks.jsonl --count 6
 
 # Optimize a SKILL.md with separate executor/optimizer models and a held-out dev gate
-agentopt optimize --suite examples/tasks.jsonl \
+hammer optimize --suite examples/tasks.jsonl \
   --skill examples/skills/concise-coder/SKILL.md \
   --executor auto --optimizer claude-opus-5.5 \
   --epochs 3 --edit-budget 4 --no-regression --out runs/opt
 
 # Harvest recent local sessions (secret-redacted), stage a proposal, and adopt with backup
-agentopt sleep --project . --skill ./skills/local/SKILL.md
-agentopt adopt
+hammer sleep --project . --skill ./skills/local/SKILL.md
+hammer adopt
 ```
 
 ---
@@ -281,8 +281,8 @@ agentopt adopt
 | File | Description |
 |---|---|
 | `examples/tasks.jsonl` | 4 train/dev/test tasks with cross-platform (`command` + `command_powershell`) verifiers |
-| `examples/seed_evaluator.json` | Sample `EvaluatorSpec` for `agentopt eval --judge` and `agentopt evalopt --seed` |
-| `examples/pairs.jsonl` | 8 pairwise human preferences across distinct inputs for `agentopt evalopt` |
+| `examples/seed_evaluator.json` | Sample `EvaluatorSpec` for `hammer eval --judge` and `hammer evalopt --seed` |
+| `examples/pairs.jsonl` | 8 pairwise human preferences across distinct inputs for `hammer evalopt` |
 | `examples/skills/concise-coder/SKILL.md` | Sample skill for `--skills`, `--skill-file`, `bench`, and `optimize` |
 
 ---
@@ -291,11 +291,11 @@ agentopt adopt
 
 | Variable | Description |
 |---|---|
-| `AGENTOPT_HOME` | Root directory for sessions, staged proposals, and default state (default: `~/.agentopt`) |
-| `AGENTOPT_COPILOT_HOME` | Override the isolated Copilot SDK state directory (default: `$AGENTOPT_HOME/copilot-sdk`) |
-| `AGENTOPT_MODEL` | Default Copilot model ID (default: `auto`) |
-| `AGENTOPT_SHELL` | Default shell override: `auto`, `bash`, `pwsh`, or `powershell` (default: `auto`) |
-| `AGENTOPT_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.agentopt/mcp.json`) |
+| `HAMMER_HOME` | Root directory for sessions, staged proposals, and default state (default: `~/.hammer`) |
+| `HAMMER_COPILOT_HOME` | Override the isolated Copilot SDK state directory (default: `$HAMMER_HOME/copilot-sdk`) |
+| `HAMMER_MODEL` | Default Copilot model ID (default: `auto`) |
+| `HAMMER_SHELL` | Default shell override: `auto`, `bash`, `pwsh`, or `powershell` (default: `auto`) |
+| `HAMMER_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.hammer/mcp.json`) |
 
 ---
 
@@ -312,7 +312,7 @@ All unit tests run fully offline with simulated Copilot SDK clients and local lo
 
 ## Credits & Citations
 
-This project is an independent implementation built on the [GitHub Copilot SDK](https://github.com/github/copilot-sdk) and inspired by Microsoft Research's open-source [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) series (MIT-licensed). The minimal runtime prompt in `src/agentopt/prompt.md` and the single-tool / editable-transcript / meter harness design are adapted from [Freehand](https://github.com/microsoft/FreeHand). This repository is not affiliated with or sponsored by Microsoft.
+This project is an independent implementation built on the [GitHub Copilot SDK](https://github.com/github/copilot-sdk) and inspired by Microsoft Research's open-source [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) series (MIT-licensed). The minimal runtime prompt in `src/hammer/prompt.md` and the single-tool / editable-transcript / meter harness design are adapted from [Freehand](https://github.com/microsoft/FreeHand). This repository is not affiliated with or sponsored by Microsoft.
 
 If you build on the underlying AgentOpt research, please cite the original papers:
 

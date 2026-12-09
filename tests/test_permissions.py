@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
 from copilot.session import PermissionNoResult
 
-from agentopt.permissions import PermissionPolicy
+from hammer.permissions import PermissionPolicy
 
 
 def test_auto_mode_approves_unmanaged_and_fails_closed_on_managed_approval_required() -> None:

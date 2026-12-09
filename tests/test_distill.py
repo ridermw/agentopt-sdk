@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from agentopt.cli import _build_parser
-from agentopt.distill import (
+from hammer.cli import _build_parser
+from hammer.distill import (
     DISTILL_SYSTEM_PROMPT,
     build_distill_prompt,
     collect_resources,
@@ -19,7 +19,7 @@ from agentopt.distill import (
     strip_code_fence,
     validate_skill_markdown,
 )
-from agentopt.skills import load_skill_file, parse_frontmatter
+from hammer.skills import load_skill_file, parse_frontmatter
 
 
 class FakeCaller:
@@ -210,7 +210,7 @@ def test_cli_parser_accepts_distill_args(tmp_path: Path) -> None:
 
 
 def test_cli_distill_refuses_to_overwrite_without_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from agentopt.cli import main
+    from hammer.cli import main
 
     out = tmp_path / "SKILL.md"
     out.write_text("existing", encoding="utf-8")

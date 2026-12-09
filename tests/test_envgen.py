@@ -9,8 +9,8 @@ import pytest
 
 import shellcompat as sh
 
-from agentopt.cli import _build_parser
-from agentopt.envgen import (
+from hammer.cli import _build_parser
+from hammer.envgen import (
     FailureSignal,
     build_behavior_map,
     normalize_synth_tasks,
@@ -20,8 +20,8 @@ from agentopt.envgen import (
     signals_from_sessions,
     write_tasks_jsonl,
 )
-from agentopt.sleep import SessionDigest
-from agentopt.tasks import EvalTask, load_task_suite
+from hammer.sleep import SessionDigest
+from hammer.tasks import EvalTask, load_task_suite
 
 
 class FakeCaller:

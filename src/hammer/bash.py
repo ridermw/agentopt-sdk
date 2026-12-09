@@ -38,8 +38,8 @@ POWERSHELL_PRELUDE = (
 
 
 POWERSHELL_EPILOGUE = (
-    "$__agentopt_ok = $?; $__agentopt_code = $LASTEXITCODE; "
-    "if (-not $__agentopt_ok) { if ($__agentopt_code) { exit $__agentopt_code } else { exit 1 } }"
+    "$__hammer_ok = $?; $__hammer_code = $LASTEXITCODE; "
+    "if (-not $__hammer_ok) { if ($__hammer_code) { exit $__hammer_code } else { exit 1 } }"
 )
 
 
@@ -91,13 +91,13 @@ def resolve_shell(shell: "str | ShellSpec | None" = "auto", platform: str | None
 
     ``auto`` picks PowerShell on Windows (``pwsh`` if installed, else Windows
     PowerShell) and bash everywhere else. When *platform* is not given, a
-    non-auto ``AGENTOPT_SHELL`` environment variable overrides ``auto``.
+    non-auto ``HAMMER_SHELL`` environment variable overrides ``auto``.
     """
     if isinstance(shell, ShellSpec):
         return shell
     choice = (shell or "auto").strip().lower()
     if choice == "auto" and platform is None:
-        env_choice = (os.environ.get("AGENTOPT_SHELL") or "").strip().lower()
+        env_choice = (os.environ.get("HAMMER_SHELL") or "").strip().lower()
         if env_choice and env_choice != "auto":
             choice = env_choice
     plat = platform or sys.platform
@@ -392,7 +392,7 @@ def _run_bash_with_handoff(
 ) -> BashExecution:
     """Run with stdout+stderr in a log file; detach instead of killing after background_after_s."""
     if output_file is None:
-        fd, tmp_name = tempfile.mkstemp(prefix="agentopt-bash-", suffix=".log")
+        fd, tmp_name = tempfile.mkstemp(prefix="hammer-bash-", suffix=".log")
         os.close(fd)
         log_path = Path(tmp_name)
     else:

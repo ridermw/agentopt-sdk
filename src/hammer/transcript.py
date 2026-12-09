@@ -100,7 +100,7 @@ def _assistant_events(index: int, content_str: str, raw_calls: Any) -> list[dict
     events: list[dict[str, Any]] = [
         {
             "type": "assistant.message",
-            "data": {"messageId": f"agentopt-{index}", "content": content_str, "toolRequests": calls},
+            "data": {"messageId": f"hammer-{index}", "content": content_str, "toolRequests": calls},
         }
     ]
     for call in calls:

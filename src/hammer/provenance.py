@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agentopt import __version__
-from agentopt.transcript import write_json_atomic
+from hammer import __version__
+from hammer.transcript import write_json_atomic
 
 COST_COLUMNS = (
     "timestamp_utc",
@@ -83,7 +83,7 @@ def collect_run_metadata(kind: str, *, workdir: Path | None = None, **extra: Any
         "schema_version": 1,
         "kind": kind,
         "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "agentopt_version": __version__,
+        "hammer_version": __version__,
         "copilot_sdk_version": _installed_version("microsoft-copilot-sdk"),
         "python_version": sys.version.split()[0],
         "platform": platform.platform(),

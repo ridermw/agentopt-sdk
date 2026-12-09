@@ -6,16 +6,16 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from agentopt import cli, repl
-from agentopt.bench import BenchCell, BenchResult
-from agentopt.config import RuntimeConfig
-from agentopt.envgen import BehaviorMap, EnvGenResult, FailureMode
-from agentopt.eval_runner import SuiteReport, TaskRunOutcome
-from agentopt.evaluators import EvalScore
-from agentopt.harness import AgentOptHarness, RunResult, _TurnState
-from agentopt.skillopt import EpochRecord, OptimizationResult
-from agentopt.sleep import SessionDigest
-from agentopt.tasks import EvalTask
+from hammer import cli, repl
+from hammer.bench import BenchCell, BenchResult
+from hammer.config import RuntimeConfig
+from hammer.envgen import BehaviorMap, EnvGenResult, FailureMode
+from hammer.eval_runner import SuiteReport, TaskRunOutcome
+from hammer.evaluators import EvalScore
+from hammer.harness import HammerHarness, RunResult, _TurnState
+from hammer.skillopt import EpochRecord, OptimizationResult
+from hammer.sleep import SessionDigest
+from hammer.tasks import EvalTask
 from test_harness import FakeClient
 
 
@@ -122,7 +122,7 @@ async def test_cmd_sleep_empty_dry_run_no_gain_and_staged(monkeypatch, tmp_path,
     # 1. No sessions
     monkeypatch.setattr(cli, "harvest_sessions", lambda **kwargs: [])
     assert await cli._cmd_sleep(parser.parse_args(["sleep", "--skill", str(skill)])) == 0
-    assert "No local agentopt sessions" in capsys.readouterr().out
+    assert "No local hammer sessions" in capsys.readouterr().out
 
     # 2. Dry run + task export
     digest = SessionDigest(session_id="s1", cwd=str(tmp_path), intent="fix bug", feedback_signals=["failed"])
@@ -169,7 +169,7 @@ async def test_cmd_sleep_empty_dry_run_no_gain_and_staged(monkeypatch, tmp_path,
 
 
 async def test_cmd_envgen_empty_and_from_report(monkeypatch, tmp_path, capsys):
-    from agentopt import envgen as envgen_mod
+    from hammer import envgen as envgen_mod
 
     parser = cli._build_parser()
     out_tasks = tmp_path / "synth.jsonl"
@@ -224,7 +224,7 @@ async def test_cmd_envgen_empty_and_from_report(monkeypatch, tmp_path, capsys):
 
 
 async def test_cmd_bench_empty_split_and_matrix_output(monkeypatch, tmp_path, capsys):
-    from agentopt import bench as bench_mod
+    from hammer import bench as bench_mod
 
     suite = _write_suite(tmp_path / "tasks.jsonl", split="dev")
     out_json = tmp_path / "bench.json"
@@ -306,7 +306,7 @@ async def test_cmd_repl_loop_commands_turns_interrupts_and_exit(monkeypatch, tmp
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(prompt_toolkit, "PromptSession", FakePromptSession)
-    monkeypatch.setattr(repl, "AgentOptHarness", FakeHarness)
+    monkeypatch.setattr(repl, "HammerHarness", FakeHarness)
     monkeypatch.setattr(repl, "run_turn_interruptible", fake_run_turn)
     monkeypatch.setattr(cli, "_select_session", lambda args, cwd: session_dir)
 
@@ -323,7 +323,7 @@ async def test_turn_state_session_error_records_or_suppresses(tmp_path):
     events: list[tuple[str, dict]] = []
     client = FakeClient([[{"reply": "ok"}]])
     cfg = RuntimeConfig(workdir=tmp_path)
-    harness = AgentOptHarness(
+    harness = HammerHarness(
         cfg,
         session_dir=tmp_path / "sess",
         client_factory=lambda _: client,

@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agentopt.evalopt import PreferencePair, evolve_evaluator, split_pairs_by_input
-from agentopt.evaluators import EvaluatorSpec, ObservationField, ScoringRule
+from hammer.evalopt import PreferencePair, evolve_evaluator, split_pairs_by_input
+from hammer.evaluators import EvaluatorSpec, ObservationField, ScoringRule
 
 
 def _make_pairs() -> list[PreferencePair]:

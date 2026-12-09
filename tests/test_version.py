@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from agentopt import __version__
-from agentopt.mcp_bridge import CLIENT_INFO
+from hammer import __version__
+from hammer.mcp_bridge import CLIENT_INFO
 
 _SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "check_version_bump.py"
 
@@ -24,7 +24,7 @@ def _load_checker():
 def test_version_is_valid_semver_and_shared_by_mcp_bridge():
     checker = _load_checker()
     major, minor, patch = checker.parse_semver(__version__)
-    assert (major, minor, patch) >= (0, 2, 0)
+    assert (major, minor, patch) >= (0, 3, 0)
     assert CLIENT_INFO["version"] == __version__
 
 

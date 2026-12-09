@@ -17,8 +17,8 @@ from typing import Any
 import pytest
 import shellcompat as sh
 
-import agentopt.bash as bash_mod
-from agentopt.bash import (
+from hammer import bash as bash_mod
+from hammer.bash import (
     POWERSHELL_FLAGS,
     ShellSpec,
     bash_tool_schema,
@@ -28,12 +28,12 @@ from agentopt.bash import (
     run_bash_sync,
     shell_tool_schema,
 )
-from agentopt.cli import _build_parser, run_turn_interruptible
-from agentopt.config import RuntimeConfig, make_session_dir
-from agentopt.evaluators import score_deterministic
-from agentopt.harness import PROMPT_TEMPLATE_PATH, AgentOptHarness, render_system_prompt
-from agentopt.permissions import PermissionPolicy
-from agentopt.tasks import EvalTask
+from hammer.cli import _build_parser, run_turn_interruptible
+from hammer.config import RuntimeConfig, make_session_dir
+from hammer.evaluators import score_deterministic
+from hammer.harness import PROMPT_TEMPLATE_PATH, HammerHarness, render_system_prompt
+from hammer.permissions import PermissionPolicy
+from hammer.tasks import EvalTask
 from test_harness import FakeClient
 
 PWSH_PATH = r"C:\Program Files\PowerShell\7\pwsh.exe"
@@ -42,7 +42,7 @@ WINPS_PATH = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 @pytest.fixture(autouse=True)
 def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
 
 
 def _which(available: dict[str, str]) -> Any:
@@ -103,20 +103,20 @@ def test_resolve_shell_rejects_unknown_and_passes_specs_through() -> None:
     assert resolve_shell(spec) is spec
 
 
-def test_agentopt_shell_env_overrides_auto_only_without_explicit_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hammer_shell_env_overrides_auto_only_without_explicit_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bash_mod.shutil, "which", _which({"pwsh": PWSH_PATH}))
-    monkeypatch.setenv("AGENTOPT_SHELL", "pwsh")
+    monkeypatch.setenv("HAMMER_SHELL", "pwsh")
     assert resolve_shell("auto").tool_name == "powershell"
     assert resolve_shell("bash").tool_name == "bash"  # explicit choice wins
     assert resolve_shell("auto", platform="linux").tool_name == "bash"  # simulated platform ignores env
-    monkeypatch.setenv("AGENTOPT_SHELL", "auto")
+    monkeypatch.setenv("HAMMER_SHELL", "auto")
     assert resolve_shell("auto", platform="win32").tool_name == "powershell"
 
 
 def test_runtime_config_shell_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("AGENTOPT_SHELL", raising=False)
+    monkeypatch.delenv("HAMMER_SHELL", raising=False)
     assert RuntimeConfig().shell == "auto"
-    monkeypatch.setenv("AGENTOPT_SHELL", "powershell")
+    monkeypatch.setenv("HAMMER_SHELL", "powershell")
     cfg = RuntimeConfig()
     assert cfg.shell == "powershell"
     assert cfg.to_dict()["shell"] == "powershell"
@@ -183,7 +183,7 @@ def test_run_bash_sync_on_win32_uses_powershell_argv_and_creationflags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _simulate_win32(monkeypatch)
-    monkeypatch.delenv("AGENTOPT_SHELL", raising=False)
+    monkeypatch.delenv("HAMMER_SHELL", raising=False)
     monkeypatch.setattr(bash_mod.shutil, "which", _which({"pwsh": PWSH_PATH}))
     res = run_bash_sync("Get-Date", workdir=tmp_path, timeout_s=5, shell="auto")
     assert res.exit_code == 0 and res.raw_output == "hello\n"
@@ -273,11 +273,11 @@ def test_kill_process_tree_posix_uses_killpg(monkeypatch: pytest.MonkeyPatch) ->
 async def test_harness_kill_running_processes_uses_kill_process_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import agentopt.harness as harness_mod
+    from hammer import harness as harness_mod
 
     killed: list[int] = []
     monkeypatch.setattr(harness_mod, "kill_process_tree", lambda proc: killed.append(proc.pid))
-    h = AgentOptHarness(
+    h = HammerHarness(
         RuntimeConfig(workdir=tmp_path, permission_mode="auto"),
         session_dir=make_session_dir(tmp_path),
         client_factory=lambda _: FakeClient([]),
@@ -341,7 +341,7 @@ async def test_harness_exposes_single_shell_tool(
     monkeypatch.setattr(bash_mod.shutil, "which", _which({"pwsh": PWSH_PATH, "powershell": WINPS_PATH}))
     fake = FakeClient([[{"reply": "ok"}]])
     cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto", shell=shell)
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=tmp_path / "sess",
         permission_policy=PermissionPolicy(mode="auto"),
@@ -360,7 +360,7 @@ async def test_harness_powershell_tool_runs_commands_and_records_tool_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Drive a full tool call through the harness with a stubbed runner (no real shell needed)."""
-    import agentopt.harness as harness_mod
+    from hammer import harness as harness_mod
 
     seen: dict[str, Any] = {}
 
@@ -374,7 +374,7 @@ async def test_harness_powershell_tool_runs_commands_and_records_tool_name(
     monkeypatch.setattr(harness_mod, "run_bash", fake_run_bash)
     fake = FakeClient([[{"command": "Write-Output hi", "description": "Say hi", "call_id": "c1"}, {"reply": "done"}]])
     cfg = RuntimeConfig(workdir=tmp_path, permission_mode="auto", shell="powershell")
-    async with AgentOptHarness(cfg, session_dir=tmp_path / "s", client_factory=lambda _: fake) as harness:
+    async with HammerHarness(cfg, session_dir=tmp_path / "s", client_factory=lambda _: fake) as harness:
         res = await harness.run("go")
     assert res.reply == "done"
     assert seen["command"] == "Write-Output hi"
@@ -389,7 +389,7 @@ async def test_harness_powershell_tool_runs_commands_and_records_tool_name(
 
 
 def test_shell_verifier_routes_shell_and_powershell_variant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import agentopt.evaluators as ev
+    from hammer import evaluators as ev
 
     calls: list[tuple[str, Any]] = []
 
@@ -408,7 +408,7 @@ def test_shell_verifier_routes_shell_and_powershell_variant(tmp_path: Path, monk
 
 
 def test_envgen_probe_routes_verifier_shell(monkeypatch: pytest.MonkeyPatch) -> None:
-    import agentopt.envgen as eg
+    from hammer import envgen as eg
 
     shells: list[Any] = []
 
@@ -427,7 +427,7 @@ def test_envgen_probe_routes_verifier_shell(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_envgen_synthesis_prompt_names_the_shell() -> None:
-    from agentopt.envgen import BehaviorMap, build_synthesis_prompt
+    from hammer.envgen import BehaviorMap, build_synthesis_prompt
 
     bmap = BehaviorMap(source="report", total_signals=0, modes=[])
     assert "with PowerShell" in build_synthesis_prompt(bmap, 2, shell="powershell")
@@ -470,7 +470,7 @@ async def test_sigint_falls_back_to_signal_signal_when_loop_handler_unsupported(
     monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: removed.append(sig))
 
     fake = FakeClient([[{"command": sh.sleep(30), "call_id": "c1"}, {"reply": "never"}]])
-    h = AgentOptHarness(
+    h = HammerHarness(
         RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto"),
         session_dir=make_session_dir(tmp_path),
         permission_policy=PermissionPolicy(mode="auto"),
@@ -514,7 +514,7 @@ async def test_sigint_fallback_restores_handler_after_normal_turn(
 
     monkeypatch.setattr(signal, "signal", recording_signal)
     previous = signal.getsignal(signal.SIGINT)
-    h = AgentOptHarness(
+    h = HammerHarness(
         RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto"),
         session_dir=make_session_dir(tmp_path),
         client_factory=lambda _: FakeClient([[{"reply": "done"}]]),

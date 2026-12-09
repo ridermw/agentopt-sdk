@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from agentopt.bench import (
+from hammer.bench import (
     BASELINE,
     build_variants,
     BenchCell,
@@ -21,16 +21,16 @@ from agentopt.bench import (
     run_transfer_bench,
     write_bench_result,
 )
-from agentopt.cli import _build_parser
-from agentopt.eval_runner import SuiteReport, aggregate_rollouts, run_eval_suite
-from agentopt.evaluators import EvalScore
-from agentopt.eval_runner import TaskRunOutcome
-from agentopt.tasks import EvalTask
+from hammer.cli import _build_parser
+from hammer.eval_runner import SuiteReport, aggregate_rollouts, run_eval_suite
+from hammer.evaluators import EvalScore
+from hammer.eval_runner import TaskRunOutcome
+from hammer.tasks import EvalTask
 
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
 
 
 class _Tracker:

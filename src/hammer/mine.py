@@ -8,7 +8,7 @@ control, and write blinded questions (A/B order randomized) plus a private key.
 
 ``ingest``: read rater answers, unblind them with the key, adjudicate a
 majority winner with ``human_share``, drop ties, and emit PreferencePair JSONL
-that ``agentopt evalopt --pairs`` consumes directly.
+that ``hammer evalopt --pairs`` consumes directly.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.evaluators import CopilotJudge, EvaluatorSpec
+from hammer.evaluators import CopilotJudge, EvaluatorSpec
 
 QUESTIONS_FILE = "questions.jsonl"
 BLIND_KEY_FILE = "blind_key.json"

@@ -8,9 +8,9 @@ import sys
 import pytest
 
 import shellcompat as sh
-from agentopt import __version__
-from agentopt.acp import AcpServer
-from agentopt.cli import _build_parser, _cmd_acp
+from hammer import __version__
+from hammer.acp import AcpServer
+from hammer.cli import _build_parser, _cmd_acp
 from test_harness import FakeClient, FakeSession
 
 
@@ -57,7 +57,7 @@ class Peer:
 
 @pytest.fixture
 async def peer(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "state"))
     clients = []
 
     def factory(_):
@@ -78,12 +78,12 @@ def test_stdio_initialize_and_cli_options(tmp_path):
         parsed = _build_parser().parse_args(args)
         assert (parsed.model, parsed.shell, parsed.copilot_home) == ("test-model", "auto", tmp_path)
     init = {"jsonrpc": "2.0", "method": "initialize", "id": "init", "params": {"protocolVersion": 2}}
-    proc = subprocess.run([sys.executable, "-m", "agentopt.cli", "acp"], input=json.dumps(init) + "\n",
+    proc = subprocess.run([sys.executable, "-m", "hammer.cli", "acp"], input=json.dumps(init) + "\n",
                           capture_output=True, text=True, timeout=15, check=True)
     assert len(proc.stdout.splitlines()) == 1
     assert json.loads(proc.stdout) == {
         "jsonrpc": "2.0", "id": "init", "result": {
-            "protocolVersion": 1, "agentInfo": {"name": "agentopt", "version": __version__},
+            "protocolVersion": 1, "agentInfo": {"name": "hammer", "version": __version__},
             "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True},
                                   "promptCapabilities": {"embeddedContext": False, "image": False}},
         },
@@ -91,7 +91,7 @@ def test_stdio_initialize_and_cli_options(tmp_path):
 
 
 async def test_acp_skill_options_do_not_enable_extra_tools(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "state"))
     skill = tmp_path / "SKILL.md"
     skill.write_text("skill from catalog", encoding="utf-8")
     pinned = tmp_path / "pinned.md"
@@ -111,7 +111,7 @@ async def test_acp_skill_options_do_not_enable_extra_tools(tmp_path, monkeypatch
             peer.reader.feed_eof()
             await peer.task
 
-    monkeypatch.setattr("agentopt.acp.serve_stdio", drive)
+    monkeypatch.setattr("hammer.acp.serve_stdio", drive)
     args = _build_parser().parse_args(["--view-media", "--mcp-native", "--timeout", "5", "--effort", "high", "acp", "--skills", str(tmp_path),
                                        "--skill-file", str(pinned)])
     assert await _cmd_acp(args) == 0
@@ -245,7 +245,7 @@ async def test_busy_cancel_and_independent_sessions(peer, tmp_path, finish):
 
 
 def test_stdio_output_failure_exits_with_stdin_open():
-    with subprocess.Popen([sys.executable, "-m", "agentopt.cli", "acp"], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-m", "hammer.cli", "acp"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             proc.stdout.close()

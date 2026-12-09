@@ -15,10 +15,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from agentopt import __version__
-from agentopt.config import RuntimeConfig, make_session_dir, sessions_root
-from agentopt.harness import AgentOptHarness
-from agentopt.transcript import items_to_sdk_events
+from hammer import __version__
+from hammer.config import RuntimeConfig, make_session_dir, sessions_root
+from hammer.harness import HammerHarness
+from hammer.transcript import items_to_sdk_events
 
 
 class InvalidParams(ValueError):
@@ -115,7 +115,7 @@ class AcpServer:
         self.config = config or RuntimeConfig()
         self.active_skill_markdown = active_skill_markdown
         self.client_factory = client_factory
-        self.sessions: dict[str, AgentOptHarness] = {}
+        self.sessions: dict[str, HammerHarness] = {}
         self.turns: dict[str, asyncio.Task] = {}
         self.pending_tools: dict[str, set[str]] = {}
         self.outbox: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -165,7 +165,7 @@ class AcpServer:
             self.config, workdir=cwd, permission_mode="auto", mcp_mode="cli", mcp_servers=servers,
             mcp_config_path=config_path if servers else None, enable_view_media=False,
         )
-        harness = AgentOptHarness(
+        harness = HammerHarness(
             cfg, session_dir=path, observer=lambda kind, data: self._observe(sid, kind, data),
             active_skill_markdown=self.active_skill_markdown, client_factory=self.client_factory,
         )
@@ -248,7 +248,7 @@ class AcpServer:
                 version = params.get("protocolVersion")
                 if type(version) is not int or version < 1:
                     raise InvalidParams("Expected a positive protocolVersion")
-                result = {"protocolVersion": 1, "agentInfo": {"name": "agentopt", "version": __version__},
+                result = {"protocolVersion": 1, "agentInfo": {"name": "hammer", "version": __version__},
                           "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True},
                                                 "promptCapabilities": {"image": False, "embeddedContext": False}}}
             elif method in ("session/new", "session/load"):
@@ -294,7 +294,7 @@ class AcpServer:
             while (frame := await self.outbox.get()) is not None:
                 await write(frame)
 
-        with tempfile.TemporaryDirectory(prefix="agentopt-acp-") as bridge_dir:
+        with tempfile.TemporaryDirectory(prefix="hammer-acp-") as bridge_dir:
             self._bridge_dir = Path(bridge_dir)
             async with asyncio.TaskGroup() as group:
                 group.create_task(pump())

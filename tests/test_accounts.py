@@ -8,10 +8,10 @@ import pytest
 from copilot.rpc import ServerRpc, SessionRpc
 from rich.console import Console
 
-from agentopt import auth, cli
-from agentopt.config import RuntimeConfig
-from agentopt.evaluators import CopilotSdkTextCaller
-from agentopt.harness import AgentOptHarness
+from hammer import auth, cli
+from hammer.config import RuntimeConfig
+from hammer.evaluators import CopilotSdkTextCaller
+from hammer.harness import HammerHarness
 from test_harness import FakeClient
 
 
@@ -39,8 +39,8 @@ ROWS = [
 @pytest.fixture
 def sdk(monkeypatch, tmp_path):
     """Real typed session RPCs over an in-memory transport with opaque account IDs."""
-    monkeypatch.delenv("AGENTOPT_ACCOUNT", raising=False)
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path))
+    monkeypatch.delenv("HAMMER_ACCOUNT", raising=False)
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path))
     transport = SimpleNamespace(request=AsyncMock())
     responses = {
         "session.accounts.list": ROWS,
@@ -122,13 +122,13 @@ async def test_targeted_logout(sdk):
 
 
 def test_environment_and_flags(monkeypatch):
-    monkeypatch.delenv("AGENTOPT_GITHUB_HOST", raising=False)
+    monkeypatch.delenv("HAMMER_GITHUB_HOST", raising=False)
     monkeypatch.setenv("GH_HOST", "example.ghe.com")
     assert auth.normalize_github_host(None) == "https://example.ghe.com"
-    monkeypatch.setenv("AGENTOPT_GITHUB_HOST", "github.com")
+    monkeypatch.setenv("HAMMER_GITHUB_HOST", "github.com")
     assert auth.normalize_github_host(None) == "https://github.com"
     assert auth.normalize_github_host("example.org") == "https://example.org"
-    monkeypatch.setenv("AGENTOPT_ACCOUNT", "id-1")
+    monkeypatch.setenv("HAMMER_ACCOUNT", "id-1")
     assert RuntimeConfig().account == "id-1"
     parser = cli._build_parser()
     for args in ([], ["check"], ["quota"], ["models"], ["eval", "--suite", "suite.json"], ["logout"]):
@@ -171,7 +171,7 @@ async def test_diagnostics_use_selected_session(sdk):
 
 
 def test_distill_forwards_explicit_account(sdk, monkeypatch, tmp_path):
-    monkeypatch.setenv("AGENTOPT_ACCOUNT", "id-1")
+    monkeypatch.setenv("HAMMER_ACCOUNT", "id-1")
     caller = Mock(return_value=MagicMock())
     monkeypatch.setattr(cli, "CopilotSdkTextCaller", caller)
     monkeypatch.setattr(cli, "distill_skill", AsyncMock(return_value=SimpleNamespace(
@@ -183,7 +183,7 @@ def test_distill_forwards_explicit_account(sdk, monkeypatch, tmp_path):
 
 async def test_inventory_before_first_turn_uses_selected_account(sdk, tmp_path):
     config = RuntimeConfig(workdir=tmp_path, account="example.ghe.com:example")
-    async with AgentOptHarness(config, client_factory=sdk.factory) as harness:
+    async with HammerHarness(config, client_factory=sdk.factory) as harness:
         rows = await harness.list_accounts()
         assert [row.account_id for row in rows if row.active] == ["id-2"]
         sdk.client.delete_session.assert_awaited_once_with("s")
@@ -199,7 +199,7 @@ async def test_repl_picker_switches_and_reimports(sdk, tmp_path, capsys):
     client = AccountClient([[{"reply": "first"}], [{"reply": "second"}]])
     client.rpc = sdk.client.rpc
     config = RuntimeConfig(workdir=tmp_path, account="github.com:example")
-    async with AgentOptHarness(config, client_factory=lambda _: client) as harness:
+    async with HammerHarness(config, client_factory=lambda _: client) as harness:
         await harness.run("hello")
         sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-1"})
         path = harness.transcript.path
@@ -217,7 +217,7 @@ async def test_repl_picker_switches_and_reimports(sdk, tmp_path, capsys):
 
 
 async def test_text_caller_switches_before_sending(sdk, monkeypatch):
-    monkeypatch.setenv("AGENTOPT_ACCOUNT", "example.ghe.com:example")
+    monkeypatch.setenv("HAMMER_ACCOUNT", "example.ghe.com:example")
 
     async def send(prompt, **kwargs):
         sdk.request.assert_awaited_with(_SWITCH_METHOD, {"sessionId": "s", "accountId": "id-2"})
@@ -229,9 +229,9 @@ async def test_text_caller_switches_before_sending(sdk, monkeypatch):
 
 
 async def test_acp_forwards_explicit_account_override(monkeypatch):
-    from agentopt import acp as acp_mod
+    from hammer import acp as acp_mod
 
-    monkeypatch.setenv("AGENTOPT_ACCOUNT", "id-1")
+    monkeypatch.setenv("HAMMER_ACCOUNT", "id-1")
     captured = []
 
     async def fake_serve(server):

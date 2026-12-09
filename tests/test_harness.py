@@ -1,4 +1,4 @@
-"""Offline tests for AgentOptHarness using a fake CopilotClient and CopilotSession."""
+"""Offline tests for HammerHarness using a fake CopilotClient and CopilotSession."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from copilot.tools import ToolInvocation
 
 import shellcompat as sh
 
-from agentopt.config import RuntimeConfig
-from agentopt.harness import AgentOptHarness
-from agentopt.permissions import PermissionPolicy
+from hammer.config import RuntimeConfig
+from hammer.harness import HammerHarness
+from hammer.permissions import PermissionPolicy
 
 
 class FakeHistoryApi:
@@ -157,7 +157,7 @@ async def test_harness_stays_in_one_session_across_normal_turns(tmp_path: Path) 
     )
     cfg = RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto")
 
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=session_dir,
         permission_policy=PermissionPolicy(mode="auto"),
@@ -209,7 +209,7 @@ async def test_harness_reloads_sdk_session_when_model_edits_transcript(tmp_path:
     )
     cfg = RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto")
 
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=session_dir,
         permission_policy=PermissionPolicy(mode="auto"),
@@ -241,7 +241,7 @@ async def test_harness_resumes_existing_transcript_without_duplicating_new_promp
     fake = FakeClient(scripts=[[{"reply": "resumed answer"}]])
     cfg = RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto")
 
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=session_dir,
         permission_policy=PermissionPolicy(mode="auto"),
@@ -257,7 +257,7 @@ async def test_harness_resumes_existing_transcript_without_duplicating_new_promp
 
 
 async def test_harness_records_background_handoff_in_trajectory(tmp_path: Path) -> None:
-    from agentopt.bash import kill_process_tree
+    from hammer.bash import kill_process_tree
 
     workdir = tmp_path / "work"
     workdir.mkdir()
@@ -273,7 +273,7 @@ async def test_harness_records_background_handoff_in_trajectory(tmp_path: Path) 
     cfg = RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto")
     pid = None
     try:
-        async with AgentOptHarness(
+        async with HammerHarness(
             cfg,
             session_dir=tmp_path / "sess",
             permission_policy=PermissionPolicy(mode="auto"),

@@ -10,10 +10,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.auth import configure_session_account, make_copilot_client
-from agentopt.bash import resolve_shell, run_bash_sync
-from agentopt.config import copilot_state_dir, default_account
-from agentopt.tasks import EvalTask
+from hammer.auth import configure_session_account, make_copilot_client
+from hammer.bash import resolve_shell, run_bash_sync
+from hammer.config import copilot_state_dir, default_account
+from hammer.tasks import EvalTask
 
 
 @dataclass

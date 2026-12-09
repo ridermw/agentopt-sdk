@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlsplit
 
-from agentopt.config import copilot_state_dir
+from hammer.config import copilot_state_dir
 
 
 @dataclass
@@ -70,7 +70,7 @@ class ModelEntry:
 
 def normalize_github_host(host: str | None) -> str:
     if host is None:
-        host = os.environ.get("AGENTOPT_GITHUB_HOST") or os.environ.get("GH_HOST") or "https://github.com"
+        host = os.environ.get("HAMMER_GITHUB_HOST") or os.environ.get("GH_HOST") or "https://github.com"
     origin = host.strip().rstrip("/")
     if "://" not in origin:
         origin = "https://" + origin
@@ -232,7 +232,7 @@ async def list_models(state_dir: Path | None = None, *, account: str | None = No
                 return to_model_entries((await session.rpc.model.list()).list)
         info = await client.get_auth_status()
         if not info.is_authenticated:
-            raise RuntimeError("Not signed in with GitHub Copilot. Run `agentopt login` first.")
+            raise RuntimeError("Not signed in with GitHub Copilot. Run `hammer login` first.")
         return to_model_entries(await client.list_models())
 
 
@@ -311,7 +311,7 @@ async def login_copilot(
                     if not allow_plaintext or answered:
                         raise RuntimeError(
                             f"GitHub authorized the sign-in, but it was not saved under {base}. "
-                            "Re-run `agentopt login` and agree to keep the sign-in in that file."
+                            "Re-run `hammer login` and agree to keep the sign-in in that file."
                         )
                     decision = answered = True
                 elif kind == "device-code":

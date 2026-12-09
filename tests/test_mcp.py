@@ -12,11 +12,11 @@ import pytest
 
 import shellcompat as sh
 
-from agentopt.bash import run_bash_sync
-from agentopt.cli import _build_parser, _load_mcp_from_args
-from agentopt.config import RuntimeConfig, load_mcp_config, normalize_mcp_servers
-from agentopt.harness import AgentOptHarness
-from agentopt.permissions import PermissionPolicy
+from hammer.bash import run_bash_sync
+from hammer.cli import _build_parser, _load_mcp_from_args
+from hammer.config import RuntimeConfig, load_mcp_config, normalize_mcp_servers
+from hammer.harness import HammerHarness
+from hammer.permissions import PermissionPolicy
 
 
 class _Session:
@@ -59,8 +59,8 @@ class _Client:
 
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTOPT_HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("AGENTOPT_MCP_CONFIG", raising=False)
+    monkeypatch.setenv("HAMMER_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HAMMER_MCP_CONFIG", raising=False)
 
 
 def test_installed_sdk_create_session_accepts_mcp_servers_option() -> None:
@@ -101,7 +101,7 @@ async def test_harness_native_mode_passes_mcp_servers_and_exposes_mcp_tools(tmp_
     cfg = RuntimeConfig(
         model="auto", workdir=tmp_path, permission_mode="auto", mcp_servers=servers, mcp_mode="native"
     )
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg,
         session_dir=tmp_path / "sess",
         permission_policy=PermissionPolicy(mode="auto"),
@@ -112,7 +112,7 @@ async def test_harness_native_mode_passes_mcp_servers_and_exposes_mcp_tools(tmp_
     params = client.sessions[0].params
     assert params["mcp"] == {"servers": servers}
     assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}", "mcp:*"]
-    assert "agentopt mcp" not in params["system_message"]["content"]
+    assert "hammer mcp" not in params["system_message"]["content"]
     assert cfg.to_dict()["mcp_servers"] == ["docs"]
     assert cfg.to_dict()["mcp_mode"] == "native"
 
@@ -122,7 +122,7 @@ async def test_harness_cli_mode_is_default_and_keeps_one_tool(tmp_path: Path) ->
     client = _Client()
     cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto", mcp_servers=servers)
     assert cfg.mcp_mode == "cli"
-    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
+    async with HammerHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
         await harness.run("hi")
         env = harness._shell_env
     params = client.sessions[0].params
@@ -130,10 +130,10 @@ async def test_harness_cli_mode_is_default_and_keeps_one_tool(tmp_path: Path) ->
     assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
     assert len(params["tools"]["definitions"]) == 1
     prompt = params["system_message"]["content"]
-    assert "`agentopt mcp`" in prompt and "docs, web." in prompt
+    assert "`hammer mcp`" in prompt and "docs, web." in prompt
     # Programmatic servers are persisted so the shell bridge sees exactly the same set.
     assert env is not None
-    written = json.loads(Path(env["AGENTOPT_MCP_CONFIG"]).read_text(encoding="utf-8"))
+    written = json.loads(Path(env["HAMMER_MCP_CONFIG"]).read_text(encoding="utf-8"))
     assert written == {"mcpServers": servers}
 
 
@@ -145,14 +145,14 @@ async def test_harness_cli_mode_points_shell_at_explicit_config(tmp_path: Path) 
         model="auto", workdir=tmp_path, permission_mode="auto",
         mcp_servers=load_mcp_config(path), mcp_config_path=path,
     )
-    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
+    async with HammerHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
         await harness.run("hi")
         env = harness._shell_env
         spec = harness.shell_spec
-    assert env is not None and env["AGENTOPT_MCP_CONFIG"] == str(path.resolve())
+    assert env is not None and env["HAMMER_MCP_CONFIG"] == str(path.resolve())
     assert "mcp" not in client.sessions[0].params
     # A real shell command run with the harness env sees the exact config path.
-    cmd = "$env:AGENTOPT_MCP_CONFIG" if sh.IS_PS else 'echo "$AGENTOPT_MCP_CONFIG"'
+    cmd = "$env:HAMMER_MCP_CONFIG" if sh.IS_PS else 'echo "$HAMMER_MCP_CONFIG"'
     res = run_bash_sync(cmd, workdir=tmp_path, shell=spec, env=env)
     assert str(path.resolve()) in res.raw_output
 
@@ -160,13 +160,13 @@ async def test_harness_cli_mode_points_shell_at_explicit_config(tmp_path: Path) 
 def test_invalid_mcp_mode_rejected(tmp_path: Path) -> None:
     cfg = RuntimeConfig(workdir=tmp_path, mcp_mode="bogus")
     with pytest.raises(ValueError):
-        AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: _Client())
+        HammerHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: _Client())
 
 
 async def test_harness_without_mcp_keeps_bash_only(tmp_path: Path) -> None:
     client = _Client()
     cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto")
-    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
+    async with HammerHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client) as harness:
         await harness.run("hi")
     params = client.sessions[0].params
     assert "mcp" not in params
@@ -177,7 +177,7 @@ async def test_harness_kwarg_overrides_config(tmp_path: Path) -> None:
     client = _Client()
     cfg = RuntimeConfig(model="auto", workdir=tmp_path, permission_mode="auto")
     servers = {"x": {"command": "x", "tools": ["*"]}}
-    async with AgentOptHarness(
+    async with HammerHarness(
         cfg, session_dir=tmp_path / "sess", client_factory=lambda _: client, mcp_servers=servers
     ) as harness:
         await harness.run("hi")
@@ -202,7 +202,7 @@ def test_cli_mcp_config_flags(tmp_path: Path) -> None:
 
 
 def test_cli_mcp_native_flag_and_auto_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from agentopt.cli import _mcp_runtime_kwargs
+    from hammer.cli import _mcp_runtime_kwargs
 
     parser = _build_parser()
     assert _mcp_runtime_kwargs(parser.parse_args(["-p", "hi"])) == {

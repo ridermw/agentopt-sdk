@@ -12,23 +12,23 @@ import pytest
 from pydantic import BaseModel
 from rich.console import Console
 
-from agentopt.cli import handle_repl_command
-from agentopt.config import RuntimeConfig
-from agentopt.envgen import BehaviorMap, synthesize_tasks
-from agentopt.eval_runner import SuiteReport
-from agentopt.evalopt import PreferencePair, evolve_evaluator
-from agentopt.evaluators import CopilotJudge, CopilotSdkTextCaller, EvaluatorSpec, ObservationField
-from agentopt.harness import AgentOptHarness
-from agentopt.skillopt import optimize_skill
-from agentopt.tasks import EvalTask
+from hammer.cli import handle_repl_command
+from hammer.config import RuntimeConfig
+from hammer.envgen import BehaviorMap, synthesize_tasks
+from hammer.eval_runner import SuiteReport
+from hammer.evalopt import PreferencePair, evolve_evaluator
+from hammer.evaluators import CopilotJudge, CopilotSdkTextCaller, EvaluatorSpec, ObservationField
+from hammer.harness import HammerHarness
+from hammer.skillopt import optimize_skill
+from hammer.tasks import EvalTask
 from test_harness import FakeClient
 
 
 @pytest.fixture
-def harness(tmp_path: Path) -> AgentOptHarness:
+def harness(tmp_path: Path) -> HammerHarness:
     fake = FakeClient([[{"reply": "first"}], [{"reply": "second"}]])
     config = RuntimeConfig(model="model-a", reasoning_effort="low", workdir=tmp_path, copilot_home=tmp_path)
-    return AgentOptHarness(config, session_dir=tmp_path / "session", client_factory=lambda _: fake)
+    return HammerHarness(config, session_dir=tmp_path / "session", client_factory=lambda _: fake)
 
 
 async def test_no_session_switch(harness):
@@ -216,7 +216,7 @@ async def test_skillopt_forwards_edit_schema(text_session, monkeypatch):
     session.send_and_wait.return_value.data.content = '{"edits": []}'
     report = SuiteReport(total=1, passed=0, mean_hard=0, mean_soft=0, total_input_tokens=0,
                          total_output_tokens=0, outcomes=[])
-    monkeypatch.setattr("agentopt.skillopt.run_eval_suite", AsyncMock(return_value=report))
+    monkeypatch.setattr("hammer.skillopt.run_eval_suite", AsyncMock(return_value=report))
     await optimize_skill([EvalTask(id="task", prompt="task")], epochs=1,
                          copilot_home=caller.copilot_home, client_factory=lambda _: client)
     edit = session.send_and_wait.await_args.kwargs["response_schema"]["properties"]["edits"]["items"]

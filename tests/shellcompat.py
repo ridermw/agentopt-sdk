@@ -1,8 +1,8 @@
 """Shell-neutral command builders so the suite runs natively on bash (POSIX) and PowerShell (Windows).
 
 The active shell is whatever ``resolve_shell()`` picks for this machine: PowerShell on
-Windows, bash elsewhere, or an explicit ``AGENTOPT_SHELL`` override (for example,
-``AGENTOPT_SHELL=pwsh pytest`` exercises the PowerShell path on macOS or Linux).
+Windows, bash elsewhere, or an explicit ``HAMMER_SHELL`` override (for example,
+``HAMMER_SHELL=pwsh pytest`` exercises the PowerShell path on macOS or Linux).
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from agentopt.bash import resolve_shell
+from hammer.bash import resolve_shell
 
 SHELL = resolve_shell()
 TOOL = SHELL.tool_name

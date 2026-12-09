@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from agentopt.cli import _build_parser, main
-from agentopt.evalopt import load_preference_pairs
-from agentopt.evaluators import EvaluatorSpec
-from agentopt.mine import (
+from hammer.cli import _build_parser, main
+from hammer.evalopt import load_preference_pairs
+from hammer.evaluators import EvaluatorSpec
+from hammer.mine import (
     adjudicate,
     code_density_signal,
     length_signal,
@@ -156,7 +156,7 @@ async def test_select_writes_blinded_questions_and_ingest_round_trip(tmp_path: P
     assert first["winner"] == contents[entry["A"]] and first["loser"] == contents[entry["B"]]
     assert first["human_share"] == round(2 / 3, 4)
 
-    # Output is directly consumable by agentopt evalopt.
+    # Output is directly consumable by hammer evalopt.
     loaded = load_preference_pairs(out)
     assert [p.pair_id for p in loaded] == [p["pair_id"] for p in ing.pairs]
     assert loaded[0].task in ("Explain how to print", "Summarize")

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentopt.transcript import TranscriptError, TranscriptStore, items_to_sdk_events
+from hammer.transcript import TranscriptError, TranscriptStore, items_to_sdk_events
 
 
 def test_items_to_sdk_events_handles_text_tools_and_inline_images() -> None:
