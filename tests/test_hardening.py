@@ -646,3 +646,65 @@ def test_eval_runner_accepts_budgets() -> None:
 
     params = inspect.signature(run_eval_suite).parameters
     assert params["max_turns"].default is None and params["max_tokens"].default is None
+
+
+def test_mcp_bridge_command_quotes_executable_apostrophes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = tmp_path / "O'Connor & Co"
+    scripts.mkdir()
+    exe = scripts / ("agentopt.exe" if os.name == "nt" else "agentopt")
+    exe.touch()
+    monkeypatch.setattr(harness_mod.sys, "executable", str(scripts / "python"))
+    assert mcp_bridge_command(powershell=True) == "& '" + str(exe).replace("'", "''") + "' mcp"
+
+
+async def test_programmatic_mcp_config_follows_lock(tmp_path: Path) -> None:
+    sess = tmp_path / "one"
+    first = _harness(_cfg(tmp_path, mcp_servers={"a": {}}), sess, FakeClient([]))
+    config = sess / ".state" / "mcp.json"
+    assert not config.exists()
+    async with first:
+        other = _harness(_cfg(tmp_path, mcp_servers={"b": {}}), sess, FakeClient([]))
+        with pytest.raises(SessionBusyError):
+            await other.start()
+        assert json.loads(config.read_text()) == {"mcpServers": {"a": {}}}
+        await first.switch_session(tmp_path / "two")
+        async with other:
+            current = Path(first._shell_env["AGENTOPT_MCP_CONFIG"])
+            assert current == tmp_path / "two" / ".state" / "mcp.json"
+            assert json.loads(current.read_text()) == {"mcpServers": {"a": {}}}
+            assert json.loads(config.read_text()) == {"mcpServers": {"b": {}}}
+
+
+async def test_failed_mcp_setup_releases_lock(tmp_path: Path) -> None:
+    sess = tmp_path / "session"
+    harness = _harness(_cfg(tmp_path, mcp_servers={"a": {"invalid": object()}}), sess, FakeClient([]))
+    with pytest.raises(TypeError):
+        await harness.start()
+    SessionLock(sess).acquire().release()
+
+
+@pytest.mark.parametrize("has_tools", [True, False])
+async def test_budget_with_usage_after_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_tools: bool) -> None:
+    async def send(self: FakeSession, prompt: str) -> None:
+        calls = [{"toolCallId": "c1", "name": "docs_lookup"}] if has_tools else []
+        self._emit("assistant.turn_start", {})
+        self._emit("assistant.message", {"content": "finished", "toolRequests": calls})
+        self._emit("assistant.usage", {"inputTokens": 1, "outputTokens": 1})
+        await asyncio.sleep(0)  # allow the scheduled SDK abort to run
+        assert self.aborted == has_tools
+
+    monkeypatch.setattr(FakeSession, "send_and_wait", send)
+    async with _harness(_cfg(tmp_path, max_turns=1), tmp_path / "sess", FakeClient([])) as harness:
+        res = await harness.run("go")
+        if has_tools:
+            _assert_budget_stop(harness, res, "max_turns=1")
+        else:
+            assert res.reply == "finished" and res.budget_exceeded is None
+
+
+def test_replace_prefix_with_substring_unless_duplicated_elsewhere() -> None:
+    skill = "Always run tests first.\n"
+    edit = SkillEdit(op="replace", target=skill.strip(), content="Run tests first.")
+    assert apply_edits(skill, [edit]) == ("Run tests first.\n", [edit])
+    repeated = skill * 2
+    assert apply_edits(repeated, [edit]) == (repeated, [])

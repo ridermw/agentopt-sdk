@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -40,7 +41,7 @@ from agentopt.locking import SessionBusyError, SessionLock
 from agentopt.meter import Meter
 from agentopt.permissions import PermissionPolicy
 from agentopt.trajectory import TrajectoryLogger
-from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events
+from agentopt.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
 
 
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
@@ -79,7 +80,9 @@ def render_system_prompt(
 
 def _quote_for_shell(arg: str, *, powershell: bool) -> str:
     if powershell:
-        return f"'{arg}'" if any(ch.isspace() or ch in "'`$&;()" for ch in arg) else arg
+        # PowerShell also treats typographic single quotes as delimiters.
+        escaped = re.sub(r"(['\u2018\u2019\u201a\u201b])", r"'\1", arg)
+        return f"'{escaped}'"
     return shlex.quote(arg)
 
 
@@ -100,7 +103,7 @@ def mcp_bridge_command(*, powershell: bool = False) -> str:
         parts = [_quote_for_shell(exe, powershell=powershell), "mcp"]
     else:
         parts = [_quote_for_shell(sys.executable, powershell=powershell), "-m", "agentopt.mcp_bridge"]
-    if powershell and parts[0].startswith("'"):
+    if powershell:
         parts.insert(0, "&")  # PowerShell needs the call operator to run a quoted path
     return " ".join(parts)
 
@@ -170,24 +173,23 @@ class AgentOptHarness:
         mode = getattr(config, "mcp_mode", "cli") or "cli"
         if mode not in MCP_MODES:
             raise ValueError(f"unknown mcp_mode {mode!r}; expected one of: {', '.join(MCP_MODES)}")
-        self._shell_env: dict[str, str] | None = self._build_mcp_shell_env()
+        self._shell_env: dict[str, str] | None = None
         self._lock = SessionLock(self.session_dir)
         self._budget_base = (0, 0)
-        self._init_session_state()
+        self._init_session_state(self.session_dir)
 
-    def _init_session_state(self) -> None:
-        """(Re)initialize per-session state bound to self.session_dir."""
-        self.transcript = TranscriptStore(self.session_dir)
-        self.transcript.load_existing()
-        self.meter = Meter()
-        self.trajectory = TrajectoryLogger(self.session_dir)
+    def _init_session_state(self, session_dir: Path) -> None:
+        """(Re)initialize per-session state bound to session_dir."""
+        transcript = TranscriptStore(session_dir)
+        transcript.load_existing()
+        trajectory = TrajectoryLogger(session_dir)
         catalog_block = (
             self.skill_provider.format_catalog_prompt()
             if self.skill_provider is not None and hasattr(self.skill_provider, "format_catalog_prompt")
             else ""
         )
-        self.prompt = render_system_prompt(
-            self.transcript.path,
+        prompt = render_system_prompt(
+            transcript.path,
             skill_catalog_block=catalog_block,
             active_skill_markdown=self.active_skill_markdown,
             shell_tool=self.shell_spec.tool_name,
@@ -197,7 +199,11 @@ class AgentOptHarness:
                 sorted(self.mcp_servers or {}),
                 command=mcp_bridge_command(powershell=self.shell_spec.is_powershell),
             )
-            self.prompt = f"{self.prompt.rstrip()}\n\n{hint}\n"
+            prompt = f"{prompt.rstrip()}\n\n{hint}\n"
+        self.transcript = transcript
+        self.trajectory = trajectory
+        self.prompt = prompt
+        self.meter = Meter()
         self._tool_call_seq = 0
 
     @staticmethod
@@ -222,16 +228,15 @@ class AgentOptHarness:
     def mcp_cli_enabled(self) -> bool:
         return bool(self.mcp_servers) and getattr(self.config, "mcp_mode", "cli") != "native"
 
-    def _build_mcp_shell_env(self) -> dict[str, str] | None:
+    def _build_mcp_shell_env(self, session_dir: Path) -> dict[str, str] | None:
         """Shell env for cli-mode MCP: AGENTOPT_MCP_CONFIG -> the exact config, agentopt on PATH."""
         if not self.mcp_cli_enabled:
             return None
         path = getattr(self.config, "mcp_config_path", None)
         if path is None:
             # Servers were passed programmatically; persist them so the shell bridge sees the same set.
-            path = self.session_dir / ".state" / "mcp.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"mcpServers": self.mcp_servers}, indent=2) + "\n", encoding="utf-8")
+            path = session_dir / ".state" / "mcp.json"
+            write_json_atomic(path, {"mcpServers": self.mcp_servers})
         env = os.environ.copy()
         env[MCP_CONFIG_ENV] = str(Path(path).expanduser().resolve())
         scripts_dir = str(Path(sys.executable).parent)
@@ -251,18 +256,25 @@ class AgentOptHarness:
         # Advisory lock: a second process driving the same session fails fast with SessionBusyError.
         self._lock.acquire()
         try:
+            self._shell_env = self._build_mcp_shell_env(self.session_dir)
             state_dir = copilot_state_dir(self.config.copilot_home)
             self._client = self._client_factory(state_dir)
             await self._client.start()
+            self.trajectory.record(
+                "session_start",
+                session_dir=str(self.session_dir),
+                config=self.config.to_dict(),
+            )
         except BaseException:
-            self._client = None
-            self._lock.release()
+            try:
+                if self._client is not None:
+                    with contextlib.suppress(Exception):
+                        await self._client.stop()
+            finally:
+                self._client = None
+                self._shell_env = None
+                self._lock.release()
             raise
-        self.trajectory.record(
-            "session_start",
-            session_dir=str(self.session_dir),
-            config=self.config.to_dict(),
-        )
 
     # ------------------------------------------------------------------ #
     # Interactive controls (cancel, reset, switch session, list models)
@@ -328,12 +340,19 @@ class AgentOptHarness:
         new_lock = old_lock if same else SessionLock(session_dir)
         if self._client is not None and not same:
             new_lock.acquire()  # raises SessionBusyError before anything changes
-        await self._destroy_session()
+        try:
+            env = self._build_mcp_shell_env(session_dir) if self._client is not None else None
+            await self._destroy_session()
+            self._init_session_state(session_dir)
+        except BaseException:
+            if not same:
+                new_lock.release()
+            raise
+        self._shell_env = env
         self.session_dir = session_dir
         self._lock = new_lock
         if not same:
             old_lock.release()
-        self._init_session_state()
         if self._client is not None:
             self.trajectory.record("session_start", session_dir=str(self.session_dir), config=self.config.to_dict())
 
@@ -847,6 +866,7 @@ class _TurnState:
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None
         self._abort_scheduled = False
         self.budget_reason: str | None = None
+        self._message_requested_tools = False
         self.budget_stop = False
         self.stop_event = asyncio.Event()
 
@@ -882,7 +902,9 @@ class _TurnState:
         if ev.get("agentId") or data.get("agentId"):
             return
 
-        if kind == "assistant.message_delta":
+        if kind == "assistant.turn_start":
+            self._message_requested_tools = False
+        elif kind == "assistant.message_delta":
             delta = str(data.get("deltaContent") or "")
             if delta:
                 self.harness._emit("text_delta", delta=delta)
@@ -895,6 +917,8 @@ class _TurnState:
             nano_aiu = (data.get("copilotUsage") or {}).get("totalNanoAiu")
             if self.budget_reason is None:
                 self.budget_reason = self.harness._budget_exceeded()
+            if self.budget_reason and self._message_requested_tools:
+                self.request_budget_stop()
             self.harness.trajectory.record(
                 "usage",
                 model=data.get("responseModel") or data.get("model"),
@@ -923,6 +947,7 @@ class _TurnState:
                 }
                 for c in raw_calls
             ]
+            self._message_requested_tools = bool(tool_calls)
             self._pending_assistant = (content, tool_calls)
             if not tool_calls and content:
                 self.final_text = content

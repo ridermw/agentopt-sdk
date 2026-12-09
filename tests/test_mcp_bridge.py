@@ -15,6 +15,8 @@ from typing import Any, Iterator
 import httpx
 import pytest
 
+from test_harness import FakeClient
+
 from agentopt.bash import run_bash_sync
 from agentopt.cli import main as cli_main
 from agentopt.config import RuntimeConfig, discover_mcp_config_path, load_mcp_servers
@@ -351,11 +353,11 @@ async def test_harness_shell_reaches_bridge(tmp_path: Path, config_file: Path) -
     """The cli-mode shell env points `agentopt mcp` at the exact config the harness was given."""
     servers = load_mcp_servers(config_file)
     cfg = RuntimeConfig(workdir=tmp_path, permission_mode="auto", mcp_servers=servers, mcp_config_path=config_file)
-    harness = AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: None)
-    env = harness._shell_env
-    assert env is not None and env["AGENTOPT_MCP_CONFIG"] == str(config_file.resolve())
-    if shutil.which("agentopt", path=env["PATH"]) is None:
-        pytest.skip("agentopt console script not installed in this environment")
-    res = run_bash_sync("agentopt mcp list", workdir=tmp_path, timeout_s=60, shell=harness.shell_spec, env=env)
-    assert res.exit_code == 0, res.raw_output
-    assert "mock" in res.raw_output and "web" in res.raw_output
+    async with AgentOptHarness(cfg, session_dir=tmp_path / "sess", client_factory=lambda _: FakeClient([])) as harness:
+        env = harness._shell_env
+        assert env is not None and env["AGENTOPT_MCP_CONFIG"] == str(config_file.resolve())
+        if shutil.which("agentopt", path=env["PATH"]) is None:
+            pytest.skip("agentopt console script not installed in this environment")
+        res = run_bash_sync("agentopt mcp list", workdir=tmp_path, timeout_s=60, shell=harness.shell_spec, env=env)
+        assert res.exit_code == 0, res.raw_output
+        assert "mock" in res.raw_output and "web" in res.raw_output

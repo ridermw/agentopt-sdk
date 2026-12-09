@@ -191,23 +191,30 @@ def apply_edits(
             replacement = _clean_bullet(edit.content)
             if not target or not replacement:
                 continue
-            # Skip replacements whose text already exists, so a replace never duplicates a rule.
-            if any(r.lower() == replacement.lower() for r in rules) or replacement.lower() in prefix.lower():
+            idx = next((i for i, rule in enumerate(rules) if target.lower() in rule.lower()), None)
+            if idx is not None:
+                if replacement == rules[idx]:
+                    continue
+                other_text = [prefix, suffix]
+            else:
+                in_prefix = edit.target in prefix and "---" not in edit.target
+                body, other = (prefix, suffix) if in_prefix else (suffix, prefix)
+                before, match, after = body.partition(edit.target)
+                if not match or match == edit.content:
+                    continue
+                other_text = [before, after, other]
+
+            if any(rule.lower() == replacement.lower() for i, rule in enumerate(rules) if i != idx):
                 continue
-            replaced = False
-            for idx, existing in enumerate(rules):
-                if target.lower() in existing.lower():
-                    rules[idx] = replacement
-                    replaced = True
-                    break
-            if not replaced and edit.target in prefix and "---" not in edit.target:
-                prefix = prefix.replace(edit.target, edit.content, 1)
-                replaced = True
-            elif not replaced and edit.target in suffix:
-                suffix = suffix.replace(edit.target, edit.content, 1)
-                replaced = True
-            if replaced:
-                applied.append(edit)
+            if any(replacement.lower() in text.lower() for text in other_text):
+                continue
+            if idx is not None:
+                rules[idx] = replacement
+            elif in_prefix:
+                prefix = before + edit.content + after
+            else:
+                suffix = before + edit.content + after
+            applied.append(edit)
 
     # Ensure YAML frontmatter remains untouched at top of file.
     updated = _render_skill(prefix, rules, suffix)
