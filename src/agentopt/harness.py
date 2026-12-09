@@ -29,8 +29,8 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, cast
 
 from agentopt.auth import (
-    AccountSummary, configure_session_account, session_accounts, switch_session_account, temporary_session,
-    to_model_entries,
+    AccountSummary, configure_session_account, make_copilot_client, session_accounts, switch_session_account,
+    temporary_session, to_model_entries,
 )
 from agentopt.bash import (
     ShellSpec,
@@ -177,7 +177,7 @@ class AgentOptHarness:
         self.permission_policy = permission_policy or PermissionPolicy(mode=config.permission_mode)
         self.skill_provider = skill_provider
         self.active_skill_markdown = active_skill_markdown
-        self._client_factory = client_factory or self._default_client_factory
+        self._client_factory = client_factory or make_copilot_client
 
         self._client: Any | None = None
         self._session: Any | None = None
@@ -222,16 +222,6 @@ class AgentOptHarness:
         self.prompt = prompt
         self.meter = Meter()
         self._tool_call_seq = 0
-
-    @staticmethod
-    def _default_client_factory(state_dir: Path) -> Any:
-        from copilot import CopilotClient, RuntimeConnection
-
-        state_dir.mkdir(parents=True, exist_ok=True)
-        return CopilotClient(
-            mode="empty",
-            runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
-        )
 
     @property
     def mcp_servers(self) -> dict[str, Any] | None:

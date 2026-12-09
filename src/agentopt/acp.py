@@ -29,16 +29,18 @@ def _invalid_constant(_: str) -> Any:
     raise ValueError("Non-finite numbers are not valid JSON")
 
 
-def _object(value: Any) -> dict:
-    if not isinstance(value, dict):
-        raise InvalidParams("Expected an object")
+def _expect(value: Any, kind: type, label: str) -> Any:
+    if not isinstance(value, kind):
+        raise InvalidParams(f"Expected {label}")
     return value
+
+
+def _object(value: Any) -> dict:
+    return _expect(value, dict, "an object")
 
 
 def _list(value: Any) -> list:
-    if not isinstance(value, list):
-        raise InvalidParams("Expected an array")
-    return value
+    return _expect(value, list, "an array")
 
 
 def _string(obj: dict, key: str) -> str:

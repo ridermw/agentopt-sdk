@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentopt.auth import configure_session_account
+from agentopt.auth import configure_session_account, make_copilot_client
 from agentopt.bash import resolve_shell, run_bash_sync
 from agentopt.config import copilot_state_dir, default_account
 from agentopt.tasks import EvalTask
@@ -356,18 +356,8 @@ class CopilotSdkTextCaller:
         self.copilot_home = copilot_home
         self.account = account or default_account()
         self.fetch_managed_settings = fetch_managed_settings
-        self._client_factory = client_factory or self._default_client_factory
+        self._client_factory = client_factory or make_copilot_client
         self._client: Any | None = None
-
-    @staticmethod
-    def _default_client_factory(state_dir: Path) -> Any:
-        from copilot import CopilotClient, RuntimeConnection
-
-        state_dir.mkdir(parents=True, exist_ok=True)
-        return CopilotClient(
-            mode="empty",
-            runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
-        )
 
     async def start(self) -> None:
         if self._client is None:
