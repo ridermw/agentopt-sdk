@@ -134,6 +134,7 @@ class RunResult:
     skills_read: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     budget_exceeded: str | None = None  # set when --max-turns/--max-tokens stopped the run early
+    terminal_error: str | None = None
 
 
 Observer = Callable[[str, dict[str, Any]], Any]
@@ -321,13 +322,16 @@ class AgentOptHarness:
             self._cancel_epoch += 1
         return self.kill_running_processes()
 
-    async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).") -> int:
+    async def cancel(self, note: str = "[harness] turn interrupted by the user (Ctrl+C).", *, failed: bool = False) -> int:
         """Cancel an in-flight turn: kill bash subprocesses, abort the SDK session, and repair the transcript.
 
         The SDK session is discarded afterwards so the next turn re-imports the repaired
         transcript.json and stays consistent with what is on disk. Returns the number of
         killed bash processes.
         """
+        if self._client is None:
+            # Startup did not complete: we do not own the session lock.
+            return 0
         killed = self._interrupt_shell()
         state = self._active_state
         if state is not None:
@@ -337,11 +341,11 @@ class AgentOptHarness:
             with contextlib.suppress(Exception):
                 await self._session.abort()
         await self._destroy_session()
-        self.transcript.close_dangling_tool_calls("[cancelled by user before completion]")
+        self.transcript.close_dangling_tool_calls("[turn failed before completion]" if failed else "[cancelled by user before completion]")
         if note:
             self.transcript.append_assistant(note)
         self.transcript.save(mark_good=True)
-        self.trajectory.record("user_interrupt", killed_processes=killed)
+        self.trajectory.record("turn_failed" if failed else "user_interrupt", killed_processes=killed)
         self._emit("interrupted", killed_processes=killed)
         return killed
 
@@ -433,6 +437,7 @@ class AgentOptHarness:
             )
             self._emit(
                 "tool_start",
+                call_id=call_id,
                 tool=tool_name,
                 command=command,
                 description=description,
@@ -485,6 +490,7 @@ class AgentOptHarness:
             )
             self._emit(
                 "tool_done",
+                call_id=call_id,
                 tool=tool_name,
                 description=description,
                 exit_code=execution.exit_code,
@@ -761,6 +767,7 @@ class AgentOptHarness:
         pending_prompt = user_prompt
         items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
         final_reply = ""
+        terminal_error = None
 
         while True:
             state = _TurnState(self)
@@ -805,7 +812,8 @@ class AgentOptHarness:
             if state.reload_requested:
                 reloads += 1
                 if reloads > self.config.max_reloads:
-                    errors.append(f"Exceeded max transcript reloads ({self.config.max_reloads}).")
+                    terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
+                    errors.append(terminal_error)
                     break
                 # Next loop creates a fresh SDK session importing the edited transcript.json,
                 # then sends the harness reload note as the continuation trigger.
@@ -819,6 +827,8 @@ class AgentOptHarness:
             else:
                 self.transcript.save(mark_good=True)
 
+            if state.errors:
+                terminal_error = state.errors[-1]
             if state.final_text:
                 final_reply = state.final_text
             elif res is not None and hasattr(res, "data") and getattr(res.data, "content", None):
@@ -847,6 +857,7 @@ class AgentOptHarness:
             skills_read=skills_read,
             errors=errors,
             budget_exceeded=budget_reason,
+            terminal_error=terminal_error,
         )
 
     async def _stop_for_budget(self, reason: str, errors: list[str]) -> None:
