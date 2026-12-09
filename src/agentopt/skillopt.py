@@ -333,6 +333,7 @@ async def optimize_skill(
     preferences: str = "",
     use_skill_provider: bool = False,
     copilot_home: Path | None = None,
+    profile: str | None = None,
     out_dir: Path | None = None,
     client_factory: Callable[[Path], Any] | None = None,
     workers: int = 1,
@@ -359,6 +360,8 @@ async def optimize_skill(
         base_skill += "\n"
 
     shell_kw: dict[str, Any] = {"shell": shell} if shell else {}
+    if profile:
+        shell_kw["profile"] = profile
 
     async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
         if use_skill_provider:
@@ -411,6 +414,7 @@ async def optimize_skill(
     async with CopilotSdkTextCaller(
         model=optimizer_model,
         copilot_home=copilot_home,
+        profile=profile,
         client_factory=client_factory,
     ) as optimizer_caller:
         for epoch in range(1, epochs + 1):

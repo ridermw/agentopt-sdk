@@ -148,8 +148,9 @@ class AgentOptHarness:
     @staticmethod
     def _default_client_factory(state_dir: Path) -> Any:
         from copilot import CopilotClient, RuntimeConnection
+        from agentopt.profiles import ensure_secure_dir
 
-        state_dir.mkdir(parents=True, exist_ok=True)
+        ensure_secure_dir(state_dir)
         return CopilotClient(
             mode="empty",
             runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
@@ -193,7 +194,7 @@ class AgentOptHarness:
     async def start(self) -> None:
         if self._client is not None:
             return
-        state_dir = copilot_state_dir(self.config.copilot_home)
+        state_dir = copilot_state_dir(self.config.copilot_home, profile=self.config.profile)
         self._client = self._client_factory(state_dir)
         await self._client.start()
         self.trajectory.record(
@@ -273,7 +274,7 @@ class AgentOptHarness:
 
         if self._client is not None and hasattr(self._client, "list_models"):
             return to_model_entries(await self._client.list_models())
-        return await _list_models(copilot_state_dir(self.config.copilot_home))
+        return await _list_models(copilot_state_dir(self.config.copilot_home, profile=self.config.profile))
 
     async def close(self) -> None:
         if self._session is not None:

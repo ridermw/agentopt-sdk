@@ -308,11 +308,13 @@ class CopilotSdkTextCaller:
         *,
         model: str = "auto",
         copilot_home: Path | None = None,
+        profile: str | None = None,
         fetch_managed_settings: bool = True,
         client_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.model = model
         self.copilot_home = copilot_home
+        self.profile = profile
         self.fetch_managed_settings = fetch_managed_settings
         self._client_factory = client_factory or self._default_client_factory
         self._client: Any | None = None
@@ -320,8 +322,9 @@ class CopilotSdkTextCaller:
     @staticmethod
     def _default_client_factory(state_dir: Path) -> Any:
         from copilot import CopilotClient, RuntimeConnection
+        from agentopt.profiles import ensure_secure_dir
 
-        state_dir.mkdir(parents=True, exist_ok=True)
+        ensure_secure_dir(state_dir)
         return CopilotClient(
             mode="empty",
             runtime=RuntimeConnection.for_inprocess(base_directory=str(state_dir)),
@@ -329,7 +332,7 @@ class CopilotSdkTextCaller:
 
     async def start(self) -> None:
         if self._client is None:
-            self._client = self._client_factory(copilot_state_dir(self.copilot_home))
+            self._client = self._client_factory(copilot_state_dir(self.copilot_home, profile=self.profile))
             await self._client.start()
 
     async def close(self) -> None:

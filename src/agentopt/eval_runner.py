@@ -91,6 +91,7 @@ async def _run_single_rollout(
     skill_provider: LocalSkillProvider | None,
     active_skill_markdown: str | None,
     copilot_home: Path | None,
+    profile: str | None = None,
     isolated_workdir: bool,
     base_workdir: Path | None,
     observer: Observer | None,
@@ -136,6 +137,7 @@ async def _run_single_rollout(
             bash_timeout_s=task.timeout_s or 120,
             permission_mode="auto",
             copilot_home=copilot_home,
+            profile=profile,
             mcp_servers=mcp_servers,
             mcp_mode=mcp_mode,
             mcp_config_path=mcp_config_path,
@@ -257,6 +259,7 @@ async def run_eval_suite(
     skill_provider: LocalSkillProvider | None = None,
     active_skill_markdown: str | None = None,
     copilot_home: Path | None = None,
+    profile: str | None = None,
     isolated_workdir: bool = True,
     base_workdir: Path | None = None,
     observer: Observer | None = None,
@@ -283,6 +286,7 @@ async def run_eval_suite(
         judge_caller = CopilotSdkTextCaller(
             model=judge_model or judge_spec.model or model,
             copilot_home=copilot_home,
+            profile=profile,
             client_factory=client_factory,
         )
         await judge_caller.start()
@@ -303,6 +307,7 @@ async def run_eval_suite(
                 skill_provider=skill_provider if workers == 1 else _clone_provider(skill_provider),
                 active_skill_markdown=active_skill_markdown,
                 copilot_home=copilot_home,
+                **({"profile": profile} if profile else {}),
                 isolated_workdir=isolated_workdir,
                 base_workdir=base_workdir,
                 observer=observer,

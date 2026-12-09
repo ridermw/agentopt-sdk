@@ -88,8 +88,26 @@ agentopt -p "inspect this repo and summarize the test suite"
 agentopt -c                                      # resume last session in cwd
 ```
 
-For GitHub Enterprise, use `agentopt login --host example.ghe.com` or set
-`AGENTOPT_GITHUB_HOST` to make it the default login host. Otherwise, login uses `https://github.com`.
+### Multi-Account Profiles, GitHub Enterprise (GHE), and EMU
+
+Sign into multiple GitHub.com, GitHub Enterprise Cloud (`*.ghe.com` / Enterprise Managed Users), or GitHub Enterprise Server accounts in isolated per-profile state directories (`~/.agentopt/profiles/<name>/copilot-sdk`):
+
+```bash
+# Sign in to a personal GitHub.com profile and an Enterprise / EMU profile
+agentopt login --profile personal --default
+agentopt login --profile work --host example.ghe.com
+
+# Inspect, switch, or remove saved profiles
+agentopt accounts list
+agentopt accounts use work
+agentopt accounts remove personal --purge
+
+# Target any profile per command or per shell without switching the global default
+agentopt --profile personal -p "summarize recent commits"
+AGENTOPT_PROFILE=work agentopt check
+```
+
+If an enterprise or multi-account OAuth flow returns multiple eligible accounts, `agentopt login` prompts interactively to pick which account to activate. When `--host` is omitted on `agentopt login`, host resolution follows `--host` > `AGENTOPT_GITHUB_HOST` > saved profile host > `GH_HOST` > `https://github.com`. Copilot state directory resolution follows `--copilot-home` > `--profile` > `AGENTOPT_COPILOT_HOME` > `AGENTOPT_PROFILE` > active profile in `~/.agentopt/profiles.json` > `~/.agentopt/copilot-sdk`.
 
 ### CLI Overview
 
@@ -97,9 +115,10 @@ For GitHub Enterprise, use `agentopt login --host example.ghe.com` or set
 |---|---|
 | `agentopt` | Start an interactive REPL in the current directory |
 | `agentopt -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` for structured output) |
-| `agentopt login` / `logout` | Sign in or out using the isolated Copilot SDK runtime |
-| `agentopt quota [--json] [--copilot-home PATH]` | Show remaining quota, usage, entitlement, and reset dates |
-| `agentopt models` / `check` | List available Copilot models / run a live auth, shell, and meter check |
+| `agentopt login` / `logout` | Sign in or out (supports `--profile NAME`, `--host URL`, and `--default`) |
+| `agentopt accounts [list\|use\|remove]` | List saved profiles (`--json`), switch active profile, or remove (`--purge`) |
+| `agentopt quota [--json] [--profile NAME]` | Show active profile/host plus remaining quota, usage, entitlement, and reset dates |
+| `agentopt models` / `check` | List available Copilot models / run a live auth, profile, shell, and meter check |
 | `agentopt mcp list\|tools\|call` | Call configured stdio or HTTP MCP servers from the shell (1-tool mode) |
 | `agentopt distill` | Distill local docs or source files into a `SKILL.md` under the SkillLens rubric |
 | `agentopt eval` | Execute a JSONL/JSON task suite with deterministic verifiers and/or an `EvaluatorSpec` judge |
@@ -253,8 +272,11 @@ agentopt adopt
 
 | Variable | Description |
 |---|---|
-| `AGENTOPT_HOME` | Root directory for sessions, staged proposals, and default state (default: `~/.agentopt`) |
-| `AGENTOPT_COPILOT_HOME` | Override the isolated Copilot SDK state directory (default: `$AGENTOPT_HOME/copilot-sdk`) |
+| `AGENTOPT_HOME` | Root directory for sessions, profiles, staged proposals, and default state (default: `~/.agentopt`) |
+| `AGENTOPT_PROFILE` | Named Copilot profile to use when `--profile` and `--copilot-home` are not set |
+| `AGENTOPT_GITHUB_HOST` | Default GitHub / GHE / EMU host URL when `--host` is omitted |
+| `GH_HOST` | Fallback GitHub / GHE host URL (used when `--host`, `AGENTOPT_GITHUB_HOST`, and profile host are unset) |
+| `AGENTOPT_COPILOT_HOME` | Override the isolated Copilot SDK state directory directly (beats `AGENTOPT_PROFILE`) |
 | `AGENTOPT_MODEL` | Default Copilot model ID (default: `auto`) |
 | `AGENTOPT_SHELL` | Default shell override: `auto`, `bash`, `pwsh`, or `powershell` (default: `auto`) |
 | `AGENTOPT_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.agentopt/mcp.json`) |
@@ -267,7 +289,7 @@ agentopt adopt
 uv run pytest -v
 ```
 
-All 175 unit tests run fully offline with simulated Copilot SDK clients and local loopback stdio/HTTP mock servers. GitHub Actions CI (`.github/workflows/ci.yml`) runs the full suite on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 on every push and pull request.
+All unit tests run fully offline with simulated Copilot SDK clients and local loopback stdio/HTTP mock servers. GitHub Actions CI (`.github/workflows/ci.yml`) runs the full suite on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 on every push and pull request.
 
 ---
 

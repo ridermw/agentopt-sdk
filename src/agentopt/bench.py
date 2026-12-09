@@ -256,6 +256,7 @@ async def run_transfer_bench(
     workers: int = 1,
     rollouts_k: int = 1,
     copilot_home: Path | None = None,
+    profile: str | None = None,
     client_factory: Callable[[Path], Any] | None = None,
     mcp_servers: dict[str, Any] | None = None,
     observer: Any = None,
@@ -287,6 +288,7 @@ async def run_transfer_bench(
                 rollouts_k=rollouts_k,
                 mcp_servers=mcp_servers,
                 **({"shell": shell} if shell else {}),
+                **({"profile": profile} if profile else {}),
             )
             reports[(model, variant.name)] = rep
             if on_cell is not None:

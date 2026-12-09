@@ -17,13 +17,36 @@ def agentopt_home() -> Path:
     return Path(env).expanduser() if env else Path.home() / ".agentopt"
 
 
-def copilot_state_dir(override: str | Path | None = None) -> Path:
-    """State directory for the isolated Copilot SDK runtime."""
+def copilot_state_dir(override: str | Path | None = None, profile: str | None = None) -> Path:
+    """State directory for the isolated Copilot SDK runtime.
+
+    Resolution order:
+      1) explicit override (--copilot-home)
+      2) explicit profile (--profile <name>)
+      3) AGENTOPT_COPILOT_HOME env var
+      4) AGENTOPT_PROFILE env var
+      5) active profile from ~/.agentopt/profiles.json (if set and valid)
+      6) default ~/.agentopt/copilot-sdk
+    """
     if override is not None:
         return Path(override).expanduser()
+    if profile:
+        from agentopt.profiles import profile_state_dir
+
+        return profile_state_dir(profile)
     env = os.environ.get("AGENTOPT_COPILOT_HOME")
     if env:
         return Path(env).expanduser()
+    env_profile = os.environ.get("AGENTOPT_PROFILE")
+    if env_profile:
+        from agentopt.profiles import profile_state_dir
+
+        return profile_state_dir(env_profile)
+    from agentopt.profiles import get_active_profile
+
+    active = get_active_profile()
+    if active is not None:
+        return active.state_dir
     return agentopt_home() / "copilot-sdk"
 
 
@@ -149,6 +172,7 @@ class RuntimeConfig:
     permission_mode: str = "interactive"
     reasoning_effort: str | None = None
     copilot_home: Path | None = None
+    profile: str | None = None
     max_reloads: int = 100
     fetch_managed_settings: bool = True
     mcp_servers: dict[str, Any] | None = None
@@ -168,6 +192,7 @@ class RuntimeConfig:
             "tool_output_max_chars": self.tool_output_max_chars,
             "permission_mode": self.permission_mode,
             "reasoning_effort": self.reasoning_effort,
+            "profile": self.profile,
             "fetch_managed_settings": self.fetch_managed_settings,
             "mcp_servers": sorted(self.mcp_servers) if self.mcp_servers else [],
             "mcp_mode": self.mcp_mode,
