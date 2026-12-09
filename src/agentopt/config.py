@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -11,32 +12,58 @@ from pathlib import Path
 from typing import Any
 
 
+PRIVATE_DIR_MODE = 0o700
+
+
+def ensure_private_dir(path: Path, *, create: bool = True) -> Path:
+    """Restrict *path* to the current user (0700) on POSIX, creating it first when *create* is set.
+
+    State directories hold auth tokens, transcripts, and tool output, so they should not be
+    group- or world-readable. Windows relies on per-user profile ACLs, so chmod is skipped there.
+    Failures (read-only or foreign-owned locations) are ignored rather than breaking callers.
+    """
+    with contextlib.suppress(OSError):
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt" and path.is_dir():
+            os.chmod(path, PRIVATE_DIR_MODE)
+    return path
+
+
 def agentopt_home() -> Path:
-    """Root state directory (AGENTOPT_HOME or ~/.agentopt)."""
+    """Root state directory (AGENTOPT_HOME or ~/.agentopt); tightened to 0700 on POSIX when it exists."""
     env = os.environ.get("AGENTOPT_HOME")
-    return Path(env).expanduser() if env else Path.home() / ".agentopt"
+    return ensure_private_dir(Path(env).expanduser() if env else Path.home() / ".agentopt", create=False)
+
+
+def _private_home_child(name: str) -> Path:
+    home = agentopt_home()
+    if not home.exists():
+        ensure_private_dir(home)
+    return ensure_private_dir(home / name)
 
 
 def copilot_state_dir(override: str | Path | None = None) -> Path:
-    """State directory for the isolated Copilot SDK runtime."""
+    """State directory for the isolated Copilot SDK runtime (created private, 0700 on POSIX)."""
     if override is not None:
-        return Path(override).expanduser()
+        return ensure_private_dir(Path(override).expanduser())
     env = os.environ.get("AGENTOPT_COPILOT_HOME")
     if env:
-        return Path(env).expanduser()
-    return agentopt_home() / "copilot-sdk"
+        return ensure_private_dir(Path(env).expanduser())
+    return _private_home_child("copilot-sdk")
 
 
 def sessions_root() -> Path:
-    return agentopt_home() / "sessions"
+    """Directory holding every session (created private, 0700 on POSIX)."""
+    return _private_home_child("sessions")
 
 
 def make_session_dir(cwd: Path, session_id: str | None = None) -> Path:
-    """Create and initialize a new session directory under ~/.agentopt/sessions/."""
+    """Create and initialize a new private session directory under ~/.agentopt/sessions/."""
     sid = session_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
-    root = sessions_root() / sid
-    (root / "log" / "outputs").mkdir(parents=True, exist_ok=True)
-    (root / ".state").mkdir(parents=True, exist_ok=True)
+    root = ensure_private_dir(sessions_root() / sid)
+    for sub in (root / "log", root / "log" / "outputs", root / ".state"):
+        ensure_private_dir(sub)
     meta = {
         "id": sid,
         "cwd": str(cwd.resolve()),
@@ -159,6 +186,10 @@ class RuntimeConfig:
     enable_view_media: bool = False  # opt-in second tool: native image viewer (view_media)
     # Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere) | bash | pwsh | powershell.
     shell: str = field(default_factory=lambda: os.environ.get("AGENTOPT_SHELL") or "auto")
+    # Optional per-prompt budgets for headless workers: stop cleanly once this many model turns
+    # (LLM calls) or input+output tokens have been used. None means unlimited.
+    max_turns: int | None = None
+    max_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -173,6 +204,8 @@ class RuntimeConfig:
             "mcp_mode": self.mcp_mode,
             "enable_view_media": self.enable_view_media,
             "shell": self.shell,
+            "max_turns": self.max_turns,
+            "max_tokens": self.max_tokens,
         }
 
 

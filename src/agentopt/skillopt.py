@@ -53,11 +53,15 @@ class SkillEdit:
         op = str(data.get("op") or "").strip().lower()
         if op not in ("add", "replace", "delete"):
             raise ValueError(f"Unsupported skill edit op: {op!r}")
+        content = _strict_text(data, "content", required=op in ("add", "replace"))
+        target = _strict_text(data, "target", required=op == "replace")
+        if op == "delete" and not (target or content):
+            raise ValueError("Skill edit op 'delete' needs a non-empty string 'target' (or 'content').")
         return cls(
             op=op,
-            content=str(data.get("content") or "").strip(),
-            target=str(data.get("target") or "").strip(),
-            rationale=str(data.get("rationale") or "").strip(),
+            content=content,
+            target=target,
+            rationale=_strict_text(data, "rationale", required=False),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,6 +71,21 @@ class SkillEdit:
             "target": self.target,
             "rationale": self.rationale,
         }
+
+
+def _strict_text(data: dict[str, Any], key: str, *, required: bool) -> str:
+    """Return data[key] as stripped text; reject non-string values instead of stringifying them."""
+    value = data.get(key)
+    if value is None:
+        if required:
+            raise ValueError(f"Skill edit field {key!r} is required and must be a string.")
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Skill edit field {key!r} must be a string, got {type(value).__name__}.")
+    text = value.strip()
+    if required and not text:
+        raise ValueError(f"Skill edit field {key!r} must be a non-empty string.")
+    return text
 
 
 @dataclass
@@ -171,6 +190,9 @@ def apply_edits(
             target = _clean_bullet(edit.target)
             replacement = _clean_bullet(edit.content)
             if not target or not replacement:
+                continue
+            # Skip replacements whose text already exists, so a replace never duplicates a rule.
+            if any(r.lower() == replacement.lower() for r in rules) or replacement.lower() in prefix.lower():
                 continue
             replaced = False
             for idx, existing in enumerate(rules):
@@ -317,6 +339,44 @@ def _build_reflection_prompt(
     )
 
 
+OPTIMIZER_SYSTEM = "You are a disciplined text-space skill optimizer. Output only valid JSON."
+DEFAULT_PARSE_RETRIES = 2
+
+
+def parse_edit_proposal(raw: str) -> list[SkillEdit]:
+    """Parse an optimizer reply into SkillEdits; raises ValueError on malformed JSON or edits."""
+    parsed = extract_json_object(raw)
+    raw_edits = parsed.get("edits")
+    if raw_edits is None:
+        return []
+    if not isinstance(raw_edits, list):
+        raise ValueError("'edits' must be a JSON array.")
+    edits: list[SkillEdit] = []
+    for entry in raw_edits:
+        if not isinstance(entry, dict):
+            raise ValueError(f"each edit must be a JSON object, got {type(entry).__name__}.")
+        edits.append(SkillEdit.from_dict(entry))
+    return edits
+
+
+async def _propose_edits(caller: Any, prompt: str, *, retries: int = DEFAULT_PARSE_RETRIES) -> list[SkillEdit]:
+    """Ask the optimizer for edits, re-asking up to *retries* times when the reply is malformed."""
+    current = prompt
+    for attempt in range(retries + 1):
+        raw = await caller.complete(OPTIMIZER_SYSTEM, current)
+        try:
+            return parse_edit_proposal(raw)
+        except ValueError as exc:
+            if attempt >= retries:
+                raise
+            current = (
+                f"{prompt}\n\nYour previous reply could not be parsed ({exc}). "
+                'Reply with ONLY one JSON object of the form {"edits": [...]}, where every '
+                "op/content/target/rationale value is a string."
+            )
+    raise AssertionError("unreachable")
+
+
 async def optimize_skill(
     tasks: list[EvalTask],
     *,
@@ -339,6 +399,7 @@ async def optimize_skill(
     rollouts_k: int = 1,
     mcp_servers: dict[str, Any] | None = None,
     shell: str | None = None,
+    parse_retries: int = DEFAULT_PARSE_RETRIES,
 ) -> OptimizationResult:
     """Run the closed-loop SkillOpt optimization over train/dev/(optional test) splits."""
     train_tasks = [t for t in tasks if t.split == "train"]
@@ -442,14 +503,8 @@ async def optimize_skill(
                 preferences=preferences,
                 slow_update=is_slow,
             )
-            raw = await optimizer_caller.complete(
-                "You are a disciplined text-space skill optimizer. Output only valid JSON.",
-                reflect_prompt,
-            )
             try:
-                parsed = extract_json_object(raw)
-                raw_edits = parsed.get("edits") if isinstance(parsed.get("edits"), list) else []
-                proposed = [SkillEdit.from_dict(e) for e in raw_edits]
+                proposed = await _propose_edits(optimizer_caller, reflect_prompt, retries=parse_retries)
             except Exception as exc:
                 stalled += 1
                 history.append(

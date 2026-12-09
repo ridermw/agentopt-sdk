@@ -10,7 +10,7 @@ import shellcompat as sh
 
 from agentopt.eval_runner import run_eval_suite, write_suite_report
 from agentopt.skills import LocalSkillProvider, SkillEntry
-from agentopt.tasks import EvalTask, load_task_suite
+from agentopt.tasks import load_task_suite
 
 
 class _SuiteFakeSession:

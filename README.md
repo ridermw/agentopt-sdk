@@ -96,7 +96,7 @@ For GitHub Enterprise, use `agentopt login --host example.ghe.com` or set
 | Command | Purpose |
 |---|---|
 | `agentopt` | Start an interactive REPL in the current directory |
-| `agentopt -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` for structured output) |
+| `agentopt -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` or `--stream-json` for structured output) |
 | `agentopt login` / `logout` | Sign in or out using the isolated Copilot SDK runtime |
 | `agentopt quota [--json] [--copilot-home PATH]` | Show remaining quota, usage, entitlement, and reset dates |
 | `agentopt models` / `check` | List available Copilot models / run a live auth, shell, and meter check |
@@ -124,7 +124,7 @@ By default, every session sends the model:
 3. **Hybrid SDK loop + model-editable `transcript.json` (`src/agentopt/harness.py`, `src/agentopt/transcript.py`):**
    - Normal turns stay inside a single continuous Copilot SDK session for high prompt-cache hit rates.
    - When the model edits `transcript.json` on disk (to prune stale output or attach an inline image), the harness adopts the edit into a fresh SDK session via `session.rpc.history.import_conversation` and rolls back to `.state/transcript.last_good.json` if validation fails.
-4. **Per-turn meter (`src/agentopt/meter.py`):** appends turn count, context size, cumulative input/output/cached tokens, and elapsed time after each tool call.
+4. **Per-turn meter (`src/agentopt/meter.py`):** appends turn count, context size, cumulative input/output/cached tokens, elapsed time, and transcript size (for example `transcript 6 items (4.2 KB)`) after each tool call, so long sessions can see when to prune `transcript.json`.
 5. **Structured trajectories (`src/agentopt/trajectory.py`):** writes `log/journal.jsonl` per session under `$AGENTOPT_HOME/sessions/`.
 
 ### Windows and PowerShell
@@ -137,6 +137,23 @@ By default, every session sends the model:
 ### Optional Image Viewer (`--view-media`)
 
 Default sessions expose only one tool (`bash` or `powershell`). Pass `--view-media` on `agentopt` or `agentopt eval` to add a compact `view_media(path, description?)` tool that validates PNG, JPEG, GIF, and WebP magic bytes (up to 4 MiB) and returns a native Copilot SDK `ToolBinaryResult`.
+
+### Headless Workers (`--max-turns`, `--max-tokens`, `--stream-json`)
+
+`agentopt -p` is designed to run as a scripted worker without adding any model-facing tools:
+
+```bash
+# Cap a run at 20 model turns or 200k tokens, whichever comes first (also accepted by `agentopt eval`)
+agentopt -p "Fix the failing test" --max-turns 20 --max-tokens 200000 --json
+
+# Stream newline-delimited JSON events as they happen
+agentopt -p "Summarize the repo" --stream-json
+```
+
+- `--max-turns N` / `--max-tokens N` are per-prompt budgets. When one is reached the harness aborts the SDK session, answers any pending tool call with a "not run" result, records a `budget_exceeded` entry in `errors` and `log/journal.jsonl`, and returns cleanly.
+- `--json` prints one object with `ok`, `reply`, `meter`, `session_dir`, `errors`, and `budget_exceeded`. If the run fails or is interrupted, it still prints valid JSON (`{"ok": false, "error": ..., "session_dir": ...}`) and exits non-zero.
+- `--stream-json` emits one JSON object per line with a `type` of `text_delta`, `tool_start`, `tool_done`, `meter`, `transcript_edit`, or `error`, and always ends with a `result` event carrying `ok`, `reply`, `meter`, `session_dir`, and `errors`.
+- Each session holds an advisory lock (`.state/session.lock`), so a second process that resumes the same session fails fast instead of corrupting it. State directories are created with `0700` permissions on POSIX, and model output is stripped of terminal escape sequences (except colors) before it is printed.
 
 ---
 
@@ -265,9 +282,10 @@ agentopt adopt
 
 ```bash
 uv run pytest -v
+uv run ruff check src tests
 ```
 
-All 175 unit tests run fully offline with simulated Copilot SDK clients and local loopback stdio/HTTP mock servers. GitHub Actions CI (`.github/workflows/ci.yml`) runs the full suite on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 on every push and pull request.
+All unit tests run fully offline with simulated Copilot SDK clients and local loopback stdio/HTTP mock servers. GitHub Actions CI (`.github/workflows/ci.yml`) runs the full suite on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 on every push and pull request.
 
 ---
 

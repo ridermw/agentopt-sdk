@@ -24,6 +24,8 @@ class Meter:
     transcript_edits: int = 0
     premium_cost: float = 0.0
     total_nano_aiu: float = 0.0
+    transcript_items: int | None = None  # None until the harness reports transcript.json stats
+    transcript_bytes: int = 0
 
     def record_usage(self, data: dict[str, Any]) -> None:
         """Update counters from a Copilot SDK assistant.usage event payload."""
@@ -47,6 +49,15 @@ class Meter:
             self.max_prompt_tokens = max_prompt
         if model:
             self.last_model = model
+
+    def update_transcript_stats(self, items: int, size_bytes: int) -> None:
+        """Record transcript.json size so the meter shows when it is worth pruning."""
+        self.transcript_items = max(0, int(items))
+        self.transcript_bytes = max(0, int(size_bytes))
+
+    @property
+    def transcript_kb(self) -> float:
+        return round(self.transcript_bytes / 1024, 1)
 
     @property
     def elapsed_s(self) -> float:
@@ -72,6 +83,8 @@ class Meter:
             f"total in={self.input_tokens:,} (cached {self.cache_hit_pct:.0f}%) out={self.output_tokens:,}",
             f"elapsed {self.elapsed_s:.1f}s",
         ]
+        if self.transcript_items is not None:
+            parts.append(f"transcript {self.transcript_items} items ({self.transcript_kb:.1f} KB)")
         if self.last_model:
             parts.append(f"model {self.last_model}")
         if self.premium_cost > 0:
@@ -94,4 +107,6 @@ class Meter:
             "elapsed_s": self.elapsed_s,
             "last_model": self.last_model,
             "transcript_edits": self.transcript_edits,
+            "transcript_items": self.transcript_items,
+            "transcript_kb": self.transcript_kb,
         }
