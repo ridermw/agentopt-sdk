@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentopt-sdk"
-version = "0.1.0"
+dynamic = ["version"]
 description = "A minimal Freehand-style agent harness and AgentOpt runtime built natively on the GitHub Copilot SDK."
 readme = "README.md"
 license = "MIT"
@@ -25,6 +25,9 @@ dev = [
 
 [project.scripts]
 agentopt = "agentopt.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "agentopt.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
