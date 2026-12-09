@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from agentopt.skillopt import SkillEdit, apply_edits, optimize_skill
 from agentopt.tasks import EvalTask
 
@@ -181,3 +183,20 @@ async def test_optimize_skill_rejects_bad_edit_buffers_it_and_accepts_good_edit(
     assert res.test_report is not None and res.test_report.mean_hard == 1.0
     assert (out_dir / "best_skill.md").exists()
     assert (out_dir / "history.json").exists()
+
+
+@pytest.mark.parametrize("error", [TimeoutError("SDK timed out"), ValueError("SDK config error")])
+async def test_optimizer_sdk_errors_propagate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    from unittest.mock import AsyncMock
+
+    from agentopt.skillopt import CopilotSdkTextCaller
+
+    complete = AsyncMock(side_effect=error)
+    monkeypatch.setattr(CopilotSdkTextCaller, "complete", complete)
+    client = _SimulatedOptClient()
+    out = tmp_path / "out"
+    task = EvalTask(id="train", split="train", prompt="Compute 6*7", verifier={"type": "contains", "required": ["<answer>42</answer>"]})
+    with pytest.raises(type(error), match=str(error)):
+        await optimize_skill([task], client_factory=lambda _: client, out_dir=out)
+    complete.assert_awaited_once()
+    assert not (out / "best_skill.md").exists()

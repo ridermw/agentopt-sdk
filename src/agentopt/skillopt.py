@@ -366,6 +366,10 @@ def parse_edit_proposal(raw: str) -> list[SkillEdit]:
     return edits
 
 
+class _InvalidEditProposal(ValueError):
+    """The optimizer returned a reply that failed parsing after all retries."""
+
+
 async def _propose_edits(caller: Any, prompt: str, *, retries: int = DEFAULT_PARSE_RETRIES) -> list[SkillEdit]:
     """Ask the optimizer for edits, re-asking up to *retries* times when the reply is malformed."""
     current = prompt
@@ -375,7 +379,7 @@ async def _propose_edits(caller: Any, prompt: str, *, retries: int = DEFAULT_PAR
             return parse_edit_proposal(raw)
         except ValueError as exc:
             if attempt >= retries:
-                raise
+                raise _InvalidEditProposal(str(exc)) from exc
             current = (
                 f"{prompt}\n\nYour previous reply could not be parsed ({exc}). "
                 'Reply with ONLY one JSON object of the form {"edits": [...]}, where every '
@@ -512,7 +516,7 @@ async def optimize_skill(
             )
             try:
                 proposed = await _propose_edits(optimizer_caller, reflect_prompt, retries=parse_retries)
-            except Exception as exc:
+            except _InvalidEditProposal as exc:
                 stalled += 1
                 history.append(
                     EpochRecord(
