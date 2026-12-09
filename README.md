@@ -157,6 +157,20 @@ agentopt -p "Summarize the repo" --stream-json
 
 ---
 
+## Editor & Orchestrator Integration (`agentopt acp`)
+
+`agentopt acp` serves Agent Client Protocol v1 over stdio. For example, add this custom agent to your Zed settings with `agentopt` on the editor's PATH:
+
+```json
+{
+  "agent_servers": {
+    "AgentOpt": { "type": "custom", "command": "agentopt", "args": ["acp"] }
+  }
+}
+```
+
+Clients can create or load sessions, stream replies and tool progress, and cancel a turn. ACP is an outer transport: the model still gets exactly one shell tool. Client-supplied MCP servers stay behind `agentopt mcp`, and `--skills` and `--skill-file` supply prompt text rather than tools. Use trusted clients and workspaces: shell commands run with automatic permission approval.
+
 ## Interactive REPL
 
 Run `agentopt` with no arguments to start an interactive session in the current directory. Press **Ctrl+C** mid-turn to abort the active SDK turn, kill any running shell process tree, and return to the `>` prompt; press **Ctrl+D** or `/exit` to quit.

@@ -183,6 +183,14 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_shell_arg(parser)
     sub = parser.add_subparsers(dest="subcommand")
 
+    p_acp = sub.add_parser("acp", help="Serve Agent Client Protocol v1 over stdio.")
+    p_acp.add_argument("--model", default=argparse.SUPPRESS, help="Copilot model ID.")
+    _add_shell_arg(p_acp, default=argparse.SUPPRESS)
+    p_acp.add_argument("--skills", action="append", type=Path, default=argparse.SUPPRESS,
+                       help="Include local skills as prompt text (repeatable).")
+    p_acp.add_argument("--skill-file", type=Path, default=argparse.SUPPRESS, help="Pin a skill into the prompt.")
+    p_acp.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Copilot SDK state directory.")
+
     p_login = sub.add_parser("login", help="Sign in to GitHub Copilot using device-code OAuth.")
     p_login.add_argument("--allow-plaintext", action="store_true", help="Consent in advance to storing the sign-in file.")
     p_login.add_argument("--host", help="GitHub host (default: AGENTOPT_GITHUB_HOST or https://github.com).")
@@ -879,6 +887,21 @@ def _wants_json(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "as_json", False) or getattr(args, "stream_json", False))
 
 
+async def _cmd_acp(args: argparse.Namespace) -> int:
+    from agentopt.acp import AcpServer, serve_stdio
+
+    cfg = RuntimeConfig(copilot_home=args.copilot_home)
+    cfg.model = args.model or cfg.model
+    cfg.shell = args.shell or cfg.shell
+    provider, pinned = _load_skills_from_args(args)
+    # Inline skills rather than exposing the SDK's additional skill tool.
+    markdown = [entry.markdown for entry in provider.skills.values()] if provider else []
+    if pinned:
+        markdown.append(pinned)
+    await serve_stdio(AcpServer(cfg, active_skill_markdown="\n\n".join(markdown)))
+    return 0
+
+
 async def _cmd_headless(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     session_dir = _select_session(args, cwd)
@@ -950,7 +973,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     headless_json = args.subcommand is None and args.prompt is not None and _wants_json(args)
     try:
-        if args.subcommand == "login":
+        if args.subcommand == "acp":
+            code = asyncio.run(_cmd_acp(args))
+        elif args.subcommand == "login":
             code = asyncio.run(_cmd_login(args))
         elif args.subcommand == "logout":
             code = asyncio.run(_cmd_logout(args))

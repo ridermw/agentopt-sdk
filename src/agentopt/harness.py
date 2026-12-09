@@ -433,6 +433,7 @@ class AgentOptHarness:
             )
             self._emit(
                 "tool_start",
+                call_id=call_id,
                 tool=tool_name,
                 command=command,
                 description=description,
@@ -485,6 +486,7 @@ class AgentOptHarness:
             )
             self._emit(
                 "tool_done",
+                call_id=call_id,
                 tool=tool_name,
                 description=description,
                 exit_code=execution.exit_code,
