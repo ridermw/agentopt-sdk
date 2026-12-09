@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,16 +99,43 @@ def write_run_meta(meta_path: Path, meta: dict[str, Any]) -> Path:
     return meta_path
 
 
+@contextlib.contextmanager
+def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process blocking advisory lock protecting shared append-only CSV writes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def append_cost_row(csv_path: Path, row: dict[str, Any]) -> Path:
     """Append one summary cost row to *csv_path*, writing the header on creation."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = (not csv_path.exists()) or csv_path.stat().st_size == 0
-    with csv_path.open("a", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(COST_COLUMNS), extrasaction="ignore")
-        if write_header:
-            writer.writeheader()
-        normalized = {col: row.get(col, "") for col in COST_COLUMNS}
-        if not normalized["timestamp_utc"]:
-            normalized["timestamp_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        writer.writerow(normalized)
+    lock_path = csv_path.with_suffix(csv_path.suffix + ".lock")
+    with _exclusive_file_lock(lock_path):
+        write_header = (not csv_path.exists()) or csv_path.stat().st_size == 0
+        with csv_path.open("a", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(COST_COLUMNS), extrasaction="ignore")
+            if write_header:
+                writer.writeheader()
+            normalized = {col: row.get(col, "") for col in COST_COLUMNS}
+            if not normalized["timestamp_utc"]:
+                normalized["timestamp_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            writer.writerow(normalized)
     return csv_path

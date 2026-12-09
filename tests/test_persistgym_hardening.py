@@ -248,30 +248,57 @@ async def test_cli_eval_and_bench_record_distinct_config_hashes(monkeypatch, tmp
     assert base_meta["config_hash"] != skill_meta["config_hash"]
 
     base_cell = BenchCell(model="m1", skill=BASELINE, mean_hard=1.0, mean_soft=1.0, passed=1, total=1)
-    bench_res = BenchResult(
-        models=["m1"], skills=[], cells=[base_cell],
-        target_evolvability={"m1": {"mean_delta_hard": 0.0, "mean_delta_soft": 0.0}},
-        skill_efficacy={},
-    )
+    file_cell = BenchCell(model="m1", skill="demo", mean_hard=1.0, mean_soft=1.0, passed=1, total=1)
+    dir_cell = BenchCell(model="m1", skill="pack", mean_hard=1.0, mean_soft=1.0, passed=1, total=1)
+
+    skill_pack = tmp_path / "pack"
+    (skill_pack / "helper").mkdir(parents=True)
+    (skill_pack / "helper" / "SKILL.md").write_text("---\nname: helper\ndescription: h\n---\nhelp\n", encoding="utf-8")
 
     async def fake_bench(tasks, models, variants, **kwargs):
-        return bench_res
+        cells = [base_cell]
+        if any(v.name == "demo" for v in variants):
+            cells.append(file_cell)
+        if any(v.name == "pack" for v in variants):
+            cells.append(dir_cell)
+        skill_names = [v.name for v in variants]
+        return BenchResult(
+            models=["m1"],
+            skills=skill_names,
+            cells=cells,
+            target_evolvability={"m1": {"mean_delta_hard": 0.0, "mean_delta_soft": 0.0}},
+            skill_efficacy={s: {"mean_delta_hard": 0.0, "mean_delta_soft": 0.0} for s in skill_names},
+        )
 
     monkeypatch.setattr(bench_mod, "run_transfer_bench", fake_bench)
-    bench_out = tmp_path / "bench_cli.json"
+    bench_base = tmp_path / "bench_base.json"
+    bench_with_variants = tmp_path / "bench_variants.json"
     assert await cli._cmd_bench(
-        parser.parse_args(["bench", "--suite", str(suite), "--models", "m1", "--out", str(bench_out)])
+        parser.parse_args(["bench", "--suite", str(suite), "--models", "m1", "--out", str(bench_base)])
     ) == 0
-    bench_meta = json.loads(bench_out.with_suffix(".meta.json").read_text(encoding="utf-8"))
-    assert bench_meta["config_hash"] is not None
+    assert await cli._cmd_bench(
+        parser.parse_args([
+            "bench", "--suite", str(suite), "--models", "m1",
+            "--skill-file", str(skill), "--skills", str(skill_pack),
+            "--out", str(bench_with_variants),
+        ])
+    ) == 0
+    bench_base_meta = json.loads(bench_base.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    bench_var_meta = json.loads(bench_with_variants.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert bench_base_meta["config_hash"] and bench_var_meta["config_hash"]
+    assert bench_base_meta["config_hash"] != bench_var_meta["config_hash"]
 
 
 def test_collect_run_metadata_outside_git_and_append_cost_row_defaults(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
     meta = collect_run_metadata("custom", workdir=tmp_path)
     assert meta["kind"] == "custom"
     assert meta["git_commit"] is None
     csv_path = tmp_path / "sub" / "costs.csv"
-    append_cost_row(csv_path, {"kind": "custom", "label": "x"})
-    rows = list(csv.DictReader(csv_path.open(encoding="utf-8", newline="")))
-    assert len(rows) == 1
-    assert rows[0]["timestamp_utc"].endswith("Z")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda i: append_cost_row(csv_path, {"kind": "custom", "label": f"r{i}"}), range(8)))
+    with csv_path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 8
+    assert all(r["timestamp_utc"].endswith("Z") and r["kind"] == "custom" for r in rows)

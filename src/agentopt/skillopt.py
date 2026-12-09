@@ -456,7 +456,14 @@ async def optimize_skill(
         base_skill += "\n"
 
     shell_kw: dict[str, Any] = {"shell": shell} if shell else {}
-    executed_reports: list[SuiteReport] = []
+    eval_totals: dict[str, Any] = {
+        "phases": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "premium_cost": 0.0,
+        "nano_aiu": 0.0,
+    }
 
     async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
         if use_skill_provider:
@@ -499,7 +506,12 @@ async def optimize_skill(
                 mcp_servers=mcp_servers,
                 **shell_kw,
             )
-        executed_reports.append(rep)
+        eval_totals["phases"] += 1
+        eval_totals["input_tokens"] += rep.total_input_tokens
+        eval_totals["output_tokens"] += rep.total_output_tokens
+        eval_totals["cache_read_tokens"] += rep.cache_read_tokens
+        eval_totals["premium_cost"] += rep.total_premium_cost
+        eval_totals["nano_aiu"] += rep.total_nano_aiu
         return rep
 
     best_skill = base_skill
@@ -660,7 +672,7 @@ async def optimize_skill(
         }
         meta = collect_run_metadata(
             "optimize",
-            executed_eval_phases=len(executed_reports),
+            executed_eval_phases=eval_totals["phases"],
             config_hash=config_digest(opt_config),
             **opt_config,
         )
@@ -676,11 +688,11 @@ async def optimize_skill(
                 "total": best_dev.total,
                 "mean_hard": best_dev.mean_hard,
                 "mean_soft": best_dev.mean_soft,
-                "input_tokens": sum(r.total_input_tokens for r in executed_reports),
-                "output_tokens": sum(r.total_output_tokens for r in executed_reports),
-                "cache_read_tokens": sum(r.cache_read_tokens for r in executed_reports),
-                "premium_cost": round(sum(r.total_premium_cost for r in executed_reports), 6),
-                "nano_aiu": round(sum(r.total_nano_aiu for r in executed_reports), 2),
+                "input_tokens": eval_totals["input_tokens"],
+                "output_tokens": eval_totals["output_tokens"],
+                "cache_read_tokens": eval_totals["cache_read_tokens"],
+                "premium_cost": round(eval_totals["premium_cost"], 6),
+                "nano_aiu": round(eval_totals["nano_aiu"], 2),
             },
         )
 

@@ -920,6 +920,18 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         out.print(f"[red]negative transfer:[/red] {c.skill} on {c.model} ({c.delta_hard:+.3f} hard)")
     from agentopt.provenance import config_digest
 
+    def _variant_fingerprint(v: Any) -> dict[str, Any]:
+        prov = v.provider()
+        return {
+            "name": v.name,
+            "markdown_digest": config_digest(v.markdown) if v.markdown is not None else None,
+            "provider_skills": (
+                {n: config_digest(e.markdown) for n, e in sorted(prov.skills.items())}
+                if prov is not None
+                else {}
+            ),
+        }
+
     write_bench_result(
         result,
         args.out,
@@ -928,18 +940,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
             "suite_digest": config_digest([t.to_dict() for t in tasks]),
             "split": args.split,
             "models": models,
-            "variants": [
-                {
-                    "name": v.name,
-                    "active_skill_digest": config_digest(v.active_skill_markdown) if v.active_skill_markdown else None,
-                    "provider_skills": (
-                        {n: config_digest(e.markdown) for n, e in sorted(v.skill_provider.skills.items())}
-                        if v.skill_provider is not None
-                        else {}
-                    ),
-                }
-                for v in variants
-            ],
+            "variants": [_variant_fingerprint(v) for v in variants],
             "judge_digest": config_digest(judge_spec.to_dict()) if judge_spec is not None else None,
             "rollouts_k": args.rollouts_k,
             "shell": _shell_from_args(args),
