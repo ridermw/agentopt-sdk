@@ -6,7 +6,7 @@ import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -46,11 +46,7 @@ async def test_live_switch(harness):
         session = harness._session
         session.set_model = AsyncMock()
         assert await harness.set_model("model-b")
-        assert await harness.set_model(reasoning_effort=None)
-        assert session.set_model.await_args_list == [
-            call("model-b", reasoning_effort="low"), call("model-b", reasoning_effort=None),
-        ]
-        assert harness.config.model == "model-b" and harness.config.reasoning_effort is None
+        session.set_model.assert_awaited_once_with("model-b", reasoning_effort="low")
         assert harness._session is session and not session.disconnected
 
 
@@ -80,11 +76,15 @@ async def test_repl_reports_live_or_deferred(harness):
         session.set_model = AsyncMock()
         await handle_repl_command(harness, "model", "model-b", out=out)
         await handle_repl_command(harness, "effort", "off", out=out)
-        assert buf.getvalue().count("live in-session") == 2
-        assert session.set_model.await_args_list == [
-            call("model-b", reasoning_effort="high"), call("model-b", reasoning_effort=None),
-        ]
-        assert harness._session is session
+        assert buf.getvalue().count("live in-session") == 1
+        assert "Reasoning effort set to off (applies on next turn; conversation kept)" in buf.getvalue()
+        session.set_model.assert_awaited_once_with("model-b", reasoning_effort="high")
+        assert harness.config.reasoning_effort is None
+        assert session.disconnected and harness._session is None
+        await harness.run("continue")
+        assert harness._session.params["model"] == "model-b"
+        assert "inference" not in harness._session.params
+        assert harness._session.rpc.history.imported
 
 
 @pytest.mark.parametrize("supports_schema", [True, False])

@@ -367,6 +367,10 @@ class AgentOptHarness:
             self.config.reasoning_effort = cast(str | None, reasoning_effort)
         if self._session is None:
             return False
+        if reasoning_effort is None:
+            # The switch RPC omits null effort and would retain the previous override.
+            await self.reset_sdk_session()
+            return False
         try:
             await self._session.set_model(self.config.model, reasoning_effort=self.config.reasoning_effort)
         except Exception:
