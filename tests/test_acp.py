@@ -351,3 +351,12 @@ async def test_slow_cancel_does_not_block_other_sessions(peer, tmp_path, monkeyp
     assert (await peer.update(sid))["status"] == "failed"
     assert (await peer.response(req))["result"]["stopReason"] == "cancelled"
     assert (await peer.response(cancel))["result"] == {}
+
+
+@pytest.mark.parametrize(("budget", "reason"), [("max_tokens", "max_tokens"), ("max_turns", "max_turn_requests")])
+async def test_budget_stop_reason(peer, tmp_path, budget, reason):
+    setattr(peer.server.config, budget, 1)
+    peer.clients.append(FakeClient([[{"command": sh.echo("should not run")}]]))
+    sid = await peer.new(tmp_path)
+    req = peer.send("session/prompt", sessionId=sid, prompt=[{"type": "text", "text": "go"}])
+    assert (await peer.response(req))["result"] == {"stopReason": reason}

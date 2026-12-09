@@ -200,6 +200,8 @@ class AcpServer:
                 if result.terminal_error:
                     raise RuntimeError(result.terminal_error)
                 reason = "end_turn"
+                if result.budget_exceeded:
+                    reason = "max_tokens" if result.budget_exceeded.startswith("max_tokens=") else "max_turn_requests"
             except asyncio.CancelledError:
                 await harness.cancel(note="[harness] Turn cancelled by client.")
                 reason = "cancelled"
