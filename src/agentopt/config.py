@@ -232,6 +232,10 @@ def resolve_session_dir(session_id: str) -> Path:
     raise FileNotFoundError(f"Session not found: {session_id}")
 
 
+def default_account() -> str | None:
+    return os.environ.get("AGENTOPT_ACCOUNT") or None
+
+
 @dataclass
 class RuntimeConfig:
     """Settings for a Freehand-on-Copilot-SDK run."""
@@ -258,10 +262,12 @@ class RuntimeConfig:
     # (LLM calls) or input+output tokens have been used. None means unlimited.
     max_turns: int | None = None
     max_tokens: int | None = None
+    account: str | None = field(default_factory=default_account)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
+            "account": self.account,
             "workdir": str(self.workdir.resolve()),
             "bash_timeout_s": self.bash_timeout_s,
             "tool_output_max_chars": self.tool_output_max_chars,

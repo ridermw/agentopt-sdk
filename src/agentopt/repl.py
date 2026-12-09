@@ -23,7 +23,7 @@ from agentopt.terminal import sanitize_terminal_text
 
 
 REPL_HELP = (
-    "Commands: /model [id], /effort <low|medium|high|off>, /skills, /sessions, /clear, "
+    "Commands: /account [selector], /model [id], /effort <low|medium|high|off>, /skills, /sessions, /clear, "
     "/status, /transcript, /help, /exit"
 )
 EFFORT_CHOICES = ("low", "medium", "high", "off")
@@ -173,6 +173,31 @@ async def run_turn_interruptible(
                 signal.signal(signal.SIGINT, previous_handler)
 
 
+async def _repl_account(harness: AgentOptHarness, selector: str, prompt_session: Any, out: Console) -> None:
+    try:
+        if not selector:
+            rows = await harness.list_accounts()
+            if not rows:
+                out.print("No accounts known to the Copilot SDK.")
+                return
+            for i, row in enumerate(rows, 1):
+                out.print(sanitize_terminal_text(f"{'*' if row.active else ' '} {i}. {row.account_id}  {row.host}  {row.login}"), markup=False)
+            if prompt_session is None:
+                return
+            answer = await asyncio.to_thread(prompt_session.prompt, "Pick an account (number, Enter to cancel): ")
+            if not answer.strip():
+                return
+            if not answer.strip().isdecimal() or not 1 <= int(answer) <= len(rows):
+                raise ValueError(f"Pick a number between 1 and {len(rows)}.")
+            selector = rows[int(answer) - 1].account_id
+        selected = await harness.switch_account(selector)
+        out.print(sanitize_terminal_text(f"Switched account to {selected.account_id} (conversation kept)."), markup=False)
+    except (EOFError, KeyboardInterrupt):
+        out.print("Cancelled.")
+    except Exception as exc:
+        out.print(sanitize_terminal_text(f"Could not switch account: {exc}"), markup=False)
+
+
 async def _repl_pick_model(harness: AgentOptHarness, prompt_session: Any, out: Console) -> None:
     try:
         models = await harness.list_models()
@@ -236,6 +261,8 @@ async def handle_repl_command(
         )
     elif cmd == "transcript":
         out.print(str(harness.transcript.path))
+    elif cmd == "account":
+        await _repl_account(harness, arg, prompt_session, out)
     elif cmd == "model":
         if arg:
             await _repl_set_model(harness, arg, out)
@@ -294,6 +321,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
     session_dir = _select_session(args, cwd)
     provider, active_md = _load_skills_from_args(args)
     cfg = RuntimeConfig(
+        account=args.account,
         model=args.model or RuntimeConfig().model,
         workdir=cwd,
         bash_timeout_s=args.timeout,

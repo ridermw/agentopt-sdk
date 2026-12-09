@@ -25,8 +25,12 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
+from agentopt.auth import (
+    AccountSummary, configure_session_account, session_accounts, switch_session_account, temporary_session,
+    to_model_entries,
+)
 from agentopt.bash import (
     ShellSpec,
     current_user,
@@ -376,9 +380,35 @@ class AgentOptHarness:
         if self._client is not None:
             self.trajectory.record("session_start", session_dir=str(self.session_dir), config=self.config.to_dict())
 
+    @contextlib.asynccontextmanager
+    async def _control_session(self, *, apply_account: bool = True) -> AsyncIterator[Any]:
+        if self._session is not None:
+            yield self._session
+        else:
+            await self.start()
+            async with temporary_session(self._client) as session:
+                if apply_account:
+                    await configure_session_account(self._client, session, self.config.account)
+                yield session
+
+    async def list_accounts(self) -> list[AccountSummary]:
+        async with self._control_session() as session:
+            return await session_accounts(self._client, session)
+
+    async def switch_account(self, selector: str) -> AccountSummary:
+        async with self._control_session(apply_account=False) as session:
+            selected = await switch_session_account(self._client, session, selector)
+        self.config.account = selected.account_id
+        await self.reset_sdk_session()
+        return selected
+
     async def list_models(self) -> list[Any]:
         """List models via the already-running client (falls back to a fresh auth client)."""
-        from agentopt.auth import list_models as _list_models, to_model_entries
+        from agentopt.auth import list_models as _list_models
+
+        if self.config.account:
+            async with self._control_session() as session:
+                return to_model_entries((await session.rpc.model.list()).list)
 
         if self._client is not None and hasattr(self._client, "list_models"):
             return to_model_entries(await self._client.list_models())
@@ -721,8 +751,13 @@ class AgentOptHarness:
             params["inference"] = {"reasoning_effort": self.config.reasoning_effort}
 
         session = await self._client.create_session(**params)
-        if import_items:
-            await self._import_transcript(session, import_items)
+        try:
+            await configure_session_account(self._client, session, self.config.account)
+            if import_items:
+                await self._import_transcript(session, import_items)
+        except BaseException:
+            await self._dispose_session(session)
+            raise
         return session
 
     async def _import_transcript(self, session: Any, items: list[dict[str, Any]]) -> None:
@@ -737,6 +772,9 @@ class AgentOptHarness:
             return
         old = self._session
         self._session = None
+        await self._dispose_session(old)
+
+    async def _dispose_session(self, old: Any) -> None:
         try:
             with contextlib.suppress(Exception):
                 await old.disconnect()

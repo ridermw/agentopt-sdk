@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agentopt.bash import run_bash_sync
-from agentopt.config import RuntimeConfig, make_session_dir
+from agentopt.config import RuntimeConfig, default_account, make_session_dir
 from agentopt.evaluators import (
     CopilotJudge,
     CopilotSdkTextCaller,
@@ -102,6 +102,7 @@ async def _run_single_rollout(
     max_turns: int | None = None,
     max_tokens: int | None = None,
     shell: str | None = None,
+    account: str | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -138,6 +139,7 @@ async def _run_single_rollout(
             bash_timeout_s=task.timeout_s or 120,
             permission_mode="auto",
             copilot_home=copilot_home,
+            account=account,
             mcp_servers=mcp_servers,
             mcp_mode=mcp_mode,
             mcp_config_path=mcp_config_path,
@@ -270,6 +272,7 @@ async def run_eval_suite(
     mcp_servers: dict[str, Any] | None = None,
     enable_view_media: bool = False,
     shell: str | None = None,
+    account: str | None = None,
     mcp_mode: str = "cli",
     mcp_config_path: Path | None = None,
     max_turns: int | None = None,
@@ -281,6 +284,7 @@ async def run_eval_suite(
     ``rollouts_k`` repeats every task k times, averaging hard/soft scores. With the
     defaults (1, 1) execution is strictly sequential, matching earlier behavior.
     """
+    account = account or default_account()
     workers = max(1, int(workers))
     rollouts_k = max(1, int(rollouts_k))
     judge_caller: CopilotSdkTextCaller | None = None
@@ -289,6 +293,7 @@ async def run_eval_suite(
         judge_caller = CopilotSdkTextCaller(
             model=judge_model or judge_spec.model or model,
             copilot_home=copilot_home,
+            account=account,
             client_factory=client_factory,
         )
         await judge_caller.start()
@@ -309,6 +314,7 @@ async def run_eval_suite(
                 skill_provider=skill_provider if workers == 1 else _clone_provider(skill_provider),
                 active_skill_markdown=active_skill_markdown,
                 copilot_home=copilot_home,
+                account=account,
                 isolated_workdir=isolated_workdir,
                 base_workdir=base_workdir,
                 observer=observer,

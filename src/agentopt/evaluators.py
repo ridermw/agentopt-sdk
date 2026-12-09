@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from agentopt.auth import configure_session_account
 from agentopt.bash import resolve_shell, run_bash_sync
-from agentopt.config import copilot_state_dir
+from agentopt.config import copilot_state_dir, default_account
 from agentopt.tasks import EvalTask
 
 
@@ -308,11 +309,13 @@ class CopilotSdkTextCaller:
         *,
         model: str = "auto",
         copilot_home: Path | None = None,
+        account: str | None = None,
         fetch_managed_settings: bool = True,
         client_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.model = model
         self.copilot_home = copilot_home
+        self.account = account or default_account()
         self.fetch_managed_settings = fetch_managed_settings
         self._client_factory = client_factory or self._default_client_factory
         self._client: Any | None = None
@@ -362,6 +365,7 @@ class CopilotSdkTextCaller:
             github={"fetch_managed_settings": self.fetch_managed_settings},
         )
         try:
+            await configure_session_account(self._client, session, self.account)
             try:
                 res = await session.send_and_wait(user_prompt, timeout=300.0)
             except TypeError:

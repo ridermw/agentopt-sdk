@@ -88,8 +88,14 @@ agentopt -p "inspect this repo and summarize the test suite"
 agentopt -c                                      # resume last session in cwd
 ```
 
-For GitHub Enterprise, use `agentopt login --host example.ghe.com` or set
-`AGENTOPT_GITHUB_HOST` to make it the default login host. Otherwise, login uses `https://github.com`.
+For GitHub Enterprise or EMU, use `agentopt login --host example.ghe.com`. Login checks
+`--host`, `AGENTOPT_GITHUB_HOST`, then `GH_HOST`, and defaults to `https://github.com`.
+
+Run `agentopt accounts` to see the SDK's account IDs, hosts and logins (`--json` for scripts).
+`agentopt accounts use <selector>` selects an account in a short-lived SDK session. Use an exact account ID,
+unique login, or `host:login`. To select the account for each new session, pass `--account SELECTOR`
+or set `AGENTOPT_ACCOUNT`. The flag also works on `check`, `quota`, `models`, `eval`, and `logout`.
+For example, `agentopt quota --account example.ghe.com:example` checks only that account's quota.
 
 ### CLI Overview
 
@@ -177,6 +183,7 @@ Run `agentopt` with no arguments to start an interactive session in the current 
 
 | Command | Action |
 |---|---|
+| `/account [selector]` | Pick an account by number or switch directly, keeping the transcript |
 | `/model` | Open a numbered interactive model picker (current model marked `*`, `[reasoning_effort]` shown where supported) |
 | `/model <id>` | Switch model directly |
 | `/effort <low\|medium\|high\|off>` | Change reasoning effort while preserving conversation history |

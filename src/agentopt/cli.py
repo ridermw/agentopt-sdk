@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +16,14 @@ from rich.markup import escape
 from rich.table import Table
 
 from agentopt import __version__
-from agentopt.auth import detect_auth_source, get_auth_status, get_quota, list_models, login_copilot, logout_copilot
+from agentopt.auth import (
+    detect_auth_source, get_auth_status, get_quota, list_accounts, list_models,
+    login_copilot, logout_copilot, switch_account,
+)
 from agentopt.config import (
     RuntimeConfig,
     copilot_state_dir,
+    default_account,
     discover_mcp_config_path,
     find_latest_session,
     load_mcp_config,
@@ -202,15 +207,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Sign in to GitHub Copilot using device-code OAuth.")
     p_login.add_argument("--allow-plaintext", action="store_true", help="Consent in advance to storing the sign-in file.")
-    p_login.add_argument("--host", help="GitHub host (default: AGENTOPT_GITHUB_HOST or https://github.com).")
+    p_login.add_argument("--host", help="GitHub host (default: AGENTOPT_GITHUB_HOST, GH_HOST, or https://github.com).")
     p_login.add_argument("--no-browser", action="store_true", help="Print the verification URL without opening a browser.")
-    p_login.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_login.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
+
+    p_accounts = sub.add_parser("accounts", help="List or select accounts known to the Copilot SDK.")
+    p_accounts.add_argument("action", nargs="?", choices=["list", "use"], default="list")
+    p_accounts.add_argument("selector", nargs="?")
+    p_accounts.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS)
+    p_accounts.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS)
 
     p_logout = sub.add_parser("logout", help="Sign out of the local Copilot SDK state directory.")
-    p_logout.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_logout.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
 
     p_models = sub.add_parser("models", help="List models available on your GitHub Copilot subscription.")
-    p_models.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_models.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
 
     p_quota = sub.add_parser("quota", help="Show current GitHub Copilot quota usage.")
     p_quota.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Print raw quota JSON.")
@@ -218,7 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_check = sub.add_parser("check", help="Run a live end-to-end check (auth, models, bash tool, meter).")
     p_check.add_argument("--model", default="auto", help="Model ID to test (default: auto).")
-    p_check.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_check.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
 
     p_eval = sub.add_parser("eval", help="Run a task suite on AgentOptHarness and score every trajectory.")
     p_eval.add_argument("--suite", required=True, type=Path, help="Path to tasks.jsonl or tasks.json.")
@@ -230,7 +241,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--judge-model", help="Optional judge model ID override.")
     p_eval.add_argument("--no-isolate", action="store_true", help="Run tasks in cwd instead of fresh temp directories.")
     p_eval.add_argument("--out", type=Path, help="Write JSON report to this path.")
-    p_eval.add_argument("--copilot-home", type=Path, help="Override Copilot SDK state directory.")
+    p_eval.add_argument("--copilot-home", type=Path, default=argparse.SUPPRESS, help="Override Copilot SDK state directory.")
     _add_budget_args(p_eval, default=argparse.SUPPRESS)
     p_eval.add_argument(
         "--mcp-config", type=Path, default=argparse.SUPPRESS,
@@ -361,6 +372,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_adopt = sub.add_parser("adopt", help="Apply a staged skill proposal to its target SKILL.md (with .bak backup).")
     p_adopt.add_argument("--staged", type=Path, help="Proposal directory (default: latest under ~/.agentopt/staged/).")
 
+    for p in (parser, p_acp, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
+        p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
+                       help="Copilot account ID, unique login, or host:login (default: AGENTOPT_ACCOUNT).")
+
     return parser
 
 
@@ -464,14 +479,36 @@ async def _cmd_login(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_accounts(args: argparse.Namespace) -> int:
+    state_dir = copilot_state_dir(args.copilot_home)
+    if args.action == "use":
+        if not args.selector:
+            raise ValueError("Usage: agentopt accounts use <selector>")
+        selected = await switch_account(args.selector, state_dir)
+        print(json.dumps(selected.to_dict(), indent=2) if args.as_json else f"Selected {selected.account_id} in the SDK session.")
+    else:
+        if args.selector is not None:
+            raise ValueError("accounts list takes no selector.")
+        accounts = await list_accounts(state_dir)
+        if args.as_json:
+            print(json.dumps([row.to_dict() for row in accounts], indent=2))
+        else:
+            table = Table("*", "accountId", "host", "login", "health")
+            for row in accounts:
+                table.add_row("*" if row.active else "", escape(row.account_id), escape(row.host),
+                              escape(row.login), escape(row.health or "-"))
+            Console().print(table)
+    return 0
+
+
 async def _cmd_logout(args: argparse.Namespace) -> int:
-    await logout_copilot(copilot_state_dir(args.copilot_home))
+    await logout_copilot(copilot_state_dir(args.copilot_home), account=args.account)
     print("Signed out of GitHub Copilot.")
     return 0
 
 
 async def _cmd_models(args: argparse.Namespace) -> int:
-    models = await list_models(copilot_state_dir(args.copilot_home))
+    models = await list_models(copilot_state_dir(args.copilot_home), account=args.account)
     for m in models:
         tag = " [reasoning_effort]" if m.supports_reasoning_effort else ""
         print(f"{m.id:32s} {m.name}{tag}")
@@ -479,16 +516,19 @@ async def _cmd_models(args: argparse.Namespace) -> int:
 
 
 async def _cmd_quota(args: argparse.Namespace) -> int:
-    snapshots = await get_quota(copilot_state_dir(args.copilot_home))
+    snapshots = await get_quota(copilot_state_dir(args.copilot_home), account=args.account)
     if args.as_json:
         print(json.dumps(snapshots, indent=2))
     else:
         table = Table("Quota", "Remaining %", "Used / Entitlement", "Reset Date")
         for name, snapshot in sorted(snapshots.items()):
             entitlement = "unlimited" if snapshot["isUnlimitedEntitlement"] else snapshot["entitlementRequests"]
+            reset = snapshot.get("resetDate")
+            if reset is None and snapshot.get("resetDateEpochMs") is not None:
+                reset = datetime.fromtimestamp(snapshot["resetDateEpochMs"] / 1000, timezone.utc).date().isoformat()
             table.add_row(
                 escape(name), f"{snapshot['remainingPercentage']:g}%",
-                f"{snapshot['usedRequests']} / {entitlement}", escape(snapshot.get("resetDate") or "-"),
+                f"{snapshot['usedRequests']} / {entitlement}", escape(reset or "-"),
             )
         Console().print(table)
     return 0
@@ -499,17 +539,20 @@ async def _cmd_check(args: argparse.Namespace) -> int:
     console = Console()
     console.print(f"agentopt {__version__} check (state: {state_dir})")
 
-    status = await get_auth_status(state_dir)
+    status = await get_auth_status(state_dir, account=args.account)
+    if status.host or status.account_id:
+        console.print(f"host: {status.host or '-'}  accountId: {status.account_id or '-'}", markup=False)
     if not status.authenticated:
         console.print("[red]✗ auth:[/red] not signed in. Run `agentopt login` (or set AGENTOPT_COPILOT_HOME).")
         return 1
     console.print(f"[green]✓ auth:[/green] signed in as {escape(status.login)} (via {escape(detect_auth_source(state_dir))})")
 
-    models = await list_models(state_dir)
+    models = await list_models(state_dir, account=args.account)
     sample = ", ".join(m.id for m in models[:6])
     console.print(f"[green]✓ models:[/green] {len(models)} listed ({sample})")
 
     cfg = RuntimeConfig(
+        account=args.account,
         model=args.model,
         workdir=Path.cwd(),
         permission_mode="auto",
@@ -570,6 +613,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         skill_provider=provider,
         active_skill_markdown=active_md,
         copilot_home=args.copilot_home,
+        account=args.account,
         isolated_workdir=not args.no_isolate,
         observer=_make_observer(err, stream_text_to=None),
         workers=args.workers,
@@ -611,7 +655,7 @@ async def _cmd_evalopt(args: argparse.Namespace) -> int:
     seed = EvaluatorSpec.load(args.seed)
     pairs = load_preference_pairs(args.pairs)
     out = Console()
-    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
         res = await evolve_evaluator(
             seed,
             pairs,
@@ -648,6 +692,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         preferences=args.preferences,
         use_skill_provider=args.via_provider,
         copilot_home=args.copilot_home,
+        account=args.account,
         out_dir=args.out,
         workers=args.workers,
         rollouts_k=args.rollouts_k,
@@ -721,6 +766,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
         no_regression=True,
         preferences=args.preferences,
         copilot_home=args.copilot_home,
+        account=args.account,
     )
     if res.best_skill == initial_md:
         out.print("Sleep cycle finished: no candidate improved the held-out gate; nothing staged.")
@@ -748,7 +794,7 @@ async def _cmd_distill(args: argparse.Namespace) -> int:
         print(f"{out_path} already exists; pass --force to overwrite.", file=sys.stderr)
         return 1
     out = Console()
-    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
         res = await distill_skill(
             list(args.sources),
             args.name,
@@ -783,7 +829,7 @@ async def _cmd_envgen(args: argparse.Namespace) -> int:
         out.print("No failure signals found; nothing to target.")
         return 0
 
-    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+    async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
         res = await run_envgen(
             signals, caller, out=args.out, source=source, count=args.count, model=args.model, append=args.append
         )
@@ -834,6 +880,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         workers=args.workers,
         rollouts_k=args.rollouts_k,
         copilot_home=args.copilot_home,
+        account=args.account,
         on_cell=on_cell,
         shell=_shell_from_args(args),
     )
@@ -854,7 +901,7 @@ async def _cmd_mine(args: argparse.Namespace) -> int:
         pool = load_pool(args.pool)
         judges = [EvaluatorSpec.load(p) for p in args.judge]
         if judges:
-            async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home) as caller:
+            async with CopilotSdkTextCaller(model=args.model, copilot_home=args.copilot_home, account=args.account) as caller:
                 res = await run_select(
                     pool, args.out, judges=judges, caller=caller,
                     max_pairs=args.max_pairs, anchor_ratio=args.anchor_ratio, seed=args.seed,
@@ -899,7 +946,7 @@ def _wants_json(args: argparse.Namespace) -> bool:
 async def _cmd_acp(args: argparse.Namespace) -> int:
     from agentopt.acp import AcpServer, serve_stdio
 
-    cfg = RuntimeConfig(copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
+    cfg = RuntimeConfig(account=args.account, copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
                         reasoning_effort=args.effort, **_budget_kwargs(args))
     cfg.model = args.model or cfg.model
     cfg.shell = args.shell or cfg.shell
@@ -918,6 +965,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
     args.headless_session_dir = session_dir  # lets main() report it if the run fails
     provider, active_md = _load_skills_from_args(args)
     cfg = RuntimeConfig(
+        account=args.account,
         model=args.model or RuntimeConfig().model,
         workdir=cwd,
         bash_timeout_s=args.timeout,
@@ -987,6 +1035,8 @@ def main(argv: list[str] | None = None) -> None:
             code = asyncio.run(_cmd_acp(args))
         elif args.subcommand == "login":
             code = asyncio.run(_cmd_login(args))
+        elif args.subcommand == "accounts":
+            code = asyncio.run(_cmd_accounts(args))
         elif args.subcommand == "logout":
             code = asyncio.run(_cmd_logout(args))
         elif args.subcommand == "models":

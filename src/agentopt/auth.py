@@ -5,9 +5,9 @@ from __future__ import annotations
 import contextlib
 import os
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlsplit
 
 from agentopt.config import copilot_state_dir
@@ -17,6 +17,48 @@ from agentopt.config import copilot_state_dir
 class AuthStatus:
     authenticated: bool
     login: str
+    host: str | None = None
+    account_id: str | None = None
+
+
+@dataclass
+class AccountSummary:
+    account_id: str
+    host: str
+    login: str
+    active: bool
+    health: str | None = None
+    switchable: bool | None = None
+    label: str | None = None
+    kind: str | None = None
+
+    @classmethod
+    def from_sdk(cls, account: Any, *, active: bool) -> AccountSummary:
+        return cls(
+            account_id=account.account_id, host=account.host, login=account.login, active=active,
+            health=getattr(account.health, "value", account.health), switchable=getattr(account, "switchable", None),
+            label=account.label, kind=getattr(account.kind, "value", account.kind),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def resolve_account_id(selector: str, accounts: list[AccountSummary]) -> str:
+    if any(a.account_id == selector for a in accounts):
+        return selector
+    host, sep, login = selector.rpartition(":")
+
+    def host_key(value: str) -> str:
+        return value.casefold().removeprefix("https://").rstrip("/")
+
+    matches = [a.account_id for a in accounts if a.login.casefold() == login.casefold()
+               and (not sep or host_key(host) == host_key(a.host))]
+    if not matches:
+        raise ValueError(f"Unknown account {selector!r}.")
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous account {selector!r}: {', '.join(matches)}")
+    return matches[0]
 
 
 @dataclass
@@ -28,7 +70,7 @@ class ModelEntry:
 
 def normalize_github_host(host: str | None) -> str:
     if host is None:
-        host = os.environ.get("AGENTOPT_GITHUB_HOST") or "https://github.com"
+        host = os.environ.get("AGENTOPT_GITHUB_HOST") or os.environ.get("GH_HOST") or "https://github.com"
     origin = host.strip().rstrip("/")
     if "://" not in origin:
         origin = "https://" + origin
@@ -76,26 +118,117 @@ def _make_client(state_dir: Path) -> Any:
     )
 
 
-async def get_auth_status(state_dir: Path | None = None) -> AuthStatus:
-    base = state_dir or copilot_state_dir()
-    client = _make_client(base)
-    async with client:
-        info = await client.get_auth_status()
-        return AuthStatus(authenticated=bool(info.is_authenticated), login=str(info.login or ""))
+ClientFactory = Callable[[Path], Any]
 
 
-async def get_quota(state_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+@contextlib.asynccontextmanager
+async def temporary_session(client: Any) -> AsyncIterator[Any]:
+    session = await client.create_session(tools={"available_tools": []}, enable_config_discovery=False)
+    try:
+        yield session
+    finally:
+        try:
+            await session.disconnect()
+        finally:
+            await client.delete_session(session.session_id)
+
+
+async def _active_account(session: Any) -> Any:
+    result = await session.rpc.accounts.get_active()
+    # Older SDKs wrap the account in AccountsGetActiveResult.
+    return getattr(result, "account", result)
+
+
+async def session_accounts(client: Any, session: Any) -> list[AccountSummary]:
+    accounts = session.rpc.accounts
+    if hasattr(accounts, "list"):
+        return [AccountSummary.from_sdk(row, active=row.active) for row in await accounts.list()]
+    # Newer SDKs list shared identities on the client, without session state.
+    rows = await client.rpc.account.list()
+    active = await _active_account(session)
+    return [AccountSummary.from_sdk(row, active=active is not None and row.account_id == active.account_id)
+            for row in rows]
+
+
+async def switch_session_account(client: Any, session: Any, selector: str) -> AccountSummary:
+    import copilot.rpc as sdk_rpc
+
+    rows = await session_accounts(client, session)
+    account_id = resolve_account_id(selector, rows)
+    accounts_api = session.rpc.accounts
+    if hasattr(accounts_api, "set_active"):
+        req_cls = getattr(sdk_rpc, "AccountsSetActiveRequest", None)
+        req = req_cls(account_id=account_id) if req_cls is not None else {"accountId": account_id}
+        await accounts_api.set_active(req)
+    else:
+        req_cls = getattr(sdk_rpc, "AccountsSwitchActiveRequest")
+        await accounts_api.switch_active(req_cls(account_id=account_id))
+    return replace(next(row for row in rows if row.account_id == account_id), active=True)
+
+
+async def configure_session_account(client: Any, session: Any, selector: str | None) -> None:
+    if selector:
+        await switch_session_account(client, session, selector)
+
+
+@contextlib.asynccontextmanager
+async def _account_session(state_dir: Path | None, factory: ClientFactory | None = None) -> AsyncIterator[tuple[Any, Any]]:
+    async with (factory or _make_client)(copilot_state_dir(state_dir)) as client, temporary_session(client) as session:
+        yield client, session
+
+
+async def list_accounts(
+    state_dir: Path | None = None, *, client_factory: ClientFactory | None = None,
+) -> list[AccountSummary]:
+    async with _account_session(state_dir, client_factory) as (client, session):
+        return await session_accounts(client, session)
+
+
+async def switch_account(
+    selector: str, state_dir: Path | None = None, *, client_factory: ClientFactory | None = None,
+) -> AccountSummary:
+    async with _account_session(state_dir, client_factory) as (client, session):
+        return await switch_session_account(client, session, selector)
+
+
+async def get_auth_status(state_dir: Path | None = None, *, account: str | None = None) -> AuthStatus:
+    async with _make_client(copilot_state_dir(state_dir)) as client:
+        if not account:
+            info = await client.get_auth_status()
+            status = AuthStatus(bool(info.is_authenticated), info.login or "", getattr(info, "host", None))
+            if status.authenticated:
+                # Account metadata is supplemental to the client-level status.
+                with contextlib.suppress(Exception):
+                    async with temporary_session(client) as session:
+                        active = await _active_account(session)
+                        if active:
+                            status.host, status.account_id = active.host, active.account_id
+            return status
+        async with temporary_session(client) as session:
+            selected = await switch_session_account(client, session, account)
+            info = await session.rpc.git_hub_auth.get_status()
+            return AuthStatus(info.is_authenticated, info.login or "", selected.host, selected.account_id)
+
+
+async def get_quota(state_dir: Path | None = None, *, account: str | None = None) -> dict[str, dict[str, Any]]:
     from copilot.rpc import AccountGetQuotaRequest
 
     async with _make_client(copilot_state_dir(state_dir)) as client:
-        result = await client.rpc.account.get_quota(AccountGetQuotaRequest())
-        return {name: snapshot.to_dict() for name, snapshot in result.quota_snapshots.items()}
+        if account:
+            async with temporary_session(client) as session:
+                await switch_session_account(client, session, account)
+                snapshots = (await session.rpc.quota.refresh()).snapshots
+        else:
+            snapshots = (await client.rpc.account.get_quota(AccountGetQuotaRequest())).quota_snapshots
+        return {name: snapshot.to_dict() for name, snapshot in snapshots.items()}
 
 
-async def list_models(state_dir: Path | None = None) -> list[ModelEntry]:
-    base = state_dir or copilot_state_dir()
-    client = _make_client(base)
-    async with client:
+async def list_models(state_dir: Path | None = None, *, account: str | None = None) -> list[ModelEntry]:
+    async with _make_client(copilot_state_dir(state_dir)) as client:
+        if account:
+            async with temporary_session(client) as session:
+                await switch_session_account(client, session, account)
+                return to_model_entries((await session.rpc.model.list()).list)
         info = await client.get_auth_status()
         if not info.is_authenticated:
             raise RuntimeError("Not signed in with GitHub Copilot. Run `agentopt login` first.")
@@ -109,19 +242,35 @@ def to_model_entries(models: Any) -> list[ModelEntry]:
         if isinstance(m, ModelEntry):
             result.append(m)
             continue
+        if isinstance(m, dict):
+            supports = (m.get("capabilities") or {}).get("supports") or {}
+            result.append(ModelEntry(m["id"], m.get("name") or m["id"], bool(supports.get("reasoningEffort"))))
+            continue
         supports = getattr(getattr(m, "capabilities", None), "supports", None)
         reasoning = bool(getattr(supports, "reasoning_effort", False)) if supports is not None else False
         result.append(ModelEntry(id=str(m.id), name=str(getattr(m, "name", m.id)), supports_reasoning_effort=reasoning))
     return result
 
 
-async def logout_copilot(state_dir: Path | None = None) -> AuthStatus:
-    base = state_dir or copilot_state_dir()
-    client = _make_client(base)
-    async with client:
-        await client.rpc.account.logout_current()
-        info = await client.get_auth_status()
-        return AuthStatus(authenticated=bool(info.is_authenticated), login=str(info.login or ""))
+async def logout_copilot(
+    state_dir: Path | None = None, *, account: str | None = None, client_factory: ClientFactory | None = None,
+) -> AuthStatus:
+    import copilot.rpc as sdk_rpc
+
+    async with (client_factory or _make_client)(copilot_state_dir(state_dir)) as client:
+        if account is None:
+            # A session-only logout would leave the saved identity available to the next invocation.
+            await client.rpc.account.logout_current()
+            info = await client.get_auth_status()
+        else:
+            async with temporary_session(client) as session:
+                account_id = resolve_account_id(account, await session_accounts(client, session))
+                if hasattr(sdk_rpc, "AccountsLogoutRequest"):
+                    await session.rpc.accounts.logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
+                else:
+                    await client.rpc.account.logout(sdk_rpc.AccountLogoutRequest(account_id=account_id))
+                info = await session.rpc.git_hub_auth.get_status()
+        return AuthStatus(authenticated=info.is_authenticated, login=info.login or "", host=getattr(info, "host", None))
 
 
 async def login_copilot(
