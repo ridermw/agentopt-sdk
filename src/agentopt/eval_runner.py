@@ -64,6 +64,7 @@ class SuiteReport:
     cache_read_tokens: int = 0
     total_turns: int = 0
     total_premium_cost: float = 0.0
+    total_nano_aiu: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +77,7 @@ class SuiteReport:
             "cache_read_tokens": self.cache_read_tokens,
             "total_turns": self.total_turns,
             "total_premium_cost": self.total_premium_cost,
+            "total_nano_aiu": self.total_nano_aiu,
             "rollouts_k": self.rollouts_k,
             "outcomes": [o.to_dict() for o in self.outcomes],
         }
@@ -345,6 +347,7 @@ async def run_eval_suite(
         cache_read_tokens=cache_read,
         total_turns=total_turns,
         total_premium_cost=sum((o.meter.get("premium_cost", 0.0) for o in outcomes), 0.0),
+        total_nano_aiu=sum((o.meter.get("total_nano_aiu", 0.0) for o in outcomes), 0.0),
     )
 
 

@@ -703,6 +703,7 @@ class _TurnState:
                 self.harness._emit("reasoning_delta", delta=delta)
         elif kind == "assistant.usage":
             self.harness.meter.record_usage(data)
+            nano_aiu = (data.get("copilotUsage") or {}).get("totalNanoAiu")
             self.harness.trajectory.record(
                 "usage",
                 model=data.get("responseModel") or data.get("model"),
@@ -712,6 +713,7 @@ class _TurnState:
                 cache_write_tokens=data.get("cacheWriteTokens") or 0,
                 max_prompt_tokens=data.get("maxPromptTokens") or 0,
                 finish_reason=data.get("finishReason"),
+                **({"total_nano_aiu": nano_aiu} if nano_aiu is not None else {}),
                 **({"cost": data.get("cost")} if data.get("cost") is not None else {}),
             )
             self.harness._emit("meter", line=self.harness.meter.format_line(), meter=self.harness.meter.to_dict())

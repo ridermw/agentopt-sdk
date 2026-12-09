@@ -22,7 +22,7 @@ def test_usage_cost_and_trajectory(tmp_path):
     meter = Meter()
     journal = TrajectoryLogger(tmp_path)
     turn = _TurnState(SimpleNamespace(meter=meter, trajectory=journal, _emit=Mock()))
-    for data in ({}, {"cost": 0.0}, {"cost": 0.5, "copilotUsage": {"totalNanoAiu": 7.5}},
+    for data in ({}, {"cost": 0.0, "copilotUsage": {"totalNanoAiu": 0}}, {"cost": 0.5, "copilotUsage": {"totalNanoAiu": 7.5}},
                  {"cost": 1.0, "copilotUsage": {"totalNanoAiu": 15}}):
         turn.on_event({"type": "assistant.usage", "data": data})
         if not data.get("cost"):
@@ -30,12 +30,13 @@ def test_usage_cost_and_trajectory(tmp_path):
     assert meter.to_dict()["premium_cost"] == 1.5
     assert meter.to_dict()["total_nano_aiu"] == 22.5
     assert meter.format_line().endswith(" | cost=1.5x")
+    assert [e.get("total_nano_aiu", "absent") for e in journal.read_all()] == ["absent", 0, 7.5, 15]
     assert [e.get("cost", "absent") for e in journal.read_all()] == ["absent", 0, 0.5, 1]
 
 
 async def test_cost_per_task_run(tmp_path, monkeypatch):
     async def rollout(task, **kwargs):
-        meter = {"premium_cost": 1.5} if task.id == "paid" else {}
+        meter = {"premium_cost": 1.5, "total_nano_aiu": 7.5} if task.id == "paid" else {}
         return TaskRunOutcome(task.id, task.split, "ok", EvalScore(1, 1, "ok"), meter, [], "")
 
     monkeypatch.setattr(eval_runner, "_run_single_rollout", rollout)
@@ -46,6 +47,8 @@ async def test_cost_per_task_run(tmp_path, monkeypatch):
     write_bench_result(result, path)
     data = json.loads(path.read_text())
     assert data["reports"]["model::baseline"]["total_premium_cost"] == 3.0
+    assert data["reports"]["model::baseline"]["total_nano_aiu"] == 15.0
+    assert data["cells"][0]["total_nano_aiu"] == 15.0
     assert data["cells"][0]["avg_cost_per_task"] == 0.75
     console = Console(record=True, width=120)
     console.print(render_efficiency_table(result))
@@ -103,11 +106,19 @@ def test_normalize_github_host(monkeypatch):
         auth.normalize_github_host("https://example.ghe.com/path")
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_login_host_and_verification_uri(valid, sdk_client, tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize(("url", "valid"), [
+    ("https://example.ghe.com/login/device?flow=1", True),
+    ("https://EXAMPLE.ghe.com:443/login/device", True),
+    ("https://github.com/login/device", False),
+    ("https://example.ghe.com/login/device-other", False),
+    ("https://example.ghe.com/login/device/../../logout", False),
+    ("http://example.ghe.com/login/device", False),
+    ("https://user@example.ghe.com/login/device", False),
+    ("https://example.ghe.com:444/login/device", False),
+])
+def test_login_host_and_verification_uri(url, valid, sdk_client, tmp_path, capsys, monkeypatch):
     request, _ = sdk_client
     host = "https://example.ghe.com"
-    url = (host if valid else "https://github.com") + "/login/device?flow=1"
     request.side_effect = [
         {"flowId": "flow", "step": {"kind": "device-code", "userCode": "ABCD", "verificationUri": url}},
         {"kind": "completed", "result": {"status": "completed"}} if valid else None,
@@ -139,6 +150,11 @@ def test_auth_source_priority(monkeypatch, tmp_path):
     for name in reversed(names):
         monkeypatch.setenv(name, "dummy-value")
         assert auth.detect_auth_source(tmp_path) == name
+    for name in names:
+        monkeypatch.setenv(name, "")
+        next_index = names.index(name) + 1
+        expected = names[next_index] if next_index < len(names) else f"copilot-sdk file ({config})"
+        assert auth.detect_auth_source(tmp_path) == expected
 
 
 def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):

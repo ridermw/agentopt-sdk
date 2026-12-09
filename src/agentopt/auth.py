@@ -40,10 +40,27 @@ def normalize_github_host(host: str | None) -> str:
     return origin
 
 
+def _is_verification_url(url: str, host: str) -> bool:
+    if "\\" in url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
+    try:
+        target = urlsplit(url)
+        origin = urlsplit(host)
+        return (
+            target.scheme == origin.scheme == "https"
+            and target.username is None
+            and target.hostname == origin.hostname
+            and (443 if target.port is None else target.port) == (443 if origin.port is None else origin.port)
+            and target.path == "/login/device"
+            and not target.fragment
+        )
+    except ValueError:
+        return False
+
+
 def detect_auth_source(state_dir: Path | None = None) -> str:
-    env_names = set(os.environ)  # Inspect names only, never token values.
     for name in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
-        if name in env_names:
+        if os.environ.get(name):
             return name
     config = copilot_state_dir(state_dir) / "config.json"
     return f"copilot-sdk file ({config})" if config.is_file() else "none"
@@ -150,7 +167,7 @@ async def login_copilot(
                 elif kind == "device-code":
                     url = str(data.get("verificationUri") or "")
                     code = str(data.get("userCode") or "")
-                    if not url.startswith(normalized_host + "/login/device"):
+                    if not _is_verification_url(url, normalized_host):
                         raise RuntimeError("Unexpected verification URL from Copilot runtime.")
                     if on_device_code is not None:
                         on_device_code(url, code)

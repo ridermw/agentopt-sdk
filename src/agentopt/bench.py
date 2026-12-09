@@ -91,6 +91,7 @@ class BenchCell:
     rollouts_k: int = 1
     token_ratio_vs_baseline: float | None = None
     total_premium_cost: float = 0.0
+    total_nano_aiu: float = 0.0
 
     @property
     def runs(self) -> int:
@@ -132,6 +133,7 @@ class BenchCell:
             "cache_read_tokens": self.cache_read_tokens,
             "total_turns": self.total_turns,
             "total_premium_cost": self.total_premium_cost,
+            "total_nano_aiu": self.total_nano_aiu,
             "avg_cost_per_task": self.avg_cost_per_task,
             "avg_tokens_per_task": self.avg_tokens_per_task,
             "token_ratio_vs_baseline": self.token_ratio_vs_baseline,
@@ -203,6 +205,7 @@ def compute_transfer_matrix(
                 delta_soft=d_soft,
                 negative_transfer=skill != BASELINE and d_hard < 0,
                 total_premium_cost=rep.total_premium_cost,
+                total_nano_aiu=rep.total_nano_aiu,
                 input_tokens=rep.total_input_tokens,
                 output_tokens=rep.total_output_tokens,
                 cache_read_tokens=getattr(rep, "cache_read_tokens", 0) or 0,
