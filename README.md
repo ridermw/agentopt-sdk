@@ -1,174 +1,271 @@
 # agentopt-sdk
 
-A minimal, Freehand-style agent harness and AgentOpt runtime built natively on the official **GitHub Copilot SDK** (`microsoft-copilot-sdk` 2.0+).
+[![CI](https://github.com/ridermw/agentopt-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/ridermw/agentopt-sdk/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#windows-and-powershell)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-## Motivation
+A minimal, single-tool coding agent harness and full [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) optimization runtime built natively on the official **GitHub Copilot SDK** (`microsoft-copilot-sdk` 2.0+).
 
-Inspired by the [AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/) research series (Freehand, SkillOpt, SkillLens, Resource2Skill, EvalOpt, EnvOpt):
+> **Core idea:** Give frontier models a minimal runtime (~200-word prompt, one shell tool, model-owned editable context, and a per-turn resource meter) and move domain knowledge, evaluation, and self-improvement out of the prompt into an evidence-gated outer loop.
 
-- **Minimal harness (Freehand):** Give a frontier model a ~200-word descriptive prompt, one `bash` tool with model-chosen timeouts, an editable `transcript.json` for context self-management, and a per-turn resource meter.
-- **Native Copilot SDK execution:** Unlike external single-turn shims, `agentopt-sdk` runs `bash` as a registered Copilot SDK tool handler inside `CopilotClient(mode="empty")` with `fetch_managed_settings=True` and a policy-compliant `permissions.on_request` callback. That lets it work cleanly on both individual and enterprise-managed Copilot accounts.
-- **Built for the full AgentOpt loop:**
-  - **Phase 1 (implemented):** Freehand-on-Copilot-SDK core CLI, editable `transcript.json` with on-edit session sync, per-turn meter, policy-compliant permissions, and structured JSONL trajectories.
-  - **Phase 2 (implemented):** Pluggable Copilot SDK `SkillProvider` (`--skills`, `--skill-file`), deterministic verifiers + EvalOpt-style structured rubric judges (`agentopt eval`), and depth-first preference-driven evaluator evolution (`agentopt evalopt`).
-  - **Phase 3 (implemented):** Closed-loop SkillOpt text-space skill optimizer (`agentopt optimize`) with the SkillLens meta-skill rubric, bounded edits, rejected-edit buffer, held-out validation gate, slow updates, plus local session harvesting and staged skill adoption (`agentopt sleep` / `agentopt adopt`).
-  - **Resource2Skill-style distillation:** `agentopt distill` turns local docs and source files into a SKILL.md under the SkillLens rubric, and configured MCP servers are reachable from the single shell tool via the `agentopt mcp` bridge (or natively with `--mcp-native`).
-  - **EnvOpt-lite (`agentopt envgen`):** builds a failure behavior map from eval reports or local sessions and synthesizes probed tasks with deterministic verifiers.
-  - **SkillLens transfer (`agentopt bench`):** a models x skills matrix with deltas vs. a no-skill baseline, negative-transfer flags, Target Evolvability, and skill Efficacy.
-  - **EvalOpt mining (`agentopt mine`):** selects high-disagreement candidate pairs for blinded human rating and turns answers into `evalopt` preference pairs.
+---
+
+## Architecture
+
+Everything the model sees during a task stays minimal inside the **inner loop**. Distillation, evaluation, preference mining, task generation, and skill optimization run strictly in the **outer loop**.
+
+```text
+  [ Resource2Skill / Skill Store ] ──(Copilot SDK SkillProvider)──┐
+     agentopt distill                                              ▼
+                 ▲                                    [ Minimal 1-Tool Harness ]
+         (gated SKILL.md)                              - ~200-word prompt (mode="replace")
+                 │                                     - 1 shell tool (bash / powershell)
+       [ SkillOpt Optimizer ]                          - editable transcript.json + meter
+     agentopt optimize / sleep                         - policy-compliant Copilot SDK loop
+                 ▲                                                 │
+         (scores + failure map)                       (structured JSONL trajectories)
+                 │                                                 ▼
+                 ├──────── [ EvalOpt & Verifiers ] ◀── [ Trajectory & Eval Store ]
+                 │          agentopt eval / mine / evalopt         │
+                 └──────── [ EnvOpt-lite & SkillLens ] ◀───────────┘
+                            agentopt envgen / bench
+```
+
+### Coverage of the AgentOpt Series
+
+| AgentOpt Paper | Role | Subcommands in `agentopt-sdk` |
+|---|---|---|
+| **Freehand** | Minimal 1-tool harness with editable context and meter | `agentopt`, `agentopt -p`, `agentopt -c`, `agentopt check` |
+| **Resource2Skill** | Distill docs/code into reusable skills + MCP tooling | `agentopt distill`, `agentopt mcp`, `--skills`, `--mcp-config` |
+| **SkillOpt** | Text-space skill optimization with held-out validation gates | `agentopt optimize`, `agentopt sleep`, `agentopt adopt` |
+| **SkillLens** | Cross-model transfer matrix + negative-transfer detection | `agentopt bench` (plus the 3-part SkillLens rubric in `optimize`/`distill`) |
+| **EvalOpt** | Disagreement preference mining + depth-first judge evolution | `agentopt mine select`, `agentopt mine ingest`, `agentopt evalopt` |
+| **EnvOpt** | Failure behavior maps + probed synthetic tasks/verifiers | `agentopt envgen` |
+
+---
 
 ## Requirements
 
-- Python 3.11+
-- Linux, macOS, or native Windows (PowerShell; no WSL required)
-- GitHub Copilot subscription (authenticated via `agentopt login` or a supported GitHub Copilot token)
+- **Python 3.11+**
+- **OS:** Linux, macOS, or native Windows (PowerShell; no WSL required)
+- **GitHub Copilot subscription:** works with individual and enterprise-managed Copilot accounts (runs inside `CopilotClient(mode="empty")` with `fetch_managed_settings=True` and a policy-compliant `permissions.on_request` handler)
 
-### Windows and PowerShell
+---
 
-`agentopt` runs natively on Windows. The agent still gets exactly one shell tool, but on Windows it is named `powershell` (session allowlist `custom:powershell`) and runs `pwsh` if installed, otherwise Windows PowerShell, as `-NoLogo -NoProfile -NonInteractive -Command`. Timeouts kill the whole process tree (`taskkill /T /F`), `background_after_s` works the same way, and Ctrl+C in the REPL interrupts the turn. On Linux and macOS nothing changes: the tool is `bash` (`bash -lc`).
+## Installation
 
-Pick the shell explicitly with `--shell auto|bash|pwsh|powershell` on `agentopt`, `agentopt eval`, `agentopt bench`, and `agentopt optimize`, or set `AGENTOPT_SHELL` (default `auto`). Shell verifiers in task suites run through the same shell; add an optional `"command_powershell"` next to `"command"` (or pin `"shell": "bash"`) so one suite works on every OS, as `examples/tasks.jsonl` does.
+Install from a local checkout with [uv](https://docs.astral.sh/uv/):
 
-## Install
+```bash
+git clone https://github.com/ridermw/agentopt-sdk.git
+cd agentopt-sdk
+uv tool install --python 3.12 .
+```
+
+Or set up a development environment:
 
 ```bash
 uv sync --extra dev
 uv run python -m copilot download-runtime --in-process
 ```
 
-Or install globally as a `uv` tool:
+First use automatically downloads the pinned standalone Copilot SDK native runtime (`copilot-runtime` + in-process `runtime.node`).
 
-```bash
-uv tool install --python 3.12 .
-```
+---
 
 ## Quick Start
 
 ```bash
-agentopt login                        # device-code sign-in via the official Copilot SDK runtime
-agentopt models                       # list available Copilot models
-agentopt check                        # live end-to-end check (models, shell tool, meter)
-agentopt                              # interactive session in current directory
-agentopt -p "inspect this repo"       # headless single-task run
-agentopt -p "review" --skills ./skills  # attach skills via Copilot SDK SkillProvider
-agentopt -c                           # resume the most recent session for this directory
-agentopt eval --suite tasks.jsonl --skills ./skills --out report.json
-agentopt evalopt --seed seed.json --pairs pairs.jsonl --out runs/evalopt
-agentopt optimize --suite tasks.jsonl --out runs/opt --executor auto --optimizer auto
-agentopt sleep --project . --skill ./skills/local/SKILL.md
-agentopt adopt
-agentopt distill --from ./docs --from ./src --name my-project --out ./skills/my-project
-agentopt envgen --from-report report.json --out runs/envgen/tasks.jsonl --count 6
-agentopt bench --suite tasks.jsonl --models gpt-5,claude-sonnet-4.5 --skill-file skills/a/SKILL.md --out bench.json
-agentopt mine select --pool pool.json --out runs/mine --max-pairs 20
-agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl
+# 1. Authenticate via device-code OAuth and verify end-to-end connectivity
+agentopt login
+agentopt models
+agentopt check
+
+# 2. Run an interactive session or a headless single-task run
+agentopt
+agentopt -p "inspect this repo and summarize the test suite"
+agentopt -c                                      # resume last session in cwd
 ```
 
-### Interactive REPL
+### CLI Overview
 
-Run `agentopt` with no arguments to start a session in the current directory. Slash commands:
-
-| Command | Description |
+| Command | Purpose |
 |---|---|
-| `/model` | List available models (numbered, current marked with `*`, `[reasoning_effort]` shown where supported) and pick one by number or ID |
+| `agentopt` | Start an interactive REPL in the current directory |
+| `agentopt -p "<task>"` | Run one task headlessly (activity on stderr, final reply on stdout; `--json` for structured output) |
+| `agentopt login` / `logout` | Sign in or out using the isolated Copilot SDK runtime |
+| `agentopt models` / `check` | List available Copilot models / run a live auth, shell, and meter check |
+| `agentopt mcp list\|tools\|call` | Call configured stdio or HTTP MCP servers from the shell (1-tool mode) |
+| `agentopt distill` | Distill local docs or source files into a `SKILL.md` under the SkillLens rubric |
+| `agentopt eval` | Execute a JSONL/JSON task suite with deterministic verifiers and/or an `EvaluatorSpec` judge |
+| `agentopt bench` | Run a `models x skills` transfer and token-efficiency matrix against a bare 1-tool baseline |
+| `agentopt mine select\|ingest` | Select high-disagreement candidate pairs for blinded rating and adjudicate answers into `pairs.jsonl` |
+| `agentopt evalopt` | Evolve a structured `EvaluatorSpec` (`final.json`) from pairwise human preferences |
+| `agentopt optimize` | Run closed-loop SkillOpt optimization with bounded edits, rejected-edit buffer, and held-out dev gate |
+| `agentopt envgen` | Cluster failures into `behavior_map.json` and synthesize probed tasks with verifiers |
+| `agentopt sleep` / `adopt` | Harvest local sessions (with secret redaction), stage a skill proposal, and apply it with `.bak` backup |
+
+---
+
+## The Minimal 1-Tool Harness
+
+By default, every session sends the model:
+
+1. **A ~200-word descriptive prompt (`src/agentopt/prompt.md`):** describes only the loop, the single shell tool, `transcript.json`, and the meter. Ambient Copilot SDK discovery, repository hooks, memory, skills, and automatic compaction are disabled by default.
+2. **One shell tool (`src/agentopt/bash.py`):**
+   - Takes `command`, `description`, optional `timeout_s` (kills the full process tree on timeout), and optional `background_after_s`.
+   - When `background_after_s` is set and the command outlives the cutoff, the process stays running in the background streaming to `log/outputs/tNNN_cK.log` and returns `[running in background pid=<pid> after <N>s; log=<path>]`.
+   - Oversized outputs are middle-truncated with `skip_large_output_processing=True`, spilling full logs to `log/outputs/`.
+3. **Hybrid SDK loop + model-editable `transcript.json` (`src/agentopt/harness.py`, `src/agentopt/transcript.py`):**
+   - Normal turns stay inside a single continuous Copilot SDK session for high prompt-cache hit rates.
+   - When the model edits `transcript.json` on disk (to prune stale output or attach an inline image), the harness adopts the edit into a fresh SDK session via `session.rpc.history.import_conversation` and rolls back to `.state/transcript.last_good.json` if validation fails.
+4. **Per-turn meter (`src/agentopt/meter.py`):** appends turn count, context size, cumulative input/output/cached tokens, and elapsed time after each tool call.
+5. **Structured trajectories (`src/agentopt/trajectory.py`):** writes `log/journal.jsonl` per session under `$AGENTOPT_HOME/sessions/`.
+
+### Windows and PowerShell
+
+`agentopt` runs natively on Windows without WSL:
+- On Windows, the single tool is named `powershell` (`available_tools=["custom:powershell"]`) and invokes `pwsh` if installed (falling back to `powershell.exe`) with `-NoLogo -NoProfile -NonInteractive -Command`, UTF-8 output encoding, and `$LASTEXITCODE` propagation.
+- Timeouts terminate the entire process tree via `taskkill /T /F`, `background_after_s` detaches cleanly, `transcript.json` tolerates UTF-8 BOMs, and REPL Ctrl+C falls back cleanly from `loop.add_signal_handler`.
+- Override shell selection anywhere with `--shell auto|bash|pwsh|powershell` or `AGENTOPT_SHELL`. Task suite shell verifiers support an optional `"command_powershell"` alongside `"command"` (see `examples/tasks.jsonl`).
+
+### Optional Image Viewer (`--view-media`)
+
+Default sessions expose only one tool (`bash` or `powershell`). Pass `--view-media` on `agentopt` or `agentopt eval` to add a compact `view_media(path, description?)` tool that validates PNG, JPEG, GIF, and WebP magic bytes (up to 4 MiB) and returns a native Copilot SDK `ToolBinaryResult`.
+
+---
+
+## Interactive REPL
+
+Run `agentopt` with no arguments to start an interactive session in the current directory. Press **Ctrl+C** mid-turn to abort the active SDK turn, kill any running shell process tree, and return to the `>` prompt; press **Ctrl+D** or `/exit` to quit.
+
+| Command | Action |
+|---|---|
+| `/model` | Open a numbered interactive model picker (current model marked `*`, `[reasoning_effort]` shown where supported) |
 | `/model <id>` | Switch model directly |
-| `/effort <low\|medium\|high\|off>` | Change reasoning effort; the SDK session is recreated and the conversation is kept |
-| `/skills` | List loaded skills (`--skills`) and any pinned `--skill-file` |
-| `/sessions` | List recent sessions for this directory (resume with `agentopt --resume <id>`) |
-| `/clear` | Start a new, empty session |
-| `/status`, `/transcript`, `/help`, `/exit` | Meter and session info, transcript path, help, quit |
+| `/effort <low\|medium\|high\|off>` | Change reasoning effort while preserving conversation history |
+| `/skills` | List skills attached via `--skills` or `--skill-file` |
+| `/sessions` | List recent sessions for this directory (resume later with `agentopt --resume <id>`) |
+| `/clear` | Start a new empty session |
+| `/status`, `/transcript`, `/help`, `/exit` | Print meter/session info, show `transcript.json` path, show help, quit |
 
-Press **Ctrl+C** during a turn to interrupt it: the harness aborts the SDK turn, kills any running shell process tree, records the interrupt in `transcript.json`, and returns to the `>` prompt. Press **Ctrl+D** (or `/exit`) to quit.
+---
 
-### Distill Skills from Resources
+## MCP Servers: 1-Tool Shell Bridge vs. `--mcp-native`
 
-`agentopt distill` reads local markdown, text, and source files or directories (skipping `.git`, `.venv`, `__pycache__`, `node_modules`, and binary files, bounded by `--max-chars` and `--max-file-chars`) and asks a Copilot model to write a single SKILL.md following the SkillLens rubric: concrete failure mechanisms, actionable specificity, and a high-risk action blacklist. The output always has valid YAML frontmatter (`name`, `description`). `--out` may be a `.md` file or a directory (SKILL.md is written inside it); pass `--force` to overwrite.
+Server configs are discovered from `--mcp-config PATH`, then `$AGENTOPT_MCP_CONFIG`, then `~/.agentopt/mcp.json` (accepting `{"mcpServers": {...}}` or a plain `{name: config}` mapping):
+
+```json
+{
+  "mcpServers": {
+    "docs":   { "command": "my-docs-mcp", "args": ["--stdio"] },
+    "search": { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer TOKEN" } }
+  }
+}
+```
+
+- **Default (`cli` mode, 1-tool Freehand design):** The model keeps **only one shell tool** (`custom:bash` or `custom:powershell`). No MCP tool schemas are injected into the model's tool catalog. The prompt adds one line listing available server names, and the model invokes MCP servers from the shell and pipes JSON through `jq` or Python in the same turn:
+  ```bash
+  agentopt mcp list [--json]
+  agentopt mcp tools docs [--json] [--timeout 30]
+  agentopt mcp call docs search '{"query": "retry"}' [--raw]
+  agentopt mcp call docs search --args-file args.json   # or '-' to read JSON from stdin
+  ```
+  The built-in JSON-RPC 2.0 client (`src/agentopt/mcp_bridge.py`) supports stdio (newline and `Content-Length` framing, diagnostic stdout filtering) and Streamable HTTP/SSE (`Mcp-Session-Id` propagation).
+- **Native SDK pass-through (`--mcp-native`):** Pass `--mcp-native` to `agentopt` or `agentopt eval` to forward servers directly to Copilot SDK `create_session(mcp={"servers": ...})` with `mcp:*` in `available_tools`.
+
+---
+
+## AgentOpt Workflows
+
+### Distill Skills (`agentopt distill`)
+
+Turn local docs, runbooks, or source directories into a portable `SKILL.md` with YAML frontmatter under the SkillLens rubric (failure mechanisms, actionable specificity, high-risk action blacklist):
 
 ```bash
 agentopt distill --from README.md --from docs/ --name release-runbook \
   --goal "cut and verify a release" --out skills/release-runbook --model auto
 ```
 
-### Parallel and Repeated Rollouts
+### Evaluate Suites (`agentopt eval`) and Benchmark Transfer (`agentopt bench`)
 
-`agentopt eval`, `agentopt optimize`, and `agentopt bench` accept `--workers N` (bounded concurrency, each rollout in its own temp directory) and `--rollouts-k K` (run every task K times and average hard/soft scores; a task counts as passed only if every rollout passes). Defaults of `--workers 1 --rollouts-k 1` keep the original sequential behavior (`bench` defaults to `--workers 2`).
-
-### MCP Servers
-
-MCP servers are read from `--mcp-config PATH`, else `$AGENTOPT_MCP_CONFIG`, else `~/.agentopt/mcp.json` when it exists. The file may be `{"mcpServers": {...}}` or a direct `{name: config}` mapping: stdio servers use `command`/`args`/`env`/`cwd`, Streamable HTTP servers use `url`/`headers`. An optional `tools` list restricts which tools a server exposes.
-
-```json
-{"mcpServers": {
-  "docs": {"command": "my-docs-mcp", "args": ["--stdio"]},
-  "search": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer TOKEN"}}
-}}
-```
-
-**Default: 1-tool shell bridge.** The session keeps exactly one tool (`custom:bash` or `custom:powershell`). The system prompt gains one line naming the servers, and the shell gets `AGENTOPT_MCP_CONFIG` pointing at the same config, so the model calls MCP tools from the shell and can pipe results into `jq` or Python in the same turn:
+Run task suites with deterministic verifiers (`exact`, `contains`, `regex`, `shell`, `tool_called`, `skill_used`, `composite`) and/or a structured `EvaluatorSpec` judge. Both `eval`, `optimize`, and `bench` support `--workers N` (bounded concurrency in isolated temp directories) and `--rollouts-k K` (averaged multi-sample rollouts).
 
 ```bash
-agentopt mcp list [--json]                                   # server names and transport (stdio/http)
-agentopt mcp tools docs [--json] [--timeout 30]              # tool names, descriptions, parameter summaries
-agentopt mcp call docs search '{"query": "retry"}' [--raw]   # clean text output (--raw: full JSON result)
-agentopt mcp call docs search --args-file args.json          # or pass '-' to read the JSON from stdin
+agentopt eval --suite examples/tasks.jsonl --skills examples/skills --workers 2 --out report.json
+
+agentopt bench --suite examples/tasks.jsonl \
+  --models claude-opus-5.5,gpt-6.2-astra,gemini-4-carbon \
+  --skill-file examples/skills/concise-coder/SKILL.md \
+  --split dev --workers 2 --out bench.json
 ```
 
-The bridge speaks MCP JSON-RPC 2.0 itself (Python stdlib plus httpx, no extra dependencies): stdio servers get the `initialize` / `notifications/initialized` handshake with newline or `Content-Length` framing (stray non-JSON stdout lines are ignored), and HTTP servers accept `application/json` or `text/event-stream` replies with `Mcp-Session-Id` forwarding. `call` exits 1 when the tool reports `isError`. It also runs as `python -m agentopt.mcp_bridge`.
+`agentopt bench` prints two tables:
+1. **Skill transfer matrix:** mean hard score, delta vs. bare 1-tool baseline (flagging negative transfer when `delta_hard < 0`), per-model Target Evolvability, and per-skill Efficacy.
+2. **Token efficiency:** `avg_tokens_per_task`, `token_ratio_vs_baseline`, `cache_hit_pct`, and `avg_turns_per_task`.
 
-**`--mcp-native`.** Pass `--mcp-native` to `agentopt` or `agentopt eval` to instead forward servers to the Copilot SDK as `create_session(mcp={"servers": ...})` and add `mcp:*` to the tool allowlist, exposing every MCP tool as a native tool.
+### Preference Mining (`agentopt mine`) and Judge Evolution (`agentopt evalopt`)
 
-### EnvOpt-lite Task Generation
+Select high-disagreement pairs (+ anchor pairs) from a candidate pool for blinded human annotation, adjudicate answers into `pairs.jsonl`, and evolve a reusable `EvaluatorSpec`:
 
-`agentopt envgen` reads failures from an eval report (`--from-report report.json`, optionally `--suite` to attach tags) or harvested local sessions (`--from-sessions [--project PATH]`), clusters them into failure modes in `behavior_map.json`, and asks a model for `--count` targeted tasks with `setup_cmd`, a deterministic verifier (`shell`, `contains`, `regex`), and an optional `reference_solution_cmd`. Every task is probed in a fresh temp directory: setup must exit 0, the verifier must fail before any solution runs, and the reference solution (if any) must make it pass. Rejected tasks and reasons are recorded in `behavior_map.json`; accepted tasks go to `--out` (use `--append` to add to an existing suite without duplicate IDs).
+```bash
+agentopt mine select --pool pool.json --out runs/mine --max-pairs 20 --anchor-ratio 0.2
+agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl
+agentopt evalopt --seed examples/seed_evaluator.json --pairs pairs.jsonl --out runs/evalopt --steps 4
+```
 
-### Skill Transfer Bench
+### Closed-Loop Skill Optimization (`agentopt optimize`, `sleep`, `adopt`) and Task Generation (`agentopt envgen`)
 
-`agentopt bench --suite tasks.jsonl --models M1,M2 [--skill-file SKILL.md ...] [--skills DIR ...] [--split dev]` evaluates a no-skill baseline plus each skill variant on every model and prints a matrix of mean hard scores with the delta vs. baseline. Cells with `delta_hard < 0` are flagged as negative transfer. The last column is each model's Target Evolvability (mean delta over skills) and the bottom row is each skill's Efficacy (mean delta over models). Full per-cell reports are written to `--out`.
+```bash
+# Synthesize and probe new benchmark tasks from prior failures
+agentopt envgen --from-report report.json --out runs/envgen/tasks.jsonl --count 6
 
-A second table, `Token efficiency: tokens/task, vs baseline, cache %, turns/task`, follows the matrix. Each cell reports `avg_tokens_per_task` (input + output tokens per task run; each of the K rollouts counts as one run), `token_ratio_vs_baseline` (cell average divided by the same model's baseline average, `null` when the baseline used no tokens), `cache_hit_pct` (cache-read tokens as a share of input tokens), and `avg_turns_per_task`. The same fields appear on every cell in `bench.json`, and `agentopt eval --out` reports now include `cache_read_tokens` and `total_turns`.
+# Optimize a SKILL.md with separate executor/optimizer models and a held-out dev gate
+agentopt optimize --suite examples/tasks.jsonl \
+  --skill examples/skills/concise-coder/SKILL.md \
+  --executor auto --optimizer claude-opus-5.5 \
+  --epochs 3 --edit-budget 4 --no-regression --out runs/opt
 
-### Preference Mining
+# Harvest recent local sessions (secret-redacted), stage a proposal, and adopt with backup
+agentopt sleep --project . --skill ./skills/local/SKILL.md
+agentopt adopt
+```
 
-`agentopt mine select --pool pool.json --out runs/mine` scores each candidate in a pool (`[{input_id, task, candidates: [{id, content}]}]`) with deterministic length, structure, and code-density signals plus any `--judge spec.json` evaluators, then picks the `--max-pairs` pairs whose signals disagree most, reserving `--anchor-ratio` for high-agreement anchor pairs that check rater quality. It writes `questions.jsonl` (blinded, A/B order randomized by `--seed`) for raters and a private `blind_key.json`. After rating, `agentopt mine ingest --mining-dir runs/mine --answers answers.jsonl --out pairs.jsonl` reads `{question_id, rater, answer: "A"|"B"|"tie"}` records, takes the majority winner with `human_share`, drops ties, reports anchor agreement per rater, and writes pairs ready for `agentopt evalopt --pairs`.
+---
 
-### Examples Starter Kit
+## Starter Kit (`examples/`)
 
-The `examples/` directory contains small, ready-to-run inputs:
-
-| File | Use with |
+| File | Description |
 |---|---|
-| `examples/tasks.jsonl` | 4 train/dev/test tasks with deterministic verifiers: `agentopt eval --suite examples/tasks.jsonl` or `agentopt optimize --suite examples/tasks.jsonl --out runs/opt` |
-| `examples/seed_evaluator.json` | A valid `EvaluatorSpec`: `agentopt eval --suite examples/tasks.jsonl --judge examples/seed_evaluator.json` |
-| `examples/pairs.jsonl` | 8 preference pairs across distinct inputs: `agentopt evalopt --seed examples/seed_evaluator.json --pairs examples/pairs.jsonl --out runs/evalopt` |
-| `examples/skills/concise-coder/SKILL.md` | A sample skill: `agentopt --skills examples/skills` or `agentopt optimize --skill examples/skills/concise-coder/SKILL.md ...` |
+| `examples/tasks.jsonl` | 4 train/dev/test tasks with cross-platform (`command` + `command_powershell`) verifiers |
+| `examples/seed_evaluator.json` | Sample `EvaluatorSpec` for `agentopt eval --judge` and `agentopt evalopt --seed` |
+| `examples/pairs.jsonl` | 8 pairwise human preferences across distinct inputs for `agentopt evalopt` |
+| `examples/skills/concise-coder/SKILL.md` | Sample skill for `--skills`, `--skill-file`, `bench`, and `optimize` |
 
-### Optional Image Viewer
+---
 
-By default the agent has exactly one tool, `bash`. Pass `--view-media` to `agentopt` (REPL or `-p`) or `agentopt eval` (or set `RuntimeConfig(enable_view_media=True)`) to register one more tiny tool, `view_media(path, description?)`. It detects PNG, JPEG, GIF, and WebP by magic bytes, rejects other files and anything over 4 MiB, and returns the image as a native Copilot SDK `ToolBinaryResult` so the model sees it directly. The session allowlist becomes `custom:bash` plus `custom:view_media`.
-
-### Environment Variables
+## Environment Variables
 
 | Variable | Description |
 |---|---|
-| `AGENTOPT_HOME` | Root directory for sessions and auth state (default: `~/.agentopt`) |
-| `AGENTOPT_COPILOT_HOME` | Override the Copilot SDK state directory (default: `$AGENTOPT_HOME/copilot-sdk`) |
-| `AGENTOPT_MODEL` | Default model ID (default: `auto`) |
+| `AGENTOPT_HOME` | Root directory for sessions, staged proposals, and default state (default: `~/.agentopt`) |
+| `AGENTOPT_COPILOT_HOME` | Override the isolated Copilot SDK state directory (default: `$AGENTOPT_HOME/copilot-sdk`) |
+| `AGENTOPT_MODEL` | Default Copilot model ID (default: `auto`) |
+| `AGENTOPT_SHELL` | Default shell override: `auto`, `bash`, `pwsh`, or `powershell` (default: `auto`) |
+| `AGENTOPT_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.agentopt/mcp.json`) |
 
-## Architecture (Phase 1)
-
-1. **System prompt (`src/agentopt/prompt.md`):** ~200 words describing only how the runtime works. All ambient Copilot SDK discovery, repository hooks, skills, and automatic compaction are disabled by default.
-2. **Single shell tool (`src/agentopt/bash.py`):** Runs `bash -lc` (or PowerShell as the `powershell` tool on Windows, see `resolve_shell()`) with model-selected `timeout_s`, kills the whole process group on timeout, saves full outputs to `log/outputs/`, and middle-truncates oversized results with `skip_large_output_processing=True`. The model may also set an optional `background_after_s`: output then goes straight to a log file (`log/outputs/tNNN_cK.log`), and if the command is still running after that many seconds it is left running instead of killed. The result starts with `[running in background pid=<pid> after <N>s; log=<path>]` plus any output so far, and the trajectory `tool_call` event records `backgrounded=true` and the `pid`. Without `background_after_s`, `timeout_s` behaves exactly as before.
-3. **Hybrid SDK loop + editable `transcript.json` (`src/agentopt/harness.py`, `src/agentopt/transcript.py`):** Normal turns stay inside one continuous Copilot SDK session for prompt-cache continuity. When the model edits `transcript.json` via `bash`, the harness adopts the edit into a fresh SDK session via `session.rpc.history.import_conversation` and rolls back automatically if validation fails.
-4. **Per-turn meter (`src/agentopt/meter.py`):** Appends a one-line status summary (turn count, context size, token totals with cached share, elapsed time) after each tool call.
-5. **Structured trajectories (`src/agentopt/trajectory.py`):** Writes `journal.jsonl` per session under `$AGENTOPT_HOME/sessions/` for offline inspection, evaluation, and skill optimization.
+---
 
 ## Development
 
 ```bash
-uv run pytest -q
+uv run pytest -v
 ```
 
-Tests run fully offline with fake Copilot clients. CI (`.github/workflows/ci.yml`) runs `pytest` on Python 3.11 and 3.12 for every push and pull request.
+All 175 unit tests run fully offline with simulated Copilot SDK clients and local loopback stdio/HTTP mock servers. GitHub Actions CI (`.github/workflows/ci.yml`) runs the full suite on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 on every push and pull request.
+
+---
 
 ## Credits & Citations
 
