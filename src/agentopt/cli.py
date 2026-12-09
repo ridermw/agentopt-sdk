@@ -940,7 +940,8 @@ def _emit_headless_json_error(args: argparse.Namespace, exc: BaseException) -> N
             _emit_json_line({"type": "result", **payload, "errors": [message]})
         else:
             print(json.dumps(payload, indent=2), flush=True)
-    except (BrokenPipeError, OSError):
+    except OSError:
+        # The output stream is unavailable; preserve the original failure exit code.
         pass
 
 

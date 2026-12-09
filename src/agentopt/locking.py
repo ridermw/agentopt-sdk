@@ -54,6 +54,7 @@ class SessionLock:
         try:
             _unlock(fh)
         except OSError:
+            # Closing the file below also relinquishes the OS lock.
             pass
         finally:
             fh.close()

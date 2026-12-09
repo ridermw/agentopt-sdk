@@ -18,7 +18,6 @@ import shellcompat as sh
 import agentopt.cli as cli
 import agentopt.harness as harness_mod
 from agentopt.config import RuntimeConfig, agentopt_home, copilot_state_dir, make_session_dir, sessions_root
-from agentopt.harness import AgentOptHarness, mcp_bridge_command, mcp_cli_prompt_line
 from agentopt.locking import LOCK_RELPATH, SessionBusyError, SessionLock
 from agentopt.meter import Meter
 from agentopt.permissions import PermissionPolicy
@@ -52,8 +51,8 @@ def _cfg(workdir: Path, **kw: Any) -> RuntimeConfig:
     return RuntimeConfig(model="auto", workdir=workdir, permission_mode="auto", **kw)
 
 
-def _harness(cfg: RuntimeConfig, session_dir: Path, client: Any, **kw: Any) -> AgentOptHarness:
-    return AgentOptHarness(
+def _harness(cfg: RuntimeConfig, session_dir: Path, client: Any, **kw: Any) -> harness_mod.AgentOptHarness:
+    return harness_mod.AgentOptHarness(
         cfg,
         session_dir=session_dir,
         permission_policy=PermissionPolicy(mode="auto"),
@@ -70,8 +69,9 @@ def _harness(cfg: RuntimeConfig, session_dir: Path, client: Any, **kw: Any) -> A
 @pytest.mark.skipif(not POSIX, reason="POSIX permission bits")
 def test_state_dirs_are_private_on_posix(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir(mode=0o755)
-    os.chmod(home, 0o755)
+    home.mkdir(mode=0o700)
+    os.chmod(home, 0o710)  # Existing directory with an extra group permission.
+    assert _mode(home) == 0o710
     assert agentopt_home() == home
     assert _mode(home) == 0o700
     assert _mode(copilot_state_dir()) == 0o700
@@ -183,7 +183,7 @@ def test_cli_observer_sanitizes_streamed_text_and_tool_descriptions() -> None:
 
 
 def test_mcp_bridge_command_is_absolute() -> None:
-    cmd = mcp_bridge_command(powershell=sh.IS_PS)
+    cmd = harness_mod.mcp_bridge_command(powershell=sh.IS_PS)
     tokens = cmd.split(" ")
     if tokens[0] == "&":
         tokens = tokens[1:]
@@ -200,15 +200,15 @@ def test_mcp_bridge_command_falls_back_to_python_module(tmp_path: Path, monkeypa
     fake_python.parent.mkdir()
     monkeypatch.setattr(harness_mod.sys, "executable", str(fake_python))
     monkeypatch.setattr(harness_mod.shutil, "which", lambda _name: None)
-    bash_cmd = mcp_bridge_command(powershell=False)
+    bash_cmd = harness_mod.mcp_bridge_command(powershell=False)
     assert bash_cmd.endswith("-m agentopt.mcp_bridge")
     assert str(fake_python) in bash_cmd and bash_cmd.startswith("'")  # quoted because of the space
-    ps_cmd = mcp_bridge_command(powershell=True)
+    ps_cmd = harness_mod.mcp_bridge_command(powershell=True)
     assert ps_cmd.startswith("& '") and ps_cmd.endswith("-m agentopt.mcp_bridge")
 
 
 def test_mcp_prompt_line_mentions_absolute_command() -> None:
-    line = mcp_cli_prompt_line(["docs"], command="/abs/bin/agentopt mcp")
+    line = harness_mod.mcp_cli_prompt_line(["docs"], command="/abs/bin/agentopt mcp")
     assert "\n" not in line.strip()
     assert "`agentopt mcp`" in line and "/abs/bin/agentopt mcp" in line
 
@@ -220,7 +220,7 @@ async def test_harness_prompt_uses_resolved_bridge_command(tmp_path: Path) -> No
         await harness.run("hi")
     params = client.sessions[0].params
     prompt = params["system_message"]["content"]
-    expected = mcp_bridge_command(powershell=sh.IS_PS)
+    expected = harness_mod.mcp_bridge_command(powershell=sh.IS_PS)
     assert expected in prompt or expected == "agentopt mcp"
     # Still exactly one model-facing tool.
     assert params["tools"]["available_tools"] == [f"custom:{sh.TOOL}"]
@@ -312,9 +312,9 @@ async def test_switch_session_rotates_lock(tmp_path: Path) -> None:
 
 
 def _patch_cli_harness(monkeypatch: pytest.MonkeyPatch, client: Any) -> None:
-    real = AgentOptHarness
+    real = harness_mod.AgentOptHarness
 
-    def factory(cfg: RuntimeConfig, **kw: Any) -> AgentOptHarness:
+    def factory(cfg: RuntimeConfig, **kw: Any) -> harness_mod.AgentOptHarness:
         return real(cfg, client_factory=lambda _: client, **kw)
 
     monkeypatch.setattr(cli, "AgentOptHarness", factory)
@@ -587,7 +587,7 @@ def _command_script(n: int) -> list[dict[str, Any]]:
     return steps
 
 
-def _assert_budget_stop(harness: AgentOptHarness, res: Any, needle: str) -> None:
+def _assert_budget_stop(harness: harness_mod.AgentOptHarness, res: Any, needle: str) -> None:
     assert res.budget_exceeded and needle in res.budget_exceeded
     assert any(e.startswith("budget_exceeded") for e in res.errors)
     kinds = [e["kind"] for e in harness.trajectory.read_all()]
@@ -737,7 +737,7 @@ def test_mcp_bridge_command_quotes_executable_apostrophes(tmp_path: Path, monkey
     exe = scripts / ("agentopt.exe" if os.name == "nt" else "agentopt")
     exe.touch()
     monkeypatch.setattr(harness_mod.sys, "executable", str(scripts / "python"))
-    assert mcp_bridge_command(powershell=True) == "& '" + str(exe).replace("'", "''") + "' mcp"
+    assert harness_mod.mcp_bridge_command(powershell=True) == "& '" + str(exe).replace("'", "''") + "' mcp"
 
 
 async def test_programmatic_mcp_config_follows_lock(tmp_path: Path) -> None:

@@ -876,9 +876,10 @@ class _TurnState:
         self._abort_scheduled = True
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self.harness._session.abort())
         except RuntimeError:
-            pass
+            # No running loop to schedule the SDK abort; the budget stop still takes effect.
+            return
+        loop.create_task(self.harness._session.abort())
 
     def request_budget_stop(self) -> None:
         """Stop the turn: the budget is spent and the model asked for more work."""
