@@ -17,6 +17,7 @@ from agentopt.tasks import EvalTask
 _SECRET_PATTERNS = [
     re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{20,})\b"),
     re.compile(r"\b(github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\bsk-or-v1-[0-9a-f]{64}\b"),  # OpenRouter
     # OpenAI/Anthropic-style keys: sk-proj-..., sk-ant-..., sk-svcacct-..., sk-admin-..., or a legacy
     # sk-<20+ alphanumerics>. Ordinary hyphenated prose such as "sk-not-a-secret" is left alone.
     re.compile(

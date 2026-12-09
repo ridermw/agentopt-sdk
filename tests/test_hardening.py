@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,7 +31,7 @@ from agentopt.skillopt import (
     parse_edit_proposal,
 )
 from agentopt.sleep import redact_secrets
-from agentopt.terminal import sanitize_terminal_text
+from agentopt.terminal import TerminalSanitizer, sanitize_terminal_text
 from test_harness import FakeClient, FakeSession
 
 POSIX = os.name != "nt"
@@ -131,9 +133,14 @@ def test_sanitize_terminal_text_keeps_sgr_colors() -> None:
     assert sanitize_terminal_text("") == ""
 
 
-def test_cli_observer_sanitizes_streamed_text_and_tool_descriptions() -> None:
-    import io
+def test_terminal_sanitizer_handles_arbitrary_chunk_boundaries() -> None:
+    raw = "a\x1b]title\x1b\\b\x90hidden\x9cc\x1b[2J\x1b[1;31mred\x9b0m\r\n"
+    expected = "abc\x1b[1;31mred\x1b[0m\n"
+    sanitizer = TerminalSanitizer()
+    assert "".join(sanitizer.feed(ch) for ch in raw) == expected
 
+
+def test_cli_observer_sanitizes_streamed_text_and_tool_descriptions() -> None:
     from rich.console import Console
 
     out_buf, err_buf = io.StringIO(), io.StringIO()
@@ -141,6 +148,12 @@ def test_cli_observer_sanitizes_streamed_text_and_tool_descriptions() -> None:
     err = Console(file=err_buf, force_terminal=False, width=200)
     observe = cli._make_observer(err, stream_text_to=out)
     observe("text_delta", {"delta": "hi\x1b]0;pwned\x07 there\x1b[2J"})
+    observe("text_delta", {"delta": "\x1b]0;hidden"})
+    observe("text_delta", {"delta": " title\x07visible"})
+    observe("text_delta", {"delta": "\x1b]dangling"})
+    observe("turn_start", {})
+    observe("text_delta", {"delta": "next"})
+    assert out_buf.getvalue() == "hi therevisiblenext"
     observe("tool_start", {"description": "List [bold]files\x1b]52;c;eA==\x07", "timeout_s": 5})
     observe("error", {"message": "boom\x1b[H"})
     assert "\x1b" not in out_buf.getvalue() and "hi there" in out_buf.getvalue()
@@ -235,6 +248,31 @@ async def test_harness_holds_session_lock_until_close(tmp_path: Path) -> None:
     SessionLock(sess).acquire().release()
 
 
+@pytest.mark.parametrize("stage", ["disconnect", "delete_session", "stop"])
+async def test_close_releases_lock_when_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    sess = tmp_path / "session"
+    client = FakeClient([[{"reply": "ok"}]])
+    harness = _harness(_cfg(tmp_path), sess, client)
+    await harness.start()
+    await harness.run("hi")
+    entered = asyncio.Event()
+
+    async def block(*_: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client.sessions[0] if stage == "disconnect" else client, stage, block)
+    closing = asyncio.create_task(harness.close())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    with pytest.raises(SessionBusyError):
+        SessionLock(sess).acquire()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    SessionLock(sess).acquire().release()
+    await harness.close()
+
+
 async def test_switch_session_rotates_lock(tmp_path: Path) -> None:
     sess_a, sess_b = tmp_path / "a", tmp_path / "b"
     client = FakeClient(scripts=[[{"reply": "one"}], [{"reply": "two"}]])
@@ -272,6 +310,35 @@ def _run_main(argv: list[str]) -> int:
     with pytest.raises(SystemExit) as exc_info:
         cli.main(argv)
     return int(exc_info.value.code or 0)
+
+
+@pytest.mark.parametrize("flag", ["--json", "--stream-json"])
+@pytest.mark.parametrize("tty", [True, False])
+def test_headless_permissions_keep_stdout_machine_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], flag: str, tty: bool
+) -> None:
+    from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+
+    stdin = io.StringIO("y\n")
+    monkeypatch.setattr(stdin, "isatty", lambda: tty)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.chdir(tmp_path)
+    send = FakeSession.send_and_wait
+
+    async def request_then_send(self: FakeSession, prompt: str) -> Any:
+        decide = self.params["permissions"]["on_request"]
+        result = decide(SimpleNamespace(kind="custom-tool", tool_name="demo"), {})
+        assert isinstance(result, PermissionDecisionApproveOnce if tty else PermissionDecisionReject)
+        return await send(self, prompt)
+
+    monkeypatch.setattr(FakeSession, "send_and_wait", request_then_send)
+    _patch_cli_harness(monkeypatch, FakeClient([[{"reply": "done"}]]))
+    assert _run_main(["-p", "hi", flag, "--permissions", "interactive"]) == 0
+    captured = capsys.readouterr()
+    results = [json.loads(line) for line in captured.out.splitlines()] if flag == "--stream-json" else [json.loads(captured.out)]
+    assert results[-1]["reply"] == "done"
+    assert ("Approve?" in captured.err) == tty
+    assert (stdin.tell() > 0) == tty
 
 
 def test_json_success_includes_ok_true(
@@ -469,11 +536,12 @@ def test_optimize_skill_exposes_parse_retries() -> None:
         "sk-proj-AbCdEf0123456789_ghIJklMNop-qrST",
         "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-BBBB_cc",
         "sk-svcacct-0123456789abcdefghijKLMN",
+        "sk-or-v1-" + "0123456789abcdef" * 4,
         "sk-ABCDEFGHIJKLMNOPQRSTuvwx1234",
     ],
 )
 def test_sk_keys_are_redacted(secret: str) -> None:
-    out = redact_secrets(f"key={secret} trailing")
+    out = redact_secrets(f"found {secret} trailing")
     assert secret not in out and "[REDACTED]" in out and out.endswith(" trailing")
 
 
@@ -485,6 +553,7 @@ def test_sk_keys_are_redacted(secret: str) -> None:
         "task-abcdefghijklmnopqrstuvwxyz0123",
         "risk-assessment-for-the-quarterly-planning-cycle",
         "sk-short",
+        "sk-or-v1-not-a-key",
     ],
 )
 def test_sk_prose_is_not_redacted(prose: str) -> None:

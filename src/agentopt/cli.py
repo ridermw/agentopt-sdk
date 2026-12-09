@@ -53,7 +53,7 @@ from agentopt.repl import (
     run_turn_interruptible,
 )
 from agentopt.tasks import load_task_suite
-from agentopt.terminal import sanitize_terminal_text
+from agentopt.terminal import TerminalSanitizer, sanitize_terminal_text
 
 # The interactive REPL lives in agentopt.repl; these names stay importable from agentopt.cli.
 __all__ = [
@@ -373,9 +373,14 @@ def _make_stream_json_observer() -> Any:
 
 
 def _make_observer(err_console: Console, *, stream_text_to: Console | None) -> Any:
+    sanitizer = TerminalSanitizer()
+
     def observe(kind: str, data: dict[str, Any]) -> None:
-        if kind == "text_delta" and stream_text_to is not None:
-            stream_text_to.print(sanitize_terminal_text(data["delta"]), end="", markup=False, highlight=False)
+        nonlocal sanitizer
+        if kind == "turn_start":
+            sanitizer = TerminalSanitizer()
+        elif kind == "text_delta" and stream_text_to is not None:
+            stream_text_to.print(sanitizer.feed(data["delta"]), end="", markup=False, highlight=False)
         elif kind == "tool_start":
             desc = escape(sanitize_terminal_text(str(data.get("description") or data.get("command", ""))))
             if data.get("background_after_s"):

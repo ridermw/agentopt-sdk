@@ -365,18 +365,16 @@ class AgentOptHarness:
         return await _list_models(copilot_state_dir(self.config.copilot_home))
 
     async def close(self) -> None:
-        if self._session is not None:
-            with contextlib.suppress(Exception):
-                await self._session.disconnect()
-            with contextlib.suppress(Exception):
+        try:
+            await self._destroy_session()
+        finally:
+            try:
                 if self._client is not None:
-                    await self._client.delete_session(self._session.session_id)
-            self._session = None
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.stop()
-            self._client = None
-        self._lock.release()
+                    with contextlib.suppress(Exception):
+                        await self._client.stop()
+            finally:
+                self._client = None
+                self._lock.release()
 
     async def __aenter__(self) -> "AgentOptHarness":
         await self.start()
@@ -718,11 +716,13 @@ class AgentOptHarness:
             return
         old = self._session
         self._session = None
-        with contextlib.suppress(Exception):
-            await old.disconnect()
-        with contextlib.suppress(Exception):
-            if self._client is not None:
-                await self._client.delete_session(old.session_id)
+        try:
+            with contextlib.suppress(Exception):
+                await old.disconnect()
+        finally:
+            with contextlib.suppress(Exception):
+                if self._client is not None:
+                    await self._client.delete_session(old.session_id)
 
     async def run(self, user_prompt: str) -> RunResult:
         """Run one user prompt through the native Copilot SDK agent loop."""
@@ -903,6 +903,7 @@ class _TurnState:
             return
 
         if kind == "assistant.turn_start":
+            self.harness._emit("turn_start")
             self._message_requested_tools = False
         elif kind == "assistant.message_delta":
             delta = str(data.get("deltaContent") or "")
