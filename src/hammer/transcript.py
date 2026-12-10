@@ -113,13 +113,27 @@ def _assistant_events(index: int, content_str: str, raw_calls: Any) -> list[dict
     return events
 
 
+def count_inline_images(items: list[dict[str, Any]]) -> int:
+    """Count inline image_url/input_image parts across transcript *items*."""
+    total = 0
+    for item in items:
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                total += 1
+    return total
+
+
 def prune_inline_images(items: list[dict[str, Any]], max_inline_images: int) -> tuple[list[dict[str, Any]], int]:
     """Keep only the newest *max_inline_images* inline image parts; replace older ones with text notes.
 
     Does not mutate *items*. Older image blobs stay recoverable from disk or pre-edit archives.
+    ``max_inline_images=0`` prunes all inline image parts.
     """
-    if max_inline_images < 1:
-        raise ValueError("max_inline_images must be >= 1")
+    if max_inline_images < 0:
+        raise ValueError("max_inline_images must be >= 0")
     positions: list[tuple[int, int]] = []
     for item_idx, item in enumerate(items):
         content = item.get("content") if isinstance(item, dict) else None

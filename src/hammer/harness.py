@@ -54,7 +54,7 @@ from hammer.locking import SessionBusyError, SessionLock
 from hammer.meter import Meter
 from hammer.permissions import PermissionPolicy
 from hammer.trajectory import TrajectoryLogger
-from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, prune_inline_images, write_json_atomic
+from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, count_inline_images, items_to_sdk_events, prune_inline_images, write_json_atomic
 
 
 # Shell commands can occupy every default executor worker while waiting for termination.
@@ -277,6 +277,8 @@ class HammerHarness:
         self.prompt = prompt
         self.meter = Meter()
         self._tool_call_seq = 0
+        self._session_inline_images = 0
+        self._recent_media = []
 
     @property
     def mcp_servers(self) -> dict[str, Any] | None:
@@ -786,7 +788,7 @@ class HammerHarness:
             self.transcript.save(mark_good=True)
 
             max_imgs = self.config.max_inline_images
-            if ok and binaries:
+            if ok and binaries and max_imgs is not None and max_imgs >= 1:
                 for b in binaries:
                     self._session_inline_images += 1
                     self._recent_media.append(
@@ -797,10 +799,11 @@ class HammerHarness:
                             "displayName": b.description or Path(str(path or "image")).name,
                         }
                     )
-                if max_imgs is not None and max_imgs >= 1 and len(self._recent_media) > max_imgs:
+                if len(self._recent_media) > max_imgs:
                     self._recent_media = self._recent_media[-max_imgs:]
-                if max_imgs is not None and max_imgs >= 1 and self._session_inline_images > max_imgs and state is not None:
+                if self._session_inline_images > max_imgs and state is not None:
                     state.reload_attachments = list(self._recent_media[-max_imgs:])
+                    state.is_image_prune_reload = True
                     state.reload_note = (
                         f"[harness] pruned older inline images (kept newest {max_imgs} inline; "
                         f"earlier file paths remain in transcript.json and on disk).\n{meter_line}"
@@ -909,7 +912,12 @@ class HammerHarness:
             available_tools.append("skill")
         return definitions, available_tools
 
-    async def _create_sdk_session(self, *, import_items: list[dict[str, Any]] | None = None) -> Any:
+    async def _create_sdk_session(
+        self,
+        *,
+        import_items: list[dict[str, Any]] | None = None,
+        reserve_inline_images: int = 0,
+    ) -> Any:
         assert self._client is not None
         definitions, available_tools = self._tool_setup()
         skills_cfg: dict[str, Any] = (
@@ -954,8 +962,10 @@ class HammerHarness:
                 items_for_sdk = import_items
                 max_imgs = self.config.max_inline_images
                 if max_imgs is not None and max_imgs >= 1:
-                    items_for_sdk, _ = prune_inline_images(import_items, max_imgs)
+                    history_budget = max(0, max_imgs - max(0, reserve_inline_images))
+                    items_for_sdk, _ = prune_inline_images(import_items, history_budget)
                 await self._import_transcript(session, items_for_sdk)
+                self._session_inline_images = count_inline_images(items_for_sdk)
         except BaseException:
             await self._dispose_session(session)
             raise
@@ -988,6 +998,7 @@ class HammerHarness:
         """Run one user prompt through the native Copilot SDK agent loop."""
         await self.start()
         reloads = 0
+        transcript_reloads = 0
         errors: list[str] = []
         budget_reason: str | None = None
         self._budget_base = (self.meter.turns, self.meter.input_tokens + self.meter.output_tokens)
@@ -1014,14 +1025,21 @@ class HammerHarness:
             self._active_state = state
             if self._session is None or items_to_import is not None:
                 await self._destroy_session()
+                reserve_imgs = len(pending_attachments) if pending_attachments else 0
                 try:
-                    self._session = await self._create_sdk_session(import_items=items_to_import)
+                    self._session = await self._create_sdk_session(
+                        import_items=items_to_import,
+                        reserve_inline_images=reserve_imgs,
+                    )
                 except Exception as exc:
                     if self.transcript.edited_pending and self.transcript.rollback_last_good():
                         errors.append(f"Edited transcript rejected by SDK ({exc}); rolled back to last good state.")
                         self.trajectory.record("transcript_rollback", error=str(exc))
                         self._emit("transcript_rollback", error=str(exc))
-                        self._session = await self._create_sdk_session(import_items=list(self.transcript.items))
+                        self._session = await self._create_sdk_session(
+                            import_items=list(self.transcript.items),
+                            reserve_inline_images=reserve_imgs,
+                        )
                         pending_prompt = (
                             f"[harness] Your edited transcript.json was rejected ({exc}); "
                             "restored the previous transcript. Please continue."
@@ -1054,10 +1072,12 @@ class HammerHarness:
 
             if state.reload_requested:
                 reloads += 1
-                if reloads > self.config.max_reloads:
-                    terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
-                    errors.append(terminal_error)
-                    break
+                if not state.is_image_prune_reload:
+                    transcript_reloads += 1
+                    if transcript_reloads > self.config.max_reloads:
+                        terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
+                        errors.append(terminal_error)
+                        break
                 # Next loop creates a fresh SDK session importing the edited transcript.json,
                 # then sends the harness reload note as the continuation trigger.
                 items_to_import = list(self.transcript.items)
@@ -1132,6 +1152,7 @@ class _TurnState:
         self.reload_requested = False
         self.reload_note = ""
         self.reload_attachments: list[dict[str, Any]] = []
+        self.is_image_prune_reload = False
         self.final_text = ""
         self.errors: list[str] = []
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None

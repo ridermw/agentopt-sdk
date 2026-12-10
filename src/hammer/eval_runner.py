@@ -84,29 +84,45 @@ class SuiteReport:
         }
 
 
-def _collect_judge_images(task: EvalTask, workdir: Path, events: list[dict[str, Any]]) -> list[Path]:
-    """Resolve optional visual artifacts to attach to CopilotJudge.score."""
-    meta = task.metadata if isinstance(task.metadata, dict) else {}
-    raw_paths: list[str] = []
-    for item in meta.get("judge_images") or []:
-        if isinstance(item, str) and item.strip():
-            raw_paths.append(item.strip())
-    if meta.get("judge_attach_viewed_images"):
-        for ev in events:
-            if ev.get("kind") == "tool_call" and ev.get("tool") == "view_media" and ev.get("success") and ev.get("path"):
-                raw_paths.append(str(ev["path"]))
+def _collect_judge_images(
+    task: EvalTask, workdir: Path, events: list[dict[str, Any]]
+) -> tuple[list[Path], list[str]]:
+    """Resolve optional visual artifacts to attach to CopilotJudge.score.
 
+    Returns ``(resolved_paths, missing_explicit_paths)``. Explicitly configured
+    ``task.metadata["judge_images"]`` that are absent are reported in the second list
+    so visual evals fail closed instead of silently grading text-only.
+    """
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
     seen: set[Path] = set()
     resolved: list[Path] = []
-    for raw in raw_paths:
+    missing_explicit: list[str] = []
+
+    def _resolve(raw: str) -> Path:
         p = Path(raw).expanduser()
         if not p.is_absolute():
             p = workdir / p
-        p = p.resolve()
-        if p.is_file() and p not in seen:
+        return p.resolve()
+
+    for item in meta.get("judge_images") or []:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = _resolve(item.strip())
+        if not p.is_file():
+            missing_explicit.append(item.strip())
+            continue
+        if p not in seen:
             seen.add(p)
             resolved.append(p)
-    return resolved
+
+    if meta.get("judge_attach_viewed_images"):
+        for ev in events:
+            if ev.get("kind") == "tool_call" and ev.get("tool") == "view_media" and ev.get("success") and ev.get("path"):
+                p = _resolve(str(ev["path"]))
+                if p.is_file() and p not in seen:
+                    seen.add(p)
+                    resolved.append(p)
+    return resolved, missing_explicit
 
 
 async def _run_single_rollout(
@@ -202,8 +218,24 @@ async def _run_single_rollout(
             skills_read=used_skills,
         )
 
-        judge_images = _collect_judge_images(task, workdir, events) if judge is not None else []
-        if judge is not None and det_score is None:
+        judge_images, missing_judge_images = _collect_judge_images(task, workdir, events) if judge is not None else ([], [])
+        if judge is not None and missing_judge_images:
+            j_score = EvalScore(
+                0.0,
+                0.0,
+                f"missing required judge_images: {', '.join(missing_judge_images)}",
+                details={"missing_judge_images": missing_judge_images},
+            )
+            if det_score is None:
+                score = j_score
+            else:
+                score = EvalScore(
+                    hard=0.0,
+                    soft=round(0.5 * det_score.soft, 4),
+                    rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
+                    details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+                )
+        elif judge is not None and det_score is None:
             score = await judge.score(task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir)
         elif judge is not None and det_score is not None:
             j_score = await judge.score(task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir)

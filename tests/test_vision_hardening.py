@@ -60,8 +60,17 @@ def test_prune_inline_images_keeps_newest_and_does_not_mutate():
     unchanged, dropped2 = prune_inline_images(items, 5)
     assert dropped2 == 0 and len(unchanged) == len(items)
 
+    all_pruned, dropped_all = prune_inline_images(items, 0)
+    assert dropped_all == 3
+    assert all(
+        part.get("type") != "image_url" and part.get("type") != "input_image"
+        for it in all_pruned
+        if isinstance(it.get("content"), list)
+        for part in it["content"]
+    )
+
     with pytest.raises(ValueError):
-        prune_inline_images(items, 0)
+        prune_inline_images(items, -1)
 
 
 async def test_view_media_prunes_older_inline_images_on_reload(tmp_path: Path):
@@ -125,6 +134,97 @@ async def test_view_media_prunes_older_inline_images_on_reload(tmp_path: Path):
     assert sent_attachments[1] is not None
     assert [a["displayName"] for a in sent_attachments[1]] == ["shot2.png", "shot3.png"]
     assert "pruned older inline images (kept newest 2 inline" in client.sessions[1].prompts_received[0]
+
+
+async def test_view_media_unlimited_does_not_retain_media_and_pruning_ignores_max_reloads(tmp_path: Path):
+    shots = [_write_png(tmp_path / f"s{i}.png", (i * 50, 10, 10)) for i in range(4)]
+
+    class ViewClient(FakeClient):
+        async def create_session(self, **params: Any) -> Any:
+            session = await super().create_session(**params)
+            tools = {t.name: t for t in params["tools"]["definitions"]}
+
+            async def custom_send(prompt: str, *, attachments=None, **kwargs: Any) -> Any:
+                session.prompts_received.append(prompt)
+                while session._script and not session.aborted:
+                    step = session._script.pop(0)
+                    session._emit("assistant.turn_start", {})
+                    if "view" in step:
+                        cid = step["call_id"]
+                        args = {"path": str(step["view"])}
+                        session._emit(
+                            "assistant.message",
+                            {"content": "", "toolRequests": [{"toolCallId": cid, "name": "view_media", "arguments": args}]},
+                        )
+                        inv = ToolInvocation(session_id=session.session_id, tool_call_id=cid, tool_name="view_media", arguments=args)
+                        res = await tools["view_media"].handler(inv)
+                        session._emit("tool.execution_complete", {"toolCallId": cid, "success": res.result_type == "success"})
+                        await asyncio.sleep(0)
+                        if session.aborted:
+                            raise RuntimeError("aborted for reload")
+                    else:
+                        session._emit("assistant.message", {"content": step["reply"], "toolRequests": []})
+                        return SimpleNamespace(data=SimpleNamespace(content=step["reply"]))
+                return None
+
+            session.send_and_wait = custom_send
+            return session
+
+    # Unlimited mode retains zero media payloads in _recent_media.
+    c_unlim = ViewClient([[{"view": shots[0], "call_id": "u1"}, {"reply": "ok"}]])
+    cfg_unlim = RuntimeConfig(workdir=tmp_path, permission_mode="auto", enable_view_media=True, max_inline_images=None)
+    async with HammerHarness(cfg_unlim, session_dir=tmp_path / "sess_unlim", client_factory=lambda _: c_unlim) as h:
+        assert (await h.run("view one")).reply == "ok"
+        assert h._recent_media == []
+
+    # Image pruning reloads do not exhaust max_reloads=1 even with 3 maintenance reloads.
+    c_many = ViewClient(
+        [
+            [{"view": shots[0], "call_id": "m1"}, {"view": shots[1], "call_id": "m2"}],
+            [{"view": shots[2], "call_id": "m3"}],
+            [{"view": shots[3], "call_id": "m4"}],
+            [{"reply": "all 4 viewed"}],
+        ]
+    )
+    cfg_many = RuntimeConfig(workdir=tmp_path, permission_mode="auto", enable_view_media=True, max_inline_images=1, max_reloads=1)
+    async with HammerHarness(cfg_many, session_dir=tmp_path / "sess_many", client_factory=lambda _: c_many) as h:
+        res = await h.run("view 4 shots")
+    assert res.reply == "all 4 viewed" and res.reloads == 3 and not res.errors
+
+    # Imported inline images count toward max_inline_images and are pruned when view_media exceeds the cap.
+    sess_dir = tmp_path / "sess_imported"
+    sess_dir.mkdir(mode=0o700)
+    (sess_dir / "transcript.json").write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+                        ],
+                    },
+                    {"role": "assistant", "content": "noted"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_imp = ViewClient(
+        [
+            [{"view": shots[0], "call_id": "i1"}],
+            [{"reply": "combined budget respected"}],
+        ]
+    )
+    cfg_imp = RuntimeConfig(workdir=tmp_path, permission_mode="auto", enable_view_media=True, max_inline_images=2)
+    async with HammerHarness(cfg_imp, session_dir=sess_dir, client_factory=lambda _: c_imp) as h:
+        res_imp = await h.run("view another shot")
+    assert res_imp.reply == "combined budget respected" and res_imp.reloads == 1
+    # Second session imported at most 1 historical image (2 budget - 1 pending attachment = 1).
+    second_imported = c_imp.sessions[1].rpc.history.imported[-1]
+    imported_blobs = sum(len(e["data"].get("attachments") or []) for e in second_imported if e["type"] == "user.message")
+    assert imported_blobs == 1
 
 
 async def test_multimodal_caller_and_judge_cache_invalidation_and_eval_runner(tmp_path: Path):
@@ -214,6 +314,25 @@ async def test_multimodal_caller_and_judge_cache_invalidation_and_eval_runner(tm
     )
     assert report.passed == 1
     assert eval_calls and eval_calls[0][0]["displayName"] == "ui.png"
+
+    # Missing explicit judge_images must fail closed rather than silently grading text-only.
+    eval_calls.clear()
+    missing_task = EvalTask(
+        id="ui-missing",
+        prompt="check missing ui",
+        split="dev",
+        metadata={"judge_images": ["does-not-exist.png"]},
+    )
+    missing_report = await run_eval_suite(
+        [missing_task],
+        judge_spec=spec,
+        isolated_workdir=False,
+        base_workdir=tmp_path,
+        client_factory=lambda _: EvalAndJudgeClient([[{"reply": "done"}]]),
+    )
+    assert missing_report.passed == 0
+    assert "missing required judge_images" in missing_report.outcomes[0].score.rationale
+    assert eval_calls == []
 
 
 def test_max_inline_images_cli_and_env(monkeypatch):
