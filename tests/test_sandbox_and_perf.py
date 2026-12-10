@@ -22,6 +22,7 @@ from hammer.sandbox import (
     build_bwrap_argv,
     build_seatbelt_profile,
     default_sandbox,
+    sanitize_sandbox_env,
     validate_sandbox,
     wrap_shell_argv,
 )
@@ -123,6 +124,8 @@ def test_bwrap_argv_construction(tmp_path: Path):
         home=home,
     )
     assert argv[0] == "/usr/bin/bwrap"
+    assert "--unshare-pid" in argv
+    assert argv.index("--unshare-pid") < argv.index("--proc")
     assert "--ro-bind" in argv
     assert "--unshare-net" in argv
     assert "--bind" in argv and str(wd.resolve()) in argv
@@ -131,6 +134,120 @@ def test_bwrap_argv_construction(tmp_path: Path):
     assert "--tmpfs" in argv and str(ssh_dir.resolve()) in argv
     assert str(netrc.resolve()) in argv
     assert argv[-4:] == ["--", "bash", "-lc", "echo hi"]
+
+    # Narrow child exception inside ~/.ssh must be bound AFTER --tmpfs ~/.ssh so sibling secrets stay masked.
+    known_hosts = ssh_dir / "known_hosts"
+    known_hosts.write_text("github.com ssh-ed25519 AAA\n", encoding="utf-8")
+    cfg_narrow = SandboxConfig(mode="os", allow_paths=(known_hosts,))
+    argv_narrow = build_bwrap_argv(
+        ["bash", "-lc", "cat ~/.ssh/known_hosts"],
+        bwrap_exe="/usr/bin/bwrap",
+        workdir=wd,
+        config=cfg_narrow,
+        home=home,
+    )
+    tmpfs_idx = argv_narrow.index(str(ssh_dir.resolve()))
+    known_idx = argv_narrow.index(str(known_hosts.resolve()))
+    assert tmpfs_idx < known_idx
+
+
+def test_sandbox_env_sanitization_and_symlink_retarget_rejection(tmp_path: Path):
+    cleaned = sanitize_sandbox_env(
+        {
+            "PATH": "/usr/bin",
+            "HOME": "/home/user",
+            "COPILOT_GITHUB_TOKEN": "ghu_secret",
+            "GH_TOKEN": "ghp_secret",
+            "GITHUB_TOKEN": "ghs_secret",
+            "AWS_SECRET_ACCESS_KEY": "aws_secret",
+            "CUSTOM_API_KEY": "sk-secret",
+            "UV_INDEX_FOO_PASSWORD": "pw",
+            "HAMMER_MODEL": "auto",
+        }
+    )
+    assert cleaned == {"PATH": "/usr/bin", "HOME": "/home/user", "HAMMER_MODEL": "auto"}
+
+    # Pinning prevents symlink retargeting of an absent allow_path.
+    wd = tmp_path / "work"
+    wd.mkdir()
+    target_home = tmp_path / "fake_home"
+    target_home.mkdir()
+    absent_cache = wd / "cache"
+    cfg = SandboxConfig(mode="os", allow_paths=(absent_cache,))
+    assert cfg.verify_allow_targets() == (absent_cache.resolve(strict=False),)
+
+    # Simulate model creating a symlink from absent_cache -> target_home.
+    try:
+        absent_cache.symlink_to(target_home)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform/runner")
+    with pytest.raises(SandboxError, match="retargeted"):
+        cfg.verify_allow_targets()
+    with pytest.raises(SandboxError, match="retargeted"):
+        build_seatbelt_profile(workdir=wd, config=cfg, home=target_home)
+    with pytest.raises(SandboxError, match="retargeted"):
+        build_bwrap_argv(["bash", "-lc", "id"], bwrap_exe="/usr/bin/bwrap", workdir=wd, config=cfg, home=target_home)
+
+
+def test_seatbelt_narrow_child_exception_inside_sensitive_dir(tmp_path: Path):
+    home = tmp_path / "home"
+    ssh_dir = home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    known = ssh_dir / "known_hosts"
+    known.write_text("known\n", encoding="utf-8")
+    wd = tmp_path / "work"
+    wd.mkdir()
+
+    cfg = SandboxConfig(mode="os", allow_paths=(known,))
+    profile = build_seatbelt_profile(workdir=wd, config=cfg, home=home)
+    deny_pos = profile.index("(deny file-read*")
+    allow_narrow_pos = profile.index(f"(subpath {sandbox_mod._sbpl_quote(known.resolve())})", deny_pos)
+    assert deny_pos < allow_narrow_pos
+    assert f"(literal {sandbox_mod._sbpl_quote(ssh_dir.resolve())})" in profile[deny_pos:]
+
+
+async def test_eval_runner_propagates_sandbox_to_setup_and_composite_verifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seen_sandboxes: list[SandboxConfig | None] = []
+    orig_run_bash_sync = bash_mod.run_bash_sync
+
+    def spy_run_bash_sync(command: str, **kwargs: Any):
+        seen_sandboxes.append(kwargs.get("sandbox"))
+        kwargs["sandbox"] = None  # don't invoke real OS sandbox in cross-platform unit test
+        return orig_run_bash_sync(command, **kwargs)
+
+    monkeypatch.setattr(eval_runner_mod, "run_bash_sync", spy_run_bash_sync)
+    monkeypatch.setattr(eval_runner_mod, "validate_sandbox", lambda cfg, **kw: ("seatbelt", "/usr/bin/sandbox-exec"))
+    from hammer import evaluators as evaluators_mod
+
+    monkeypatch.setattr(evaluators_mod, "run_bash_sync", spy_run_bash_sync)
+    monkeypatch.setattr(sandbox_mod, "detect_sandbox_backend", lambda platform=None: ("seatbelt", "/usr/bin/sandbox-exec"))
+
+    task = EvalTask(
+        id="sandbox-prop",
+        prompt="done",
+        setup_cmd="echo setup > setup.txt",
+        verifier={
+            "type": "composite",
+            "checks": [
+                {"type": "shell", "command": "echo verify"},
+                {"type": "contains", "expected": "ok"},
+            ],
+        },
+    )
+    client = FakeClient([[{"reply": "ok"}]])
+    report = await eval_runner_mod.run_eval_suite(
+        [task],
+        isolated_workdir=False,
+        base_workdir=tmp_path,
+        client_factory=lambda _: client,
+        sandbox="os",
+        sandbox_no_network=True,
+    )
+    assert report.passed == 1
+    assert len(seen_sandboxes) == 2
+    assert all(s is not None and s.enabled and s.no_network for s in seen_sandboxes)
 
 
 def test_wrap_shell_argv_passthrough_when_off(tmp_path: Path):
@@ -214,6 +331,52 @@ def test_real_macos_seatbelt_enforcement(tmp_path: Path):
     finally:
         srv.close()
     assert r_net.exit_code != 0
+
+    # 6. Sensitive environment tokens are stripped in both foreground and background-handoff paths.
+    env_with_secret = {**os.environ, "COPILOT_GITHUB_TOKEN": "ghu_leaked_secret", "GH_TOKEN": "ghp_leaked_secret"}
+    r_env_fg = bash_mod.run_bash_sync(
+        'echo "FG:${COPILOT_GITHUB_TOKEN:-empty}:${GH_TOKEN:-empty}"',
+        workdir=wd,
+        shell="bash",
+        env=env_with_secret,
+        sandbox=cfg,
+        copilot_home=secret_dir,
+    )
+    assert r_env_fg.exit_code == 0 and "FG:empty:empty" in r_env_fg.raw_output
+    assert "leaked_secret" not in r_env_fg.raw_output
+
+    r_env_bg = bash_mod.run_bash_sync(
+        'echo "BG:${COPILOT_GITHUB_TOKEN:-empty}:${GH_TOKEN:-empty}"',
+        workdir=wd,
+        shell="bash",
+        env=env_with_secret,
+        background_after_s=5,
+        sandbox=cfg,
+        copilot_home=secret_dir,
+    )
+    assert r_env_bg.exit_code == 0 and "BG:empty:empty" in r_env_bg.raw_output
+    assert "leaked_secret" not in r_env_bg.raw_output
+
+    # 7. Narrow child exception inside a denied sensitive dir allows that child while keeping sibling blocked.
+    narrow_file = secret_dir / "allowed_child.txt"
+    narrow_file.write_text("NARROW_CHILD_OK\n", encoding="utf-8")
+    cfg_narrow = SandboxConfig(mode="os", allow_paths=(narrow_file,))
+    r_narrow_ok = bash_mod.run_bash_sync(
+        f"cat '{narrow_file}'",
+        workdir=wd,
+        shell="bash",
+        sandbox=cfg_narrow,
+        copilot_home=secret_dir,
+    )
+    assert r_narrow_ok.exit_code == 0 and "NARROW_CHILD_OK" in r_narrow_ok.raw_output
+    r_sibling_denied = bash_mod.run_bash_sync(
+        f"cat '{secret_file}'",
+        workdir=wd,
+        shell="bash",
+        sandbox=cfg_narrow,
+        copilot_home=secret_dir,
+    )
+    assert r_sibling_denied.exit_code != 0 and "TOP_SECRET_TOKEN" not in r_sibling_denied.raw_output
 
 
 async def test_harness_start_fails_closed_when_sandbox_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

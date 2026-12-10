@@ -11,9 +11,9 @@ import os
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 
 SANDBOX_CHOICES = ("off", "os")
@@ -31,6 +31,44 @@ DEFAULT_DENY_HOME_RELATIVE: tuple[str, ...] = (
     ".copilot",
     ".freehand",
     ".hammer/copilot-sdk",
+)
+
+# Exact environment variable names stripped from sandboxed child shells.
+SENSITIVE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_ACCESS_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_API_TOKEN",
+        "TWINE_PASSWORD",
+        "UV_PUBLISH_TOKEN",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "NETRC",
+    }
+)
+
+# Uppercase suffixes indicating credential/secret env vars stripped from sandboxed children.
+SENSITIVE_ENV_SUFFIXES: tuple[str, ...] = (
+    "_TOKEN",
+    "_SECRET",
+    "_API_KEY",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
 )
 
 
@@ -53,22 +91,53 @@ def default_sandbox(fallback: str = "off") -> str:
     return fallback
 
 
+def is_sensitive_env_var(name: str) -> bool:
+    upper = name.upper()
+    return upper in SENSITIVE_ENV_NAMES or upper.endswith(SENSITIVE_ENV_SUFFIXES)
+
+
+def sanitize_sandbox_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of *env* (or ``os.environ``) with auth/credential variables removed."""
+    source = os.environ if env is None else env
+    return {k: v for k, v in source.items() if not is_sensitive_env_var(k)}
+
+
 @dataclass(frozen=True)
 class SandboxConfig:
-    """Native OS sandbox policy for child shell commands."""
+    """Native OS sandbox policy for child shell commands.
+
+    Allowance paths are resolved once at construction time so a sandboxed command
+    cannot later plant a symlink at an absent allowance path to escalate privileges.
+    """
 
     mode: str = "off"  # "off" | "os"
     no_network: bool = False
     allow_paths: tuple[Path, ...] = ()
+    _pinned_allow_targets: tuple[tuple[Path, Path], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", normalize_sandbox_mode(self.mode))
         normalized = tuple(Path(p).expanduser() for p in self.allow_paths if str(p).strip())
         object.__setattr__(self, "allow_paths", normalized)
+        pinned = tuple((p, p.resolve(strict=False)) for p in normalized)
+        object.__setattr__(self, "_pinned_allow_targets", pinned)
 
     @property
     def enabled(self) -> bool:
         return self.mode == "os"
+
+    def verify_allow_targets(self) -> tuple[Path, ...]:
+        """Re-check every configured allow path against its trusted initial target."""
+        verified: list[Path] = []
+        for raw, pinned in self._pinned_allow_targets:
+            current = raw.resolve(strict=False)
+            if current != pinned:
+                raise SandboxError(
+                    f"Sandbox allow path {raw} was retargeted ({pinned} -> {current}); "
+                    "refusing to expand privileges."
+                )
+            verified.append(pinned)
+        return tuple(verified)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -165,6 +234,39 @@ def _collect_sensitive_paths(
     return denied
 
 
+def _narrow_allow_exceptions(
+    allow_paths: Sequence[Path], denied_paths: Sequence[Path]
+) -> tuple[list[Path], list[Path]]:
+    """Split *allow_paths* into paths nested inside a denied sensitive dir and ancestors needed to traverse them."""
+    narrow: list[Path] = []
+    ancestors: list[Path] = []
+    seen_narrow: set[str] = set()
+    seen_anc: set[str] = set()
+    for allow in allow_paths:
+        containing = [d for d in denied_paths if _is_within(allow, d)]
+        if not containing:
+            continue
+        for variant in _path_variants(allow):
+            key = str(variant)
+            if key not in seen_narrow:
+                seen_narrow.add(key)
+                narrow.append(variant)
+        for denied_root in containing:
+            cur = allow.resolve(strict=False).parent
+            root_resolved = denied_root.resolve(strict=False)
+            while True:
+                if _is_within(cur, root_resolved):
+                    for variant in _path_variants(cur):
+                        key = str(variant)
+                        if key not in seen_anc:
+                            seen_anc.add(key)
+                            ancestors.append(variant)
+                if cur == root_resolved or cur == cur.parent:
+                    break
+                cur = cur.parent
+    return narrow, ancestors
+
+
 def build_seatbelt_profile(
     *,
     workdir: Path,
@@ -174,8 +276,9 @@ def build_seatbelt_profile(
     home: Path | None = None,
 ) -> str:
     """Build a macOS Seatbelt (SBPL) profile enforcing workspace-scoped writes and secret isolation."""
-    explicit_allows: list[Path] = [workdir, *config.allow_paths]
-    write_roots: list[Path] = [workdir, *config.allow_paths]
+    verified_allows = config.verify_allow_targets()
+    explicit_allows: list[Path] = [workdir, *verified_allows]
+    write_roots: list[Path] = [workdir, *verified_allows]
     if session_dir is not None:
         write_roots.append(session_dir)
 
@@ -198,7 +301,8 @@ def build_seatbelt_profile(
         copilot_home=copilot_home,
         home=home,
     )
-    deny_read_clauses = [f"  (subpath {_sbpl_quote(p)})" for p in denied_paths]
+    deny_clauses = [f"  (subpath {_sbpl_quote(p)})" for p in denied_paths]
+    narrow_allows, narrow_ancestors = _narrow_allow_exceptions(verified_allows, denied_paths)
 
     lines = [
         "(version 1)",
@@ -208,9 +312,21 @@ def build_seatbelt_profile(
         *write_clauses,
         ")",
     ]
-    if deny_read_clauses:
-        lines.extend(["(deny file-read*", *deny_read_clauses, ")"])
-        lines.extend(["(deny file-write*", *deny_read_clauses, ")"])
+    if deny_clauses:
+        lines.extend(["(deny file-read*", *deny_clauses, ")"])
+        lines.extend(["(deny file-write*", *deny_clauses, ")"])
+    if narrow_allows:
+        if narrow_ancestors:
+            lines.extend(
+                [
+                    "(allow file-read-metadata",
+                    *(f"  (literal {_sbpl_quote(a)})" for a in narrow_ancestors),
+                    ")",
+                ]
+            )
+        narrow_clauses = [f"  (subpath {_sbpl_quote(p)})" for p in narrow_allows]
+        lines.extend(["(allow file-read*", *narrow_clauses, ")"])
+        lines.extend(["(allow file-write*", *narrow_clauses, ")"])
     if config.no_network:
         lines.append("(deny network*)")
     return "\n".join(lines) + "\n"
@@ -228,11 +344,15 @@ def build_bwrap_argv(
 ) -> list[str]:
     """Build a Linux bubblewrap (`bwrap`) argv wrapping *shell_argv*."""
     wd = workdir.expanduser().resolve(strict=False)
-    explicit_allows: list[Path] = [wd, *(p.expanduser().resolve(strict=False) for p in config.allow_paths)]
+    verified_allows = config.verify_allow_targets()
+    explicit_allows: list[Path] = [wd, *verified_allows]
+    denied = _collect_sensitive_paths(allowed_roots=explicit_allows, copilot_home=copilot_home, home=home)
+    narrow_set = {str(p.resolve(strict=False)) for p in verified_allows if any(_is_within(p, d) for d in denied)}
 
     cmd: list[str] = [
         bwrap_exe,
         "--die-with-parent",
+        "--unshare-pid",
         "--ro-bind",
         "/",
         "/",
@@ -247,7 +367,7 @@ def build_bwrap_argv(
         cmd.append("--unshare-net")
 
     bound: set[str] = set()
-    bind_targets: list[Path] = [wd, *config.allow_paths]
+    bind_targets: list[Path] = [wd, *(p for p in verified_allows if str(p.resolve(strict=False)) not in narrow_set)]
     if session_dir is not None:
         bind_targets.append(session_dir)
     for target in bind_targets:
@@ -258,7 +378,6 @@ def build_bwrap_argv(
             cmd.extend(["--bind", key, key])
 
     # Mask existing sensitive credential directories with empty tmpfs mounts or /dev/null.
-    denied = _collect_sensitive_paths(allowed_roots=explicit_allows, copilot_home=copilot_home, home=home)
     masked: set[str] = set()
     for secret in denied:
         resolved = secret.resolve(strict=False)
@@ -270,6 +389,14 @@ def build_bwrap_argv(
             cmd.extend(["--tmpfs", key])
         elif resolved.is_file():
             cmd.extend(["--ro-bind", "/dev/null", key])
+
+    # Re-bind narrow child allowances AFTER parent sensitive dirs are masked so sibling secrets stay hidden.
+    for target in verified_allows:
+        resolved = target.resolve(strict=False)
+        key = str(resolved)
+        if key in narrow_set and key not in bound and resolved.exists():
+            bound.add(key)
+            cmd.extend(["--bind", key, key])
 
     cmd.extend(["--chdir", str(wd), "--", *shell_argv])
     return cmd

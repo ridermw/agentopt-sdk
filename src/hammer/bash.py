@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from hammer.sandbox import SandboxConfig, wrap_shell_argv
+from hammer.sandbox import SandboxConfig, sanitize_sandbox_env, wrap_shell_argv
 
 
 def current_user() -> str:
@@ -320,6 +320,7 @@ def run_bash_sync(
         session_dir=session_dir,
         copilot_home=copilot_home,
     )
+    effective_env = sanitize_sandbox_env(env) if (sandbox is not None and sandbox.enabled) else env
     if background_after_s is not None and background_after_s > 0:
         return _run_bash_with_handoff(
             command,
@@ -330,14 +331,14 @@ def run_bash_sync(
             description=description,
             on_process=on_process,
             spec=spec,
-            env=env,
+            env=effective_env,
             argv=argv,
         )
     t0 = time.monotonic()
     proc = subprocess.Popen(
         argv,
         cwd=str(workdir),
-        env=env,
+        env=effective_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

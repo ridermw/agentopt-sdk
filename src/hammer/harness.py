@@ -224,6 +224,7 @@ class HammerHarness:
         active_skill_markdown: str | None = None,
         client_factory: Callable[[Path], Any] | None = None,
         client: Any | None = None,
+        sandbox_config: SandboxConfig | None = None,
         mcp_servers: dict[str, Any] | None = None,
         max_turns: int | None = None,
         max_tokens: int | None = None,
@@ -243,7 +244,7 @@ class HammerHarness:
         self._client_factory = client_factory or make_copilot_client
         self._borrowed_client: Any | None = client
         self._owns_client: bool = client is None
-        self.sandbox_config = SandboxConfig(
+        self.sandbox_config = sandbox_config or SandboxConfig(
             mode=getattr(config, "sandbox", "off"),
             no_network=bool(getattr(config, "sandbox_no_network", False)),
             allow_paths=tuple(Path(p) for p in (getattr(config, "sandbox_allow", ()) or ())),

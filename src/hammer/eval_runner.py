@@ -24,7 +24,7 @@ from hammer.harness import HammerHarness, Observer
 from hammer.media import MediaError
 from hammer.permissions import PermissionPolicy
 from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
-from hammer.sandbox import SandboxConfig, validate_sandbox
+from hammer.sandbox import SandboxConfig, default_sandbox, validate_sandbox
 from hammer.skills import LocalSkillProvider
 from hammer.tasks import EvalTask
 
@@ -186,9 +186,21 @@ async def _run_single_rollout(
         workdir = (base_workdir or Path.cwd()).resolve()
 
     try:
+        effective_copilot_home = copilot_state_dir(copilot_home)
+        sandbox_cfg = SandboxConfig(
+            mode=sandbox if sandbox is not None else default_sandbox(),
+            no_network=sandbox_no_network,
+            allow_paths=tuple(Path(p) for p in sandbox_allow),
+        )
         if task.setup_cmd:
             setup_res = await asyncio.to_thread(
-                run_bash_sync, task.setup_cmd, workdir=workdir, timeout_s=task.timeout_s or 120, shell=shell
+                run_bash_sync,
+                task.setup_cmd,
+                workdir=workdir,
+                timeout_s=task.timeout_s or 120,
+                shell=shell,
+                sandbox=sandbox_cfg,
+                copilot_home=effective_copilot_home,
             )
             if setup_res.exit_code != 0:
                 return TaskRunOutcome(
@@ -220,9 +232,9 @@ async def _run_single_rollout(
             **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
             **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
             **({"max_inline_images": max_inline_images} if max_inline_images is not None else {}),
-            **({"sandbox": sandbox} if sandbox is not None else {}),
-            **({"sandbox_no_network": sandbox_no_network} if sandbox_no_network else {}),
-            **({"sandbox_allow": tuple(sandbox_allow)} if sandbox_allow else {}),
+            sandbox=sandbox_cfg.mode,
+            sandbox_no_network=sandbox_cfg.no_network,
+            sandbox_allow=tuple(str(p) for p in sandbox_cfg.allow_paths),
         )
         async with HammerHarness(
             cfg,
@@ -233,6 +245,7 @@ async def _run_single_rollout(
             active_skill_markdown=active_skill_markdown,
             client_factory=client_factory,
             client=shared_client,
+            sandbox_config=sandbox_cfg,
         ) as harness:
             res = await harness.run(task.prompt)
             events = harness.trajectory.read_all()
@@ -245,6 +258,8 @@ async def _run_single_rollout(
             workdir=workdir,
             trajectory_events=events,
             skills_read=used_skills,
+            sandbox=sandbox_cfg,
+            copilot_home=effective_copilot_home,
         )
 
         judge_images, missing_judge_images = _collect_judge_images(task, workdir, events) if judge is not None else ([], [])
@@ -399,10 +414,11 @@ async def run_eval_suite(
     account = account or default_account()
     workers = max(1, int(workers))
     rollouts_k = max(1, int(rollouts_k))
-    if sandbox is not None:
+    effective_sandbox = sandbox if sandbox is not None else default_sandbox()
+    if effective_sandbox != "off":
         validate_sandbox(
             SandboxConfig(
-                mode=sandbox,
+                mode=effective_sandbox,
                 no_network=sandbox_no_network,
                 allow_paths=tuple(Path(p) for p in sandbox_allow),
             )
