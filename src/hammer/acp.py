@@ -139,6 +139,11 @@ class AcpServer:
             self.pending_tools[sid].add(data["call_id"])
             self._update(sid, "tool_call", toolCallId=data["call_id"], title=data["description"] or data["command"],
                          status="in_progress")
+        elif event == "tool_heartbeat":
+            title = data.get("description") or data.get("tool") or "tool"
+            elapsed = int(round(float(data.get("elapsed_s") or 0)))
+            self._update(sid, "tool_call_update", toolCallId=data["call_id"], status="in_progress",
+                         title=f"{title} ({elapsed}s)")
         elif event == "tool_done":
             self.pending_tools[sid].discard(data["call_id"])
             failed = data["timed_out"] or bool(data["exit_code"])

@@ -104,6 +104,8 @@ async def _run_single_rollout(
     max_tokens: int | None = None,
     shell: str | None = None,
     account: str | None = None,
+    turn_timeout_s: float | None = None,
+    heartbeat_interval_s: float | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -148,6 +150,8 @@ async def _run_single_rollout(
             max_turns=max_turns,
             max_tokens=max_tokens,
             **({"shell": shell} if shell else {}),
+            **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
+            **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
         )
         async with HammerHarness(
             cfg,
@@ -278,6 +282,8 @@ async def run_eval_suite(
     mcp_config_path: Path | None = None,
     max_turns: int | None = None,
     max_tokens: int | None = None,
+    turn_timeout_s: float | None = None,
+    heartbeat_interval_s: float | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on HammerHarness and score every trajectory.
 
@@ -327,6 +333,8 @@ async def run_eval_suite(
                 mcp_config_path=mcp_config_path,
                 max_turns=max_turns,
                 max_tokens=max_tokens,
+                turn_timeout_s=turn_timeout_s,
+                heartbeat_interval_s=heartbeat_interval_s,
             )
 
     try:

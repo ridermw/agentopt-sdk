@@ -95,6 +95,8 @@ See **[docs/workflows.md](docs/workflows.md)** for full CLI examples, REPL comma
 | `HAMMER_GITHUB_HOST` | Default GitHub host for `hammer login` (fallback: `GH_HOST`, then `https://github.com`) |
 | `HAMMER_SHELL` | Default shell override: `auto`, `bash`, `pwsh`, or `powershell` (default: `auto`) |
 | `HAMMER_PERMISSIONS` | Default permission policy: `interactive`, `auto`, or `deny` (pass `--yolo` for `auto`) |
+| `HAMMER_TURN_TIMEOUT` | Per-prompt timeout in seconds (`0` = unlimited, default: `3600`) |
+| `HAMMER_HEARTBEAT` | Tool execution heartbeat interval in seconds (`0` = off, default: `30`) |
 | `HAMMER_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.hammer/mcp.json`) |
 
 ## Development

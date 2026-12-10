@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from datetime import datetime, timezone
@@ -88,6 +89,13 @@ def _positive_int(value: str) -> int:
     return ivalue
 
 
+def _nonneg_float(value: str) -> float:
+    fvalue = float(value)
+    if not math.isfinite(fvalue) or fvalue < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative finite number (got {value!r})")
+    return fvalue
+
+
 def _add_parallel_args(p: argparse.ArgumentParser, *, default_workers: int = 1) -> None:
     p.add_argument(
         "--workers", type=_positive_int, default=default_workers,
@@ -135,20 +143,47 @@ def _mcp_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+_BUDGET_SPECS = (
+    ("--max-turns", _positive_int, "N", "Stop a prompt cleanly after N model turns (default: unlimited)."),
+    ("--max-tokens", _positive_int, "N", "Stop a prompt cleanly once input+output tokens reach N (default: unlimited)."),
+)
+_TIMING_SPECS = (
+    ("--turn-timeout", _nonneg_float, "SECONDS", "Per-prompt timeout in seconds (0 = unlimited; default: HAMMER_TURN_TIMEOUT or 3600)."),
+    ("--heartbeat", _nonneg_float, "SECONDS", "Tool execution heartbeat interval in seconds (0 = off; default: HAMMER_HEARTBEAT or 30)."),
+)
+
+
+def _add_option_specs(
+    p: argparse.ArgumentParser,
+    specs: tuple[tuple[str, Any, str, str], ...],
+    *,
+    default: Any = None,
+) -> None:
+    for flag, typ, metavar, help_text in specs:
+        p.add_argument(flag, type=typ, default=default, metavar=metavar, help=help_text)
+
+
 def _add_budget_args(p: argparse.ArgumentParser, *, default: Any = None) -> None:
     """--max-turns / --max-tokens: per-prompt budgets that stop a headless worker cleanly."""
-    p.add_argument(
-        "--max-turns", type=_positive_int, default=default, metavar="N",
-        help="Stop a prompt cleanly after N model turns (default: unlimited).",
-    )
-    p.add_argument(
-        "--max-tokens", type=_positive_int, default=default, metavar="N",
-        help="Stop a prompt cleanly once input+output tokens reach N (default: unlimited).",
-    )
+    _add_option_specs(p, _BUDGET_SPECS, default=default)
 
 
 def _budget_kwargs(args: argparse.Namespace) -> dict[str, int | None]:
     return {"max_turns": getattr(args, "max_turns", None), "max_tokens": getattr(args, "max_tokens", None)}
+
+
+def _add_timing_args(p: argparse.ArgumentParser, *, default: Any = None) -> None:
+    """--turn-timeout / --heartbeat: long-turn ceiling and universal tool progress heartbeats."""
+    _add_option_specs(p, _TIMING_SPECS, default=default)
+
+
+def _timing_kwargs(args: argparse.Namespace) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if getattr(args, "turn_timeout", None) is not None:
+        out["turn_timeout_s"] = float(args.turn_timeout)
+    if getattr(args, "heartbeat", None) is not None:
+        out["heartbeat_interval_s"] = float(args.heartbeat)
+    return out
 
 
 class _RootParser(argparse.ArgumentParser):
@@ -193,6 +228,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="With -p: stream newline-delimited JSON events to stdout, ending with a 'result' event.",
     )
     _add_budget_args(parser)
+    _add_timing_args(parser)
     parser.add_argument(
         "--mcp-config", type=Path,
         help="MCP servers JSON ({'mcpServers': {...}} or a direct mapping; default: ~/.hammer/mcp.json if present).",
@@ -397,6 +433,8 @@ def _build_parser() -> argparse.ArgumentParser:
     for p in (parser, p_acp, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
         p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,
                        help="Copilot account ID, unique login, or host:login (default: HAMMER_ACCOUNT).")
+    for p in (p_acp, p_eval, p_bench, p_opt, p_sleep):
+        _add_timing_args(p, default=argparse.SUPPRESS)
 
     return parser
 
@@ -407,7 +445,17 @@ def _safe(value: Any) -> str:
 
 
 STREAM_JSON_EVENTS = frozenset(
-    {"reasoning_delta", "text_delta", "tool_start", "tool_done", "meter", "transcript_edit", "transcript_rollback", "error"}
+    {
+        "reasoning_delta",
+        "text_delta",
+        "tool_start",
+        "tool_heartbeat",
+        "tool_done",
+        "meter",
+        "transcript_edit",
+        "transcript_rollback",
+        "error",
+    }
 )
 
 
@@ -467,6 +515,16 @@ def _make_observer(
             else:
                 limit = str(data.get("tool") or "tool")
             err_console.print(f"[cyan]$ {desc}[/cyan] [dim]({limit})[/dim]")
+        elif kind == "tool_heartbeat":
+            _end_thought()
+            elapsed = float(data.get("elapsed_s") or 0)
+            if data.get("background_after_s"):
+                limit = f"background after {data['background_after_s']}s"
+            elif data.get("timeout_s"):
+                limit = f"timeout {data['timeout_s']}s"
+            else:
+                limit = str(data.get("tool") or "tool")
+            err_console.print(f"[dim]  ... still running ({elapsed:.0f}s / {limit})[/dim]")
         elif kind == "tool_done":
             _end_thought()
             rc = data.get("exit_code")
@@ -669,6 +727,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         rollouts_k=args.rollouts_k,
         **_mcp_runtime_kwargs(args),
         **_budget_kwargs(args),
+        **_timing_kwargs(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args),
     )
@@ -755,6 +814,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
     initial_md = args.skill.read_text(encoding="utf-8") if args.skill is not None else ""
     judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
     out = Console()
+    err = Console(stderr=True)
 
     res = await optimize_skill(
         tasks,
@@ -772,9 +832,11 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         copilot_home=args.copilot_home,
         account=args.account,
         out_dir=args.out,
+        observer=_make_observer(err, stream_text_to=None),
         workers=args.workers,
         rollouts_k=args.rollouts_k,
         shell=_shell_from_args(args),
+        **_timing_kwargs(args),
     )
 
     table = Table(title="hammer optimize")
@@ -832,6 +894,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
 
     initial_md = args.skill.read_text(encoding="utf-8") if args.skill.exists() else ""
     judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
+    err = Console(stderr=True)
     res = await optimize_skill(
         tasks,
         initial_skill=initial_md,
@@ -845,6 +908,8 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
         preferences=args.preferences,
         copilot_home=args.copilot_home,
         account=args.account,
+        observer=_make_observer(err, stream_text_to=None),
+        **_timing_kwargs(args),
     )
     if res.best_skill == initial_md:
         out.print("Sleep cycle finished: no candidate improved the held-out gate; nothing staged.")
@@ -959,8 +1024,10 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         rollouts_k=args.rollouts_k,
         copilot_home=args.copilot_home,
         account=args.account,
+        observer=_make_observer(err, stream_text_to=None),
         on_cell=on_cell,
         shell=_shell_from_args(args),
+        **_timing_kwargs(args),
     )
     out.print(render_bench_table(result))
     out.print(render_efficiency_table(result))
@@ -1069,7 +1136,7 @@ async def _cmd_acp(args: argparse.Namespace) -> int:
     from hammer.acp import AcpServer, serve_stdio
 
     cfg = RuntimeConfig(account=args.account, copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
-                        reasoning_effort=args.effort, **_budget_kwargs(args))
+                        reasoning_effort=args.effort, **_budget_kwargs(args), **_timing_kwargs(args))
     cfg.model = args.model or cfg.model
     cfg.shell = args.shell or cfg.shell
     provider, pinned = _load_skills_from_args(args)
@@ -1106,6 +1173,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args) or RuntimeConfig().shell,
         **_budget_kwargs(args),
+        **_timing_kwargs(args),
     )
     err = Console(stderr=True)
     stream_json = bool(getattr(args, "stream_json", False))

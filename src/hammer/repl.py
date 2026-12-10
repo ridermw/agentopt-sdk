@@ -402,6 +402,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         _resolve_permissions,
         _select_session,
         _shell_from_args,
+        _timing_kwargs,
     )
 
     cwd = Path.cwd()
@@ -419,6 +420,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args) or RuntimeConfig().shell,
         **_budget_kwargs(args),
+        **_timing_kwargs(args),
     )
     out = Console()
     err = Console(stderr=True)
