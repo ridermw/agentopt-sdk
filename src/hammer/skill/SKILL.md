@@ -62,6 +62,7 @@ hammer mcp call <server> <tool> '<json>'
 - `--max-turns N` / `--max-tokens N`: hard per-prompt stopping budgets.
 - `--turn-timeout SECONDS` / `HAMMER_TURN_TIMEOUT`: per-prompt timeout (`0` = unlimited for multi-hour jobs; default `3600`).
 - `--heartbeat SECONDS` / `HAMMER_HEARTBEAT`: tool progress heartbeat interval across REPL, `-p`, `--stream-json`, and `acp` (`0` = off; default `30`).
+- `--max-inline-images N` / `HAMMER_MAX_INLINE_IMAGES`: keep only the newest N screenshots inline in long `--view-media` loops, replacing older image blobs with on-disk file paths.
 
 ## Operational Guardrails
 

@@ -266,6 +266,18 @@ def default_heartbeat_interval(fallback: float = 30.0) -> float:
     return _env_nonneg_float("HAMMER_HEARTBEAT", fallback)
 
 
+def default_max_inline_images() -> int | None:
+    """Default inline image cap from HAMMER_MAX_INLINE_IMAGES (positive int, or None = unlimited)."""
+    raw = (os.environ.get("HAMMER_MAX_INLINE_IMAGES") or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val >= 1 else None
+
+
 @dataclass
 class RuntimeConfig:
     """Settings for a Freehand-on-Copilot-SDK run."""
@@ -287,6 +299,7 @@ class RuntimeConfig:
     mcp_mode: str = "cli"
     mcp_config_path: Path | None = None  # config file the `hammer mcp` bridge should read in cli mode
     enable_view_media: bool = False  # opt-in second tool: native image viewer (view_media)
+    max_inline_images: int | None = field(default_factory=default_max_inline_images)
     # Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere) | bash | pwsh | powershell.
     shell: str = field(default_factory=lambda: os.environ.get("HAMMER_SHELL") or "auto")
     # Optional per-prompt budgets for headless workers: stop cleanly once this many model turns

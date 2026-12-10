@@ -9,6 +9,8 @@ returns the image as a ``copilot.tools.ToolBinaryResult`` (base64 ``data``, ``mi
 from __future__ import annotations
 
 import base64
+import hashlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +62,36 @@ def load_image(path: str | Path, *, workdir: Path | None = None, max_bytes: int 
     if mime is None:
         raise MediaError(f"not a supported image (PNG, JPEG, GIF, WebP): {p}")
     return LoadedMedia(path=p, mime_type=mime, size_bytes=len(raw), data_b64=base64.b64encode(raw).decode("ascii"))
+
+
+def images_to_blob_attachments(
+    paths: Iterable[str | Path],
+    *,
+    workdir: Path | None = None,
+    max_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load image files into Copilot SDK BlobAttachment dicts plus content-hashed descriptors."""
+    attachments: list[dict[str, Any]] = []
+    descriptors: list[dict[str, Any]] = []
+    for raw_path in paths:
+        media = load_image(raw_path, workdir=workdir, max_bytes=max_bytes)
+        attachments.append(
+            {
+                "type": "blob",
+                "data": media.data_b64,
+                "mimeType": media.mime_type,
+                "displayName": media.path.name,
+            }
+        )
+        descriptors.append(
+            {
+                "name": media.path.name,
+                "path": str(media.path),
+                "mime_type": media.mime_type,
+                "sha256": hashlib.sha256(media.data_b64.encode("ascii")).hexdigest()[:16],
+            }
+        )
+    return attachments, descriptors
 
 
 def view_media_tool_schema() -> dict[str, Any]:

@@ -54,7 +54,7 @@ from hammer.locking import SessionBusyError, SessionLock
 from hammer.meter import Meter
 from hammer.permissions import PermissionPolicy
 from hammer.trajectory import TrajectoryLogger
-from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
+from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, prune_inline_images, write_json_atomic
 
 
 # Shell commands can occupy every default executor worker while waiting for termination.
@@ -238,6 +238,8 @@ class HammerHarness:
         self._running_procs: set[subprocess.Popen[str]] = set()
         self._background_jobs: list[BackgroundJob] = []
         self._cancel_epoch = 0
+        self._session_inline_images = 0
+        self._recent_media: list[dict[str, Any]] = []
         self.shell_spec: ShellSpec = resolve_shell(getattr(config, "shell", "auto"))
         mode = getattr(config, "mcp_mode", "cli") or "cli"
         if mode not in MCP_MODES:
@@ -782,6 +784,28 @@ class HammerHarness:
             result.text_result_for_llm = f"{result.text_result_for_llm}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result.text_result_for_llm, success=ok)
             self.transcript.save(mark_good=True)
+
+            max_imgs = self.config.max_inline_images
+            if ok and binaries:
+                for b in binaries:
+                    self._session_inline_images += 1
+                    self._recent_media.append(
+                        {
+                            "type": "blob",
+                            "data": b.data,
+                            "mimeType": b.mime_type,
+                            "displayName": b.description or Path(str(path or "image")).name,
+                        }
+                    )
+                if max_imgs is not None and max_imgs >= 1 and len(self._recent_media) > max_imgs:
+                    self._recent_media = self._recent_media[-max_imgs:]
+                if max_imgs is not None and max_imgs >= 1 and self._session_inline_images > max_imgs and state is not None:
+                    state.reload_attachments = list(self._recent_media[-max_imgs:])
+                    state.reload_note = (
+                        f"[harness] pruned older inline images (kept newest {max_imgs} inline; "
+                        f"earlier file paths remain in transcript.json and on disk).\n{meter_line}"
+                    )
+                    state.reload_requested = True
             return result
 
         return Tool(
@@ -831,15 +855,30 @@ class HammerHarness:
         self.transcript.save(mark_good=True)
         return ToolResult(text_result_for_llm=text, result_type="failure", skip_large_output_processing=True)
 
-    async def _send_and_wait(self, state: "_TurnState", prompt: str) -> Any:
+    async def _send_and_wait(
+        self,
+        state: "_TurnState",
+        prompt: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> Any:
         raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
         effective_timeout = raw_timeout if raw_timeout > 0 else UNLIMITED_TURN_TIMEOUT_S
 
         async def send() -> Any:
-            try:
-                return await self._session.send_and_wait(prompt, timeout=effective_timeout)
-            except TypeError:
-                return await self._session.send_and_wait(prompt)
+            kwargs: dict[str, Any] = {"timeout": effective_timeout}
+            if attachments:
+                kwargs["attachments"] = attachments
+            while True:
+                try:
+                    return await self._session.send_and_wait(prompt, **kwargs)
+                except TypeError as exc:
+                    if "attachments" in kwargs and "attachments" in str(exc):
+                        del kwargs["attachments"]
+                    elif "timeout" in kwargs and "timeout" in str(exc):
+                        del kwargs["timeout"]
+                    else:
+                        raise
 
         if not self.budgets_enabled:
             return await send()
@@ -908,10 +947,15 @@ class HammerHarness:
             params["inference"] = {"reasoning_effort": self.config.reasoning_effort}
 
         session = await self._client.create_session(**params)
+        self._session_inline_images = 0
         try:
             await configure_session_account(self._client, session, self.config.account)
             if import_items:
-                await self._import_transcript(session, import_items)
+                items_for_sdk = import_items
+                max_imgs = self.config.max_inline_images
+                if max_imgs is not None and max_imgs >= 1:
+                    items_for_sdk, _ = prune_inline_images(import_items, max_imgs)
+                await self._import_transcript(session, items_for_sdk)
         except BaseException:
             await self._dispose_session(session)
             raise
@@ -960,6 +1004,7 @@ class HammerHarness:
         self.trajectory.record("user", text=user_prompt)
 
         pending_prompt = user_prompt
+        pending_attachments: list[dict[str, Any]] | None = None
         items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
         final_reply = ""
         terminal_error = None
@@ -987,13 +1032,16 @@ class HammerHarness:
 
             unsubscribe = self._session.on(state.on_event)
             res = None
+            if pending_attachments:
+                self._session_inline_images += len(pending_attachments)
             try:
-                res = await self._send_and_wait(state, pending_prompt)
+                res = await self._send_and_wait(state, pending_prompt, attachments=pending_attachments)
             except Exception:
                 if not (state.reload_requested or state.budget_stop):
                     raise
             finally:
                 unsubscribe()
+            pending_attachments = None
 
             state.flush_pending_assistant_to_transcript()
             if state.errors:
@@ -1014,6 +1062,7 @@ class HammerHarness:
                 # then sends the harness reload note as the continuation trigger.
                 items_to_import = list(self.transcript.items)
                 pending_prompt = state.reload_note or "[harness] loaded your edited transcript.json. Continue."
+                pending_attachments = state.reload_attachments or None
                 self.transcript.append_user(pending_prompt)
                 continue
 
@@ -1082,6 +1131,7 @@ class _TurnState:
         self.harness = harness
         self.reload_requested = False
         self.reload_note = ""
+        self.reload_attachments: list[dict[str, Any]] = []
         self.final_text = ""
         self.errors: list[str] = []
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None

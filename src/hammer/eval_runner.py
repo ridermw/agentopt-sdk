@@ -84,6 +84,31 @@ class SuiteReport:
         }
 
 
+def _collect_judge_images(task: EvalTask, workdir: Path, events: list[dict[str, Any]]) -> list[Path]:
+    """Resolve optional visual artifacts to attach to CopilotJudge.score."""
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
+    raw_paths: list[str] = []
+    for item in meta.get("judge_images") or []:
+        if isinstance(item, str) and item.strip():
+            raw_paths.append(item.strip())
+    if meta.get("judge_attach_viewed_images"):
+        for ev in events:
+            if ev.get("kind") == "tool_call" and ev.get("tool") == "view_media" and ev.get("success") and ev.get("path"):
+                raw_paths.append(str(ev["path"]))
+
+    seen: set[Path] = set()
+    resolved: list[Path] = []
+    for raw in raw_paths:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = workdir / p
+        p = p.resolve()
+        if p.is_file() and p not in seen:
+            seen.add(p)
+            resolved.append(p)
+    return resolved
+
+
 async def _run_single_rollout(
     task: EvalTask,
     *,
@@ -106,6 +131,7 @@ async def _run_single_rollout(
     account: str | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    max_inline_images: int | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -152,6 +178,7 @@ async def _run_single_rollout(
             **({"shell": shell} if shell else {}),
             **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
             **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
+            **({"max_inline_images": max_inline_images} if max_inline_images is not None else {}),
         )
         async with HammerHarness(
             cfg,
@@ -175,10 +202,11 @@ async def _run_single_rollout(
             skills_read=used_skills,
         )
 
+        judge_images = _collect_judge_images(task, workdir, events) if judge is not None else []
         if judge is not None and det_score is None:
-            score = await judge.score(task.prompt, res.reply, tags=task.tags)
+            score = await judge.score(task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir)
         elif judge is not None and det_score is not None:
-            j_score = await judge.score(task.prompt, res.reply, tags=task.tags)
+            j_score = await judge.score(task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir)
             score = EvalScore(
                 hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
                 soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
@@ -284,6 +312,7 @@ async def run_eval_suite(
     max_tokens: int | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    max_inline_images: int | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on HammerHarness and score every trajectory.
 
@@ -335,6 +364,7 @@ async def run_eval_suite(
                 max_tokens=max_tokens,
                 turn_timeout_s=turn_timeout_s,
                 heartbeat_interval_s=heartbeat_interval_s,
+                max_inline_images=max_inline_images,
             )
 
     try:
