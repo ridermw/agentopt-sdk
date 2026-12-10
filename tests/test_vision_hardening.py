@@ -334,6 +334,25 @@ async def test_multimodal_caller_and_judge_cache_invalidation_and_eval_runner(tm
     assert "missing required judge_images" in missing_report.outcomes[0].score.rationale
     assert eval_calls == []
 
+    # Invalid/non-image judge_images fail the rollout cleanly instead of crashing run_eval_suite.
+    bad_img = tmp_path / "not_an_image.png"
+    bad_img.write_text("plain text, not png bytes", encoding="utf-8")
+    corrupt_task = EvalTask(
+        id="ui-corrupt",
+        prompt="check corrupt ui",
+        split="dev",
+        metadata={"judge_images": ["not_an_image.png"]},
+    )
+    corrupt_report = await run_eval_suite(
+        [corrupt_task],
+        judge_spec=spec,
+        isolated_workdir=False,
+        base_workdir=tmp_path,
+        client_factory=lambda _: EvalAndJudgeClient([[{"reply": "done"}]]),
+    )
+    assert corrupt_report.passed == 0
+    assert "invalid judge_images" in corrupt_report.outcomes[0].score.rationale
+
 
 def test_max_inline_images_cli_and_env(monkeypatch):
     monkeypatch.setenv("HAMMER_MAX_INLINE_IMAGES", "4")

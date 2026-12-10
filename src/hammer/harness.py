@@ -872,16 +872,13 @@ class HammerHarness:
             kwargs: dict[str, Any] = {"timeout": effective_timeout}
             if attachments:
                 kwargs["attachments"] = attachments
-            while True:
-                try:
+            try:
+                return await self._session.send_and_wait(prompt, **kwargs)
+            except TypeError as exc:
+                if "timeout" in kwargs and "timeout" in str(exc):
+                    del kwargs["timeout"]
                     return await self._session.send_and_wait(prompt, **kwargs)
-                except TypeError as exc:
-                    if "attachments" in kwargs and "attachments" in str(exc):
-                        del kwargs["attachments"]
-                    elif "timeout" in kwargs and "timeout" in str(exc):
-                        del kwargs["timeout"]
-                    else:
-                        raise
+                raise
 
         if not self.budgets_enabled:
             return await send()
@@ -956,6 +953,8 @@ class HammerHarness:
 
         session = await self._client.create_session(**params)
         self._session_inline_images = 0
+        if reserve_inline_images == 0:
+            self._recent_media = []
         try:
             await configure_session_account(self._client, session, self.config.account)
             if import_items:

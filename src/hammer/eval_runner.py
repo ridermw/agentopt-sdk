@@ -19,6 +19,7 @@ from hammer.evaluators import (
     score_deterministic,
 )
 from hammer.harness import HammerHarness, Observer
+from hammer.media import MediaError
 from hammer.permissions import PermissionPolicy
 from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from hammer.skills import LocalSkillProvider
@@ -235,17 +236,28 @@ async def _run_single_rollout(
                     rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
                     details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
                 )
-        elif judge is not None and det_score is None:
-            score = await judge.score(task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir)
-        elif judge is not None and det_score is not None:
-            j_score = await judge.score(task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir)
-            score = EvalScore(
-                hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
-                soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
-                rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
-                observations=j_score.observations,
-                details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
-            )
+        elif judge is not None:
+            try:
+                j_score = await judge.score(
+                    task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir
+                )
+            except (MediaError, OSError) as exc:
+                j_score = EvalScore(
+                    0.0,
+                    0.0,
+                    f"invalid judge_images: {exc}",
+                    details={"media_error": str(exc)},
+                )
+            if det_score is None:
+                score = j_score
+            else:
+                score = EvalScore(
+                    hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
+                    soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
+                    rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
+                    observations=j_score.observations,
+                    details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+                )
         elif det_score is not None:
             score = det_score
         else:
