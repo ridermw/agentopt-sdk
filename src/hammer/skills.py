@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -218,6 +219,18 @@ def _skill_target_dirs(home: Path) -> dict[str, tuple[Path, Path]]:
     }
 
 
+def _replace_file(src: Path, dest: Path) -> None:
+    """Atomically replace *dest* with *src*, retrying transient WinError 5 on concurrent Windows writes."""
+    for attempt in range(10):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 9:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def install_bundled_skill(target: str = "auto", *, home: Path | None = None) -> list[Path]:
     """Install hammer's bundled SKILL.md into one or more local agent skill directories.
 
@@ -253,7 +266,7 @@ def install_bundled_skill(target: str = "auto", *, home: Path | None = None) -> 
             ) as fh:
                 tmp_path = Path(fh.name)
                 fh.write(payload)
-            os.replace(tmp_path, dest)
+            _replace_file(tmp_path, dest)
             tmp_path = None
         finally:
             if tmp_path is not None:
