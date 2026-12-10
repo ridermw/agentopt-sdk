@@ -83,11 +83,11 @@ def test_seatbelt_profile_structure_and_escape_hatch(tmp_path: Path):
         home=home,
     )
     assert "(deny file-write*)" in profile
-    assert str(wd.resolve()) in profile
-    assert str(sess.resolve()) in profile
-    assert str(extra.resolve()) in profile
-    assert str((home / ".ssh").resolve()) in profile
-    assert str(custom_copilot.resolve()) in profile
+    assert sandbox_mod._sbpl_quote(wd.resolve()) in profile
+    assert sandbox_mod._sbpl_quote(sess.resolve()) in profile
+    assert sandbox_mod._sbpl_quote(extra.resolve()) in profile
+    assert sandbox_mod._sbpl_quote((home / ".ssh").resolve()) in profile
+    assert sandbox_mod._sbpl_quote(custom_copilot.resolve()) in profile
     assert "(deny network*)" in profile
 
     # Explicitly allowing ~/.ssh removes it from deny clauses.
