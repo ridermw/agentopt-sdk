@@ -12,6 +12,9 @@ Run `hammer` with no arguments to start an interactive session in the current di
 | `/model` | Open a numbered interactive model picker (`*` marks active, `[reasoning_effort]` shown where supported) |
 | `/model <id>` | Switch model live in-session (`session.set_model()`) |
 | `/effort <low\|medium\|high\|off>` | Change reasoning effort while preserving conversation history |
+| `/thinking [on\|off]` | Toggle dimmed chain-of-thought (`reasoning_delta`) streaming in the REPL |
+| `/yolo` | Toggle auto-approval (`auto` vs. `interactive`) for tool calls in the current session |
+| `/jobs [tail\|kill <pid>]` | List backgrounded (`background_after_s`) commands, tail their log, or terminate by PID |
 | `/skills` | List skills attached via `--skills` or `--skill-file` |
 | `/sessions` | List recent sessions for this directory (resume later with `hammer --resume <id>`) |
 | `/clear` | Start a new empty session |

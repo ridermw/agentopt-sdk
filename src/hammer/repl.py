@@ -23,8 +23,8 @@ from hammer.terminal import sanitize_terminal_text
 
 
 REPL_HELP = (
-    "Commands: /account [selector], /model [id], /effort <low|medium|high|off>, /skills, /sessions, /clear, "
-    "/status, /transcript, /help, /exit"
+    "Commands: /account [selector], /model [id], /effort <low|medium|high|off>, /thinking [on|off], "
+    "/yolo, /jobs [tail|kill <pid>], /skills, /sessions, /clear, /status, /transcript, /help, /exit"
 )
 EFFORT_CHOICES = ("low", "medium", "high", "off")
 
@@ -238,6 +238,62 @@ async def _repl_set_model(
             out.print(f"[yellow]{model_id} does not advertise reasoning_effort; consider /effort off.[/yellow]")
 
 
+_JOB_TAIL_MAX_BYTES = 65_536
+_JOB_TAIL_LINES = 30
+
+
+def _read_log_tail(log_path: Path, *, max_bytes: int = _JOB_TAIL_MAX_BYTES, max_lines: int = _JOB_TAIL_LINES) -> str:
+    size = log_path.stat().st_size
+    truncated = size > max_bytes
+    with log_path.open("rb") as fh:
+        if truncated:
+            fh.seek(size - max_bytes)
+        raw = fh.read(max_bytes)
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if truncated and len(lines) > 1:
+        # Drop the likely partial first line when seeking mid-file, while preserving a single long line.
+        lines = lines[1:]
+    tail = lines[-max_lines:]
+    body = "\n".join(tail) or "(empty log)"
+    if truncated and len(lines) < max_lines:
+        return f"[truncated to last {max_bytes:,} bytes]\n{body}"
+    return body
+
+
+def _repl_jobs(harness: HammerHarness, arg: str, out: Console) -> None:
+    jobs = harness.background_jobs()
+    parts = arg.split()
+    if not parts:
+        if not jobs:
+            out.print("No background jobs started in this session.")
+            return
+        for job in jobs:
+            log = str(job.log_path) if job.log_path else "-"
+            line = f"pid={job.pid}  [{job.status}]  {job.description}  log={log}"
+            out.print(sanitize_terminal_text(line), markup=False, highlight=False)
+        return
+    action = parts[0].lower()
+    if len(parts) < 2 or not parts[1].isdigit():
+        out.print("Usage: /jobs | /jobs tail <pid> | /jobs kill <pid>")
+        return
+    pid = int(parts[1])
+    job = next((j for j in jobs if j.pid == pid), None)
+    if job is None:
+        out.print(f"[red]No background job with pid {pid}.[/red]")
+        return
+    if action == "tail":
+        if job.log_path is None or not job.log_path.is_file():
+            out.print(f"No log file for pid {pid}.")
+            return
+        out.print(sanitize_terminal_text(_read_log_tail(job.log_path)), markup=False, highlight=False)
+    elif action == "kill":
+        harness.kill_background_job(pid)
+        out.print(f"Stopped background job {pid} ({job.status}).")
+    else:
+        out.print("Usage: /jobs | /jobs tail <pid> | /jobs kill <pid>")
+
+
 async def handle_repl_command(
     harness: HammerHarness,
     cmd: str,
@@ -247,6 +303,7 @@ async def handle_repl_command(
     prompt_session: Any = None,
     provider: LocalSkillProvider | None = None,
     active_md: str | None = None,
+    thinking_state: dict[str, bool] | None = None,
 ) -> bool:
     """Execute one slash command. Returns False when the REPL should exit."""
     if cmd in ("exit", "quit"):
@@ -255,9 +312,15 @@ async def handle_repl_command(
         out.print(REPL_HELP)
     elif cmd == "status":
         out.print(harness.meter.format_line())
+        thinking = "on" if (thinking_state or {}).get("enabled", True) else "off"
+        bg_fn = getattr(harness, "background_jobs", None)
+        bg_running = sum(1 for j in (bg_fn() if callable(bg_fn) else ()) if j.is_running)
+        policy = getattr(harness, "permission_policy", None)
+        perm_mode = getattr(policy, "mode", getattr(harness.config, "permission_mode", "interactive"))
         out.print(
             f"model: {harness.config.model}  effort: {harness.config.reasoning_effort or 'off'}  "
-            f"session: {harness.session_dir}"
+            f"permissions: {perm_mode}  thinking: {thinking}  "
+            f"bg_jobs: {bg_running}  session: {harness.session_dir}"
         )
     elif cmd == "transcript":
         out.print(str(harness.transcript.path))
@@ -282,6 +345,29 @@ async def handle_repl_command(
         live = await harness.set_model(reasoning_effort=effort)
         status = "live in-session" if live else "applies on next turn"
         out.print(f"Reasoning effort set to {effort or 'off'} ({status}; conversation kept).")
+    elif cmd == "thinking":
+        if thinking_state is None:
+            out.print("Thinking display toggle is only available in interactive REPL sessions.")
+            return True
+        val = arg.strip().lower()
+        if not val:
+            thinking_state["enabled"] = not thinking_state.get("enabled", True)
+        elif val in ("on", "true", "1"):
+            thinking_state["enabled"] = True
+        elif val in ("off", "false", "0"):
+            thinking_state["enabled"] = False
+        else:
+            out.print("[red]Usage: /thinking [on|off][/red]")
+            return True
+        out.print(f"Thinking display: {'on' if thinking_state['enabled'] else 'off'}.")
+    elif cmd == "yolo":
+        new_mode = "interactive" if harness.permission_policy.mode == "auto" else "auto"
+        harness.permission_policy.mode = new_mode
+        harness.config.permission_mode = new_mode
+        label = "on (auto-approving tool calls)" if new_mode == "auto" else "off (interactive prompts)"
+        out.print(f"YOLO mode: {label}.")
+    elif cmd == "jobs":
+        _repl_jobs(harness, arg, out)
     elif cmd == "skills":
         lines = format_skill_lines(provider, active_md)
         if not lines:
@@ -313,6 +399,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         _load_skills_from_args,
         _make_observer,
         _mcp_runtime_kwargs,
+        _resolve_permissions,
         _select_session,
         _shell_from_args,
     )
@@ -325,7 +412,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         model=args.model or RuntimeConfig().model,
         workdir=cwd,
         bash_timeout_s=args.timeout,
-        permission_mode=args.permissions or "interactive",
+        permission_mode=_resolve_permissions(args, "interactive"),
         reasoning_effort=args.effort,
         copilot_home=args.copilot_home,
         **_mcp_runtime_kwargs(args),
@@ -336,14 +423,18 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
     out = Console()
     err = Console(stderr=True)
     prompt_session: PromptSession[str] = PromptSession()
+    thinking_state = {"enabled": True, "in_thought": False}
 
-    out.print(f"[bold]hammer {__version__}[/bold] [dim](model={cfg.model}, session={session_dir.name})[/dim]")
+    out.print(
+        f"[bold]hammer {__version__}[/bold] "
+        f"[dim](model={cfg.model}, permissions={cfg.permission_mode}, session={session_dir.name})[/dim]"
+    )
     out.print(f"[dim]{REPL_HELP}. Ctrl+C interrupts a turn; Ctrl+D exits.[/dim]")
 
     async with HammerHarness(
         cfg,
         session_dir=session_dir,
-        observer=_make_observer(err, stream_text_to=out),
+        observer=_make_observer(err, stream_text_to=out, thinking_state=thinking_state),
         permission_policy=PermissionPolicy(mode=cfg.permission_mode),
         skill_provider=provider,
         active_skill_markdown=active_md,
@@ -369,6 +460,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
                     prompt_session=prompt_session,
                     provider=provider,
                     active_md=active_md,
+                    thinking_state=thinking_state,
                 ):
                     break
                 continue

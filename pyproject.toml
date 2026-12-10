@@ -33,7 +33,7 @@ version = {attr = "hammer.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-hammer = ["prompt.md"]
+hammer = ["prompt.md", "skill/SKILL.md"]
 
 [tool.ruff]
 line-length = 140

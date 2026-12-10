@@ -134,6 +134,55 @@ def mcp_cli_prompt_line(server_names: list[str], command: str | None = None) -> 
 
 
 @dataclass
+class BackgroundJob:
+    """A shell command detached via ``background_after_s`` and still tracked by the harness."""
+
+    pid: int
+    description: str
+    command: str
+    log_path: Path | None
+    proc: subprocess.Popen[str] | None
+    _exit_code: int | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def start_reaper(self) -> None:
+        """Reap the child asynchronously so finished background jobs never linger as zombies."""
+        proc = self.proc
+        if proc is None:
+            return
+
+        def _reap() -> None:
+            rc = proc.wait()
+            with self._lock:
+                self._exit_code = rc
+                self.proc = None
+
+        threading.Thread(target=_reap, name=f"hammer-reap-{self.pid}", daemon=True).start()
+
+    def _poll(self) -> int | None:
+        with self._lock:
+            if self._exit_code is not None:
+                return self._exit_code
+            proc = self.proc
+            if proc is None:
+                return 0
+            rc = proc.poll()
+            if rc is not None:
+                self._exit_code = rc
+                self.proc = None
+            return rc
+
+    @property
+    def is_running(self) -> bool:
+        return self._poll() is None
+
+    @property
+    def status(self) -> str:
+        rc = self._poll()
+        return "running" if rc is None else f"exited({rc})"
+
+
+@dataclass
 class RunResult:
     session_dir: Path
     reply: str
@@ -184,6 +233,7 @@ class HammerHarness:
         self._active_state: _TurnState | None = None
         self._procs_lock = threading.Lock()
         self._running_procs: set[subprocess.Popen[str]] = set()
+        self._background_jobs: list[BackgroundJob] = []
         self._cancel_epoch = 0
         self.shell_spec: ShellSpec = resolve_shell(getattr(config, "shell", "auto"))
         mode = getattr(config, "mcp_mode", "cli") or "cli"
@@ -302,6 +352,25 @@ class HammerHarness:
     def running_process_count(self) -> int:
         with self._procs_lock:
             return sum(1 for p in self._running_procs if p.poll() is None)
+
+    def background_jobs(self) -> list[BackgroundJob]:
+        with self._procs_lock:
+            return list(self._background_jobs)
+
+    def kill_background_job(self, pid: int) -> bool:
+        """Terminate a detached background job by PID. Returns True if found."""
+        with self._procs_lock:
+            job = next((j for j in self._background_jobs if j.pid == pid), None)
+        if job is None:
+            return False
+        with job._lock:
+            proc = job.proc
+        if proc is not None and proc.poll() is None:
+            kill_process_tree(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+            job._poll()
+        return True
 
     def kill_running_processes(self) -> int:
         """Kill the process tree of every shell command still running. Returns the number killed."""
@@ -524,7 +593,18 @@ class HammerHarness:
             )
             if execution.pid is not None:
                 with self._procs_lock:
+                    proc_handle = next((p for p in self._running_procs if p.pid == execution.pid), None)
                     self._running_procs = {p for p in self._running_procs if p.pid != execution.pid}
+                    if execution.backgrounded and proc_handle is not None:
+                        job = BackgroundJob(
+                            pid=execution.pid,
+                            description=description or command[:80],
+                            command=command,
+                            log_path=execution.output_file,
+                            proc=proc_handle,
+                        )
+                        self._background_jobs.append(job)
+                        job.start_reaper()
             if epoch != self._cancel_epoch:
                 # Cancellation or a budget stop owns transcript repair for this turn.
                 return ToolResult(
