@@ -687,6 +687,8 @@ class HammerHarness:
             meter_line = self.meter.format_line()
             result_text = f"{execution.llm_output}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result_text, success=not execution.timed_out)
+            if state is not None:
+                state.mark_tool_result_recorded(call_id)
 
             edit = self.transcript.detect_and_adopt_edit()
             if edit.edited:
@@ -785,6 +787,8 @@ class HammerHarness:
             meter_line = self.meter.format_line()
             result.text_result_for_llm = f"{result.text_result_for_llm}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result.text_result_for_llm, success=ok)
+            if state is not None:
+                state.mark_tool_result_recorded(call_id)
             self.transcript.save(mark_good=True)
 
             max_imgs = self.config.max_inline_images
@@ -855,6 +859,7 @@ class HammerHarness:
         state.flush_pending_assistant_to_transcript()
         text = f"[harness] not run: budget exceeded ({state.budget_reason})."
         self.transcript.append_tool_result(call_id, text, success=False)
+        state.mark_tool_result_recorded(call_id)
         self.transcript.save(mark_good=True)
         return ToolResult(text_result_for_llm=text, result_type="failure", skip_large_output_processing=True)
 
@@ -864,9 +869,13 @@ class HammerHarness:
         prompt: str,
         *,
         attachments: list[dict[str, Any]] | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
-        effective_timeout = raw_timeout if raw_timeout > 0 else UNLIMITED_TURN_TIMEOUT_S
+        if timeout_s is not None:
+            effective_timeout = timeout_s
+        else:
+            effective_timeout = raw_timeout if raw_timeout > 0 else UNLIMITED_TURN_TIMEOUT_S
 
         async def send() -> Any:
             kwargs: dict[str, Any] = {"timeout": effective_timeout}
@@ -1018,6 +1027,8 @@ class HammerHarness:
         items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
         final_reply = ""
         terminal_error = None
+        raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
+        deadline = (time.monotonic() + raw_timeout) if raw_timeout > 0 else None
 
         while True:
             state = _TurnState(self)
@@ -1051,8 +1062,19 @@ class HammerHarness:
             res = None
             if pending_attachments:
                 self._session_inline_images += len(pending_attachments)
+            remaining_timeout: float | None = None
+            if deadline is not None:
+                remaining_timeout = deadline - time.monotonic()
+                if remaining_timeout <= 0:
+                    unsubscribe()
+                    raise TimeoutError(f"Turn timed out after {raw_timeout:g}s")
             try:
-                res = await self._send_and_wait(state, pending_prompt, attachments=pending_attachments)
+                res = await self._send_and_wait(
+                    state,
+                    pending_prompt,
+                    attachments=pending_attachments,
+                    timeout_s=remaining_timeout,
+                )
             except Exception:
                 if not (state.reload_requested or state.budget_stop):
                     raise
@@ -1156,11 +1178,16 @@ class _TurnState:
         self.errors: list[str] = []
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None
         self._pending_tool_calls: set[str] = set()
+        self._recorded_tool_results: set[str] = set()
         self._abort_scheduled = False
         self.budget_reason: str | None = None
         self._message_requested_tools = False
         self.budget_stop = False
         self.stop_event = asyncio.Event()
+
+    def mark_tool_result_recorded(self, call_id: str) -> None:
+        if call_id:
+            self._recorded_tool_results.add(call_id)
 
     def _schedule_abort(self) -> None:
         if self._abort_scheduled or self.harness._session is None:
@@ -1280,6 +1307,20 @@ class _TurnState:
         elif kind == "tool.execution_complete":
             cid = str(data.get("toolCallId") or "")
             if cid:
+                if cid in self._pending_tool_calls and cid not in self._recorded_tool_results:
+                    self.flush_pending_assistant_to_transcript()
+                    res_obj = data.get("result")
+                    if isinstance(res_obj, dict):
+                        res_text = str(res_obj.get("content") or res_obj.get("detailedContent") or "")
+                    elif res_obj is not None:
+                        res_text = str(res_obj)
+                    else:
+                        err = data.get("error")
+                        res_text = str(err.get("message") if isinstance(err, dict) else (err or ""))
+                    ok = bool(data.get("success", True))
+                    self.harness.transcript.append_tool_result(cid, res_text, success=ok)
+                    self.harness.transcript.save(mark_good=True)
+                    self._recorded_tool_results.add(cid)
                 self._pending_tool_calls.discard(cid)
             if self.reload_requested and not self._pending_tool_calls:
                 # Abort the current SDK session after all pending sibling tools complete

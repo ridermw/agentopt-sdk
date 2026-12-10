@@ -391,7 +391,73 @@ def test_batched_tool_calls_wait_for_all_siblings_before_reload_abort(tmp_path: 
         }
     )
     state.reload_requested = True
-    state.on_event({"type": "tool.execution_complete", "data": {"toolCallId": "c1", "success": True}})
+    state.mark_tool_result_recorded("c1")
+    harness.transcript.append_tool_result("c1", "already recorded", success=True)
+    state.on_event({"type": "tool.execution_complete", "data": {"toolCallId": "c1", "success": True, "result": {"content": "dup"}}})
     assert aborted == []  # sibling c2 still pending
-    state.on_event({"type": "tool.execution_complete", "data": {"toolCallId": "c2", "success": True}})
+    state.on_event(
+        {
+            "type": "tool.execution_complete",
+            "data": {"toolCallId": "c2", "success": True, "result": {"content": "native skill output"}},
+        }
+    )
     assert aborted == [True]
+    tool_results = [it for it in harness.transcript.items if it.get("role") == "tool"]
+    assert [(it["tool_call_id"], it["content"]) for it in tool_results] == [
+        ("c1", "already recorded"),
+        ("c2", "native skill output"),
+    ]
+
+
+async def test_turn_timeout_deadline_shared_across_image_prune_reloads(tmp_path: Path):
+    shots = [_write_png(tmp_path / f"d{i}.png", (10, i * 60, 10)) for i in range(2)]
+    observed_timeouts: list[float] = []
+
+    class TimeoutClient(FakeClient):
+        async def create_session(self, **params: Any) -> Any:
+            session = await super().create_session(**params)
+            tools = {t.name: t for t in params["tools"]["definitions"]}
+
+            async def custom_send(prompt: str, *, attachments=None, timeout=None, **kwargs: Any) -> Any:
+                observed_timeouts.append(float(timeout))
+                await asyncio.sleep(0.05)
+                while session._script and not session.aborted:
+                    step = session._script.pop(0)
+                    session._emit("assistant.turn_start", {})
+                    if "view" in step:
+                        cid = step["call_id"]
+                        args = {"path": str(step["view"])}
+                        session._emit(
+                            "assistant.message",
+                            {"content": "", "toolRequests": [{"toolCallId": cid, "name": "view_media", "arguments": args}]},
+                        )
+                        inv = ToolInvocation(session_id=session.session_id, tool_call_id=cid, tool_name="view_media", arguments=args)
+                        res = await tools["view_media"].handler(inv)
+                        session._emit("tool.execution_complete", {"toolCallId": cid, "success": res.result_type == "success"})
+                        await asyncio.sleep(0)
+                        if session.aborted:
+                            raise RuntimeError("aborted for reload")
+                    else:
+                        session._emit("assistant.message", {"content": step["reply"], "toolRequests": []})
+                        return SimpleNamespace(data=SimpleNamespace(content=step["reply"]))
+                return None
+
+            session.send_and_wait = custom_send
+            return session
+
+    c = TimeoutClient([[{"view": shots[0], "call_id": "t1"}, {"view": shots[1], "call_id": "t2"}], [{"reply": "done"}]])
+    cfg = RuntimeConfig(workdir=tmp_path, permission_mode="auto", enable_view_media=True, max_inline_images=1, turn_timeout_s=10.0)
+    async with HammerHarness(cfg, session_dir=tmp_path / "sess_deadline", client_factory=lambda _: c) as h:
+        res = await h.run("two shots")
+    assert res.reply == "done" and len(observed_timeouts) == 2
+    assert observed_timeouts[1] < observed_timeouts[0] <= 10.0
+
+    # Unlimited (0) remains UNLIMITED_TURN_TIMEOUT_S across reloads.
+    from hammer.harness import UNLIMITED_TURN_TIMEOUT_S
+
+    observed_timeouts.clear()
+    c0 = TimeoutClient([[{"view": shots[0], "call_id": "u1"}, {"view": shots[1], "call_id": "u2"}], [{"reply": "ok"}]])
+    cfg0 = RuntimeConfig(workdir=tmp_path, permission_mode="auto", enable_view_media=True, max_inline_images=1, turn_timeout_s=0.0)
+    async with HammerHarness(cfg0, session_dir=tmp_path / "sess_unlim_t", client_factory=lambda _: c0) as h:
+        res0 = await h.run("two shots unlimited")
+    assert res0.reply == "ok" and observed_timeouts == [UNLIMITED_TURN_TIMEOUT_S, UNLIMITED_TURN_TIMEOUT_S]
