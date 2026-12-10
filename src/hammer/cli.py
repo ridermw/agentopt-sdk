@@ -22,7 +22,6 @@ from hammer.auth import (
     login_copilot, logout_copilot, switch_account,
 )
 from hammer.config import (
-    SANDBOX_CHOICES,
     RuntimeConfig,
     copilot_state_dir,
     default_account,
@@ -34,6 +33,7 @@ from hammer.config import (
     make_session_dir,
     resolve_session_dir,
 )
+from hammer.sandbox import SANDBOX_CHOICES
 from hammer.distill import DEFAULT_MAX_FILE_CHARS, DEFAULT_MAX_TOTAL_CHARS, distill_skill, resolve_out_path
 from hammer.eval_runner import run_eval_suite, write_suite_report
 from hammer.evalopt import evolve_evaluator, load_preference_pairs

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from hammer.sandbox import SANDBOX_CHOICES, default_sandbox
+from hammer.sandbox import default_sandbox
 
 
 PRIVATE_DIR_MODE = 0o700
