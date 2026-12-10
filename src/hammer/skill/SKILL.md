@@ -60,6 +60,8 @@ hammer mcp call <server> <tool> '<json>'
 - `--shell auto|bash|pwsh|powershell` or `HAMMER_SHELL`: force shell backend.
 - `--skills PATH` (repeatable) / `--skill-file FILE`: attach skills to a run.
 - `--max-turns N` / `--max-tokens N`: hard per-prompt stopping budgets.
+- `--turn-timeout SECONDS` / `HAMMER_TURN_TIMEOUT`: per-prompt timeout (`0` = unlimited for multi-hour jobs; default `3600`).
+- `--heartbeat SECONDS` / `HAMMER_HEARTBEAT`: tool progress heartbeat interval across REPL, `-p`, `--stream-json`, and `acp` (`0` = off; default `30`).
 
 ## Operational Guardrails
 

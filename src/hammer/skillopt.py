@@ -445,6 +445,8 @@ async def optimize_skill(
     rollouts_k: int = 1,
     mcp_servers: dict[str, Any] | None = None,
     shell: str | None = None,
+    turn_timeout_s: float | None = None,
+    heartbeat_interval_s: float | None = None,
     parse_retries: int = DEFAULT_PARSE_RETRIES,
 ) -> OptimizationResult:
     """Run the closed-loop SkillOpt optimization over train/dev/(optional test) splits."""
@@ -465,7 +467,11 @@ async def optimize_skill(
     elif not base_skill.endswith("\n"):
         base_skill += "\n"
 
-    shell_kw: dict[str, Any] = {"shell": shell} if shell else {}
+    shell_kw: dict[str, Any] = {
+        **({"shell": shell} if shell else {}),
+        **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
+        **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
+    }
     eval_totals: dict[str, Any] = {
         "phases": 0,
         "input_tokens": 0,

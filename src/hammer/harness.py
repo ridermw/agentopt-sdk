@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +62,8 @@ _TERMINATION_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sh
 _UNSET = object()
 PROMPT_TEMPLATE_PATH = Path(__file__).with_name("prompt.md")
 BUDGET_ABORT_GRACE_S = 10.0
+# 7 days: effectively unlimited for a single prompt while staying safely under 32-bit Windows timer limits.
+UNLIMITED_TURN_TIMEOUT_S = 604_800.0
 
 __all__ = [
     "HammerHarness",
@@ -579,18 +582,55 @@ class HammerHarness:
                 state.flush_pending_assistant_to_transcript()
             self.transcript.save(mark_good=True)
 
-            execution = await run_bash(
-                command,
-                workdir=self.config.workdir,
-                timeout_s=timeout_s,
-                max_chars=self.config.tool_output_max_chars,
-                output_file=output_file,
-                description=description,
-                on_process=lambda proc: self._track_process(proc, epoch),
-                background_after_s=background_after_s,
-                shell=self.shell_spec,
-                env=self._shell_env,
-            )
+            heartbeat_task: asyncio.Task[None] | None = None
+            interval = float(getattr(self.config, "heartbeat_interval_s", 30.0) or 0.0)
+            if interval > 0:
+                started_at = time.monotonic()
+                limit_label = (
+                    f"background after {background_after_s}s"
+                    if background_after_s
+                    else f"timeout {timeout_s}s"
+                )
+                label = description or tool_name
+
+                async def _heartbeat() -> None:
+                    while True:
+                        await asyncio.sleep(interval)
+                        elapsed = round(time.monotonic() - started_at, 1)
+                        report = getattr(invocation, "report_progress", None)
+                        if callable(report):
+                            with contextlib.suppress(Exception):
+                                await report(f"{label}: still running ({elapsed:.0f}s / {limit_label})")
+                        self._emit(
+                            "tool_heartbeat",
+                            call_id=call_id,
+                            tool=tool_name,
+                            description=description,
+                            elapsed_s=elapsed,
+                            timeout_s=timeout_s,
+                            background_after_s=background_after_s,
+                        )
+
+                heartbeat_task = asyncio.create_task(_heartbeat())
+
+            try:
+                execution = await run_bash(
+                    command,
+                    workdir=self.config.workdir,
+                    timeout_s=timeout_s,
+                    max_chars=self.config.tool_output_max_chars,
+                    output_file=output_file,
+                    description=description,
+                    on_process=lambda proc: self._track_process(proc, epoch),
+                    background_after_s=background_after_s,
+                    shell=self.shell_spec,
+                    env=self._shell_env,
+                )
+            finally:
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await heartbeat_task
             if execution.pid is not None:
                 with self._procs_lock:
                     proc_handle = next((p for p in self._running_procs if p.pid == execution.pid), None)
@@ -792,9 +832,12 @@ class HammerHarness:
         return ToolResult(text_result_for_llm=text, result_type="failure", skip_large_output_processing=True)
 
     async def _send_and_wait(self, state: "_TurnState", prompt: str) -> Any:
+        raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
+        effective_timeout = raw_timeout if raw_timeout > 0 else UNLIMITED_TURN_TIMEOUT_S
+
         async def send() -> Any:
             try:
-                return await self._session.send_and_wait(prompt, timeout=self.config.turn_timeout_s)
+                return await self._session.send_and_wait(prompt, timeout=effective_timeout)
             except TypeError:
                 return await self._session.send_and_wait(prompt)
 

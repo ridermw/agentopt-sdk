@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import stat
 import time
@@ -244,6 +245,27 @@ def default_permissions(fallback: str = "interactive") -> str:
     return fallback
 
 
+def _env_nonneg_float(name: str, fallback: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return fallback
+    try:
+        val = float(raw)
+    except ValueError:
+        return fallback
+    return val if math.isfinite(val) and val >= 0 else fallback
+
+
+def default_turn_timeout(fallback: float = 3600.0) -> float:
+    """Default per-prompt turn timeout in seconds from HAMMER_TURN_TIMEOUT (0 = unlimited)."""
+    return _env_nonneg_float("HAMMER_TURN_TIMEOUT", fallback)
+
+
+def default_heartbeat_interval(fallback: float = 30.0) -> float:
+    """Default tool execution heartbeat interval in seconds from HAMMER_HEARTBEAT (0 = off)."""
+    return _env_nonneg_float("HAMMER_HEARTBEAT", fallback)
+
+
 @dataclass
 class RuntimeConfig:
     """Settings for a Freehand-on-Copilot-SDK run."""
@@ -251,7 +273,8 @@ class RuntimeConfig:
     model: str = field(default_factory=lambda: os.environ.get("HAMMER_MODEL", "auto"))
     workdir: Path = field(default_factory=Path.cwd)
     bash_timeout_s: int = 120
-    turn_timeout_s: float = 3600.0
+    turn_timeout_s: float = field(default_factory=default_turn_timeout)
+    heartbeat_interval_s: float = field(default_factory=default_heartbeat_interval)
     tool_output_max_chars: int = 40_000
     permission_mode: str = "interactive"
     reasoning_effort: str | None = None
