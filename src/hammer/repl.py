@@ -238,6 +238,29 @@ async def _repl_set_model(
             out.print(f"[yellow]{model_id} does not advertise reasoning_effort; consider /effort off.[/yellow]")
 
 
+_JOB_TAIL_MAX_BYTES = 65_536
+_JOB_TAIL_LINES = 30
+
+
+def _read_log_tail(log_path: Path, *, max_bytes: int = _JOB_TAIL_MAX_BYTES, max_lines: int = _JOB_TAIL_LINES) -> str:
+    size = log_path.stat().st_size
+    truncated = size > max_bytes
+    with log_path.open("rb") as fh:
+        if truncated:
+            fh.seek(size - max_bytes)
+        raw = fh.read(max_bytes)
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if truncated and lines:
+        # Drop the likely partial first line when seeking mid-file.
+        lines = lines[1:]
+    tail = lines[-max_lines:]
+    body = "\n".join(tail) or "(empty log)"
+    if truncated and len(lines) < max_lines:
+        return f"[truncated to last {max_bytes:,} bytes]\n{body}"
+    return body
+
+
 def _repl_jobs(harness: HammerHarness, arg: str, out: Console) -> None:
     jobs = harness.background_jobs()
     parts = arg.split()
@@ -263,8 +286,7 @@ def _repl_jobs(harness: HammerHarness, arg: str, out: Console) -> None:
         if job.log_path is None or not job.log_path.is_file():
             out.print(f"No log file for pid {pid}.")
             return
-        lines = job.log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
-        out.print(sanitize_terminal_text("\n".join(lines) or "(empty log)"), markup=False, highlight=False)
+        out.print(sanitize_terminal_text(_read_log_tail(job.log_path)), markup=False, highlight=False)
     elif action == "kill":
         harness.kill_background_job(pid)
         out.print(f"Stopped background job {pid} ({job.status}).")

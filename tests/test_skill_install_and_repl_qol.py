@@ -169,3 +169,20 @@ async def test_repl_yolo_thinking_and_background_jobs_commands(tmp_path: Path):
         assert await repl.handle_repl_command(harness, "jobs", f"kill {pid}", out=con, thinking_state=thinking_state) is True
         assert not jobs[0].is_running
         assert f"Stopped background job {pid}" in buf.getvalue()
+
+
+def test_read_log_tail_bounds_large_logs_and_concurrent_skill_installs(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    big_log = tmp_path / "big.log"
+    big_log.write_text(("x" * 1000 + "\n") * 200 + "final-line-ok\n", encoding="utf-8")
+    tailed = repl._read_log_tail(big_log, max_bytes=4096, max_lines=30)
+    assert "final-line-ok" in tailed
+    assert "[truncated to last 4,096 bytes]" in tailed
+
+    home = tmp_path / "concurrent_home"
+    (home / ".copilot").mkdir(parents=True)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: install_bundled_skill("copilot", home=home), range(8)))
+    assert all(len(r) == 1 and r[0].is_file() for r in results)
+    assert not list((home / ".copilot" / "skills" / "hammer").glob("*.tmp"))

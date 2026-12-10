@@ -7,7 +7,9 @@ optimization loops.
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -244,8 +246,17 @@ def install_bundled_skill(target: str = "auto", *, home: Path | None = None) -> 
     installed: list[Path] = []
     for dest in selected:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(".md.tmp")
-        tmp.write_bytes(payload)
-        tmp.replace(dest)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=dest.parent, prefix=".SKILL-", suffix=".tmp", delete=False
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(payload)
+            os.replace(tmp_path, dest)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
         installed.append(dest)
     return installed
