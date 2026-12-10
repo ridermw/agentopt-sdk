@@ -1028,7 +1028,7 @@ class HammerHarness:
         final_reply = ""
         terminal_error = None
         raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
-        deadline = (time.monotonic() + raw_timeout) if raw_timeout > 0 else None
+        deadline: float | None = None
 
         while True:
             state = _TurnState(self)
@@ -1063,11 +1063,15 @@ class HammerHarness:
             if pending_attachments:
                 self._session_inline_images += len(pending_attachments)
             remaining_timeout: float | None = None
-            if deadline is not None:
-                remaining_timeout = deadline - time.monotonic()
-                if remaining_timeout <= 0:
-                    unsubscribe()
-                    raise TimeoutError(f"Turn timed out after {raw_timeout:g}s")
+            if raw_timeout > 0:
+                if deadline is None:
+                    deadline = time.monotonic() + raw_timeout
+                    remaining_timeout = raw_timeout
+                else:
+                    remaining_timeout = deadline - time.monotonic()
+                    if remaining_timeout <= 0:
+                        unsubscribe()
+                        raise TimeoutError(f"Turn timed out after {raw_timeout:g}s")
             try:
                 res = await self._send_and_wait(
                     state,
