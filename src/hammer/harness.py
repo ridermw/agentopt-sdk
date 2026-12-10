@@ -1323,7 +1323,6 @@ class _TurnState:
                         res_text = str(err.get("message") if isinstance(err, dict) else (err or ""))
                     ok = bool(data.get("success", True))
                     self.harness.transcript.append_tool_result(cid, res_text, success=ok)
-                    self.harness.transcript.save(mark_good=True)
                     self._recorded_tool_results.add(cid)
                 self._pending_tool_calls.discard(cid)
             if self.reload_requested and not self._pending_tool_calls:
