@@ -54,7 +54,7 @@ from hammer.locking import SessionBusyError, SessionLock
 from hammer.meter import Meter
 from hammer.permissions import PermissionPolicy
 from hammer.trajectory import TrajectoryLogger
-from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, items_to_sdk_events, write_json_atomic
+from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, count_inline_images, items_to_sdk_events, prune_inline_images, write_json_atomic
 
 
 # Shell commands can occupy every default executor worker while waiting for termination.
@@ -238,6 +238,8 @@ class HammerHarness:
         self._running_procs: set[subprocess.Popen[str]] = set()
         self._background_jobs: list[BackgroundJob] = []
         self._cancel_epoch = 0
+        self._session_inline_images = 0
+        self._recent_media: list[dict[str, Any]] = []
         self.shell_spec: ShellSpec = resolve_shell(getattr(config, "shell", "auto"))
         mode = getattr(config, "mcp_mode", "cli") or "cli"
         if mode not in MCP_MODES:
@@ -275,6 +277,8 @@ class HammerHarness:
         self.prompt = prompt
         self.meter = Meter()
         self._tool_call_seq = 0
+        self._session_inline_images = 0
+        self._recent_media = []
 
     @property
     def mcp_servers(self) -> dict[str, Any] | None:
@@ -683,6 +687,8 @@ class HammerHarness:
             meter_line = self.meter.format_line()
             result_text = f"{execution.llm_output}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result_text, success=not execution.timed_out)
+            if state is not None:
+                state.mark_tool_result_recorded(call_id)
 
             edit = self.transcript.detect_and_adopt_edit()
             if edit.edited:
@@ -781,7 +787,32 @@ class HammerHarness:
             meter_line = self.meter.format_line()
             result.text_result_for_llm = f"{result.text_result_for_llm}\n{meter_line}"
             self.transcript.append_tool_result(call_id, result.text_result_for_llm, success=ok)
+            if state is not None:
+                state.mark_tool_result_recorded(call_id)
             self.transcript.save(mark_good=True)
+
+            max_imgs = self.config.max_inline_images
+            if ok and binaries and max_imgs is not None and max_imgs >= 1:
+                for b in binaries:
+                    self._session_inline_images += 1
+                    self._recent_media.append(
+                        {
+                            "type": "blob",
+                            "data": b.data,
+                            "mimeType": b.mime_type,
+                            "displayName": b.description or Path(str(path or "image")).name,
+                        }
+                    )
+                if len(self._recent_media) > max_imgs:
+                    self._recent_media = self._recent_media[-max_imgs:]
+                if self._session_inline_images > max_imgs and state is not None:
+                    state.reload_attachments = list(self._recent_media[-max_imgs:])
+                    state.is_image_prune_reload = True
+                    state.reload_note = (
+                        f"[harness] pruned older inline images (kept newest {max_imgs} inline; "
+                        f"earlier file paths remain in transcript.json and on disk).\n{meter_line}"
+                    )
+                    state.reload_requested = True
             return result
 
         return Tool(
@@ -828,18 +859,35 @@ class HammerHarness:
         state.flush_pending_assistant_to_transcript()
         text = f"[harness] not run: budget exceeded ({state.budget_reason})."
         self.transcript.append_tool_result(call_id, text, success=False)
+        state.mark_tool_result_recorded(call_id)
         self.transcript.save(mark_good=True)
         return ToolResult(text_result_for_llm=text, result_type="failure", skip_large_output_processing=True)
 
-    async def _send_and_wait(self, state: "_TurnState", prompt: str) -> Any:
+    async def _send_and_wait(
+        self,
+        state: "_TurnState",
+        prompt: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
         raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
-        effective_timeout = raw_timeout if raw_timeout > 0 else UNLIMITED_TURN_TIMEOUT_S
+        if timeout_s is not None:
+            effective_timeout = timeout_s
+        else:
+            effective_timeout = raw_timeout if raw_timeout > 0 else UNLIMITED_TURN_TIMEOUT_S
 
         async def send() -> Any:
+            kwargs: dict[str, Any] = {"timeout": effective_timeout}
+            if attachments:
+                kwargs["attachments"] = attachments
             try:
-                return await self._session.send_and_wait(prompt, timeout=effective_timeout)
-            except TypeError:
-                return await self._session.send_and_wait(prompt)
+                return await self._session.send_and_wait(prompt, **kwargs)
+            except TypeError as exc:
+                if "timeout" in kwargs and "timeout" in str(exc):
+                    del kwargs["timeout"]
+                    return await self._session.send_and_wait(prompt, **kwargs)
+                raise
 
         if not self.budgets_enabled:
             return await send()
@@ -870,7 +918,12 @@ class HammerHarness:
             available_tools.append("skill")
         return definitions, available_tools
 
-    async def _create_sdk_session(self, *, import_items: list[dict[str, Any]] | None = None) -> Any:
+    async def _create_sdk_session(
+        self,
+        *,
+        import_items: list[dict[str, Any]] | None = None,
+        reserve_inline_images: int = 0,
+    ) -> Any:
         assert self._client is not None
         definitions, available_tools = self._tool_setup()
         skills_cfg: dict[str, Any] = (
@@ -908,10 +961,19 @@ class HammerHarness:
             params["inference"] = {"reasoning_effort": self.config.reasoning_effort}
 
         session = await self._client.create_session(**params)
+        self._session_inline_images = 0
+        if reserve_inline_images == 0:
+            self._recent_media = []
         try:
             await configure_session_account(self._client, session, self.config.account)
             if import_items:
-                await self._import_transcript(session, import_items)
+                items_for_sdk = import_items
+                max_imgs = self.config.max_inline_images
+                if max_imgs is not None and max_imgs >= 1:
+                    history_budget = max(0, max_imgs - max(0, reserve_inline_images))
+                    items_for_sdk, _ = prune_inline_images(import_items, history_budget)
+                await self._import_transcript(session, items_for_sdk)
+                self._session_inline_images = count_inline_images(items_for_sdk)
         except BaseException:
             await self._dispose_session(session)
             raise
@@ -944,6 +1006,7 @@ class HammerHarness:
         """Run one user prompt through the native Copilot SDK agent loop."""
         await self.start()
         reloads = 0
+        transcript_reloads = 0
         errors: list[str] = []
         budget_reason: str | None = None
         self._budget_base = (self.meter.turns, self.meter.input_tokens + self.meter.output_tokens)
@@ -960,23 +1023,33 @@ class HammerHarness:
         self.trajectory.record("user", text=user_prompt)
 
         pending_prompt = user_prompt
+        pending_attachments: list[dict[str, Any]] | None = None
         items_to_import: list[dict[str, Any]] | None = prior_items if need_import else None
         final_reply = ""
         terminal_error = None
+        raw_timeout = float(getattr(self.config, "turn_timeout_s", 3600.0))
+        deadline: float | None = None
 
         while True:
             state = _TurnState(self)
             self._active_state = state
             if self._session is None or items_to_import is not None:
                 await self._destroy_session()
+                reserve_imgs = len(pending_attachments) if pending_attachments else 0
                 try:
-                    self._session = await self._create_sdk_session(import_items=items_to_import)
+                    self._session = await self._create_sdk_session(
+                        import_items=items_to_import,
+                        reserve_inline_images=reserve_imgs,
+                    )
                 except Exception as exc:
                     if self.transcript.edited_pending and self.transcript.rollback_last_good():
                         errors.append(f"Edited transcript rejected by SDK ({exc}); rolled back to last good state.")
                         self.trajectory.record("transcript_rollback", error=str(exc))
                         self._emit("transcript_rollback", error=str(exc))
-                        self._session = await self._create_sdk_session(import_items=list(self.transcript.items))
+                        self._session = await self._create_sdk_session(
+                            import_items=list(self.transcript.items),
+                            reserve_inline_images=reserve_imgs,
+                        )
                         pending_prompt = (
                             f"[harness] Your edited transcript.json was rejected ({exc}); "
                             "restored the previous transcript. Please continue."
@@ -987,13 +1060,31 @@ class HammerHarness:
 
             unsubscribe = self._session.on(state.on_event)
             res = None
+            if pending_attachments:
+                self._session_inline_images += len(pending_attachments)
+            remaining_timeout: float | None = None
+            if raw_timeout > 0:
+                if deadline is None:
+                    deadline = time.monotonic() + raw_timeout
+                    remaining_timeout = raw_timeout
+                else:
+                    remaining_timeout = deadline - time.monotonic()
+                    if remaining_timeout <= 0:
+                        unsubscribe()
+                        raise TimeoutError(f"Turn timed out after {raw_timeout:g}s")
             try:
-                res = await self._send_and_wait(state, pending_prompt)
+                res = await self._send_and_wait(
+                    state,
+                    pending_prompt,
+                    attachments=pending_attachments,
+                    timeout_s=remaining_timeout,
+                )
             except Exception:
                 if not (state.reload_requested or state.budget_stop):
                     raise
             finally:
                 unsubscribe()
+            pending_attachments = None
 
             state.flush_pending_assistant_to_transcript()
             if state.errors:
@@ -1006,14 +1097,17 @@ class HammerHarness:
 
             if state.reload_requested:
                 reloads += 1
-                if reloads > self.config.max_reloads:
-                    terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
-                    errors.append(terminal_error)
-                    break
+                if not state.is_image_prune_reload:
+                    transcript_reloads += 1
+                    if transcript_reloads > self.config.max_reloads:
+                        terminal_error = f"Exceeded max transcript reloads ({self.config.max_reloads})."
+                        errors.append(terminal_error)
+                        break
                 # Next loop creates a fresh SDK session importing the edited transcript.json,
                 # then sends the harness reload note as the continuation trigger.
                 items_to_import = list(self.transcript.items)
                 pending_prompt = state.reload_note or "[harness] loaded your edited transcript.json. Continue."
+                pending_attachments = state.reload_attachments or None
                 self.transcript.append_user(pending_prompt)
                 continue
 
@@ -1082,14 +1176,22 @@ class _TurnState:
         self.harness = harness
         self.reload_requested = False
         self.reload_note = ""
+        self.reload_attachments: list[dict[str, Any]] = []
+        self.is_image_prune_reload = False
         self.final_text = ""
         self.errors: list[str] = []
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None
+        self._pending_tool_calls: set[str] = set()
+        self._recorded_tool_results: set[str] = set()
         self._abort_scheduled = False
         self.budget_reason: str | None = None
         self._message_requested_tools = False
         self.budget_stop = False
         self.stop_event = asyncio.Event()
+
+    def mark_tool_result_recorded(self, call_id: str) -> None:
+        if call_id:
+            self._recorded_tool_results.add(call_id)
 
     def _schedule_abort(self) -> None:
         if self._abort_scheduled or self.harness._session is None:
@@ -1163,6 +1265,7 @@ class _TurnState:
             for c in raw_calls
         ]
         self._message_requested_tools = bool(tool_calls)
+        self._pending_tool_calls.update(c["id"] for c in tool_calls if c["id"])
         self._pending_assistant = (content, tool_calls)
         if not tool_calls and content:
             self.final_text = content
@@ -1205,9 +1308,26 @@ class _TurnState:
             self._on_usage(data)
         elif kind == "assistant.message":
             self._on_assistant_message(data)
-        elif kind == "tool.execution_complete" and self.reload_requested:
-            # Abort the current SDK session after the tool completes so the outer loop
-            # can reload the edited transcript.json before the next LLM call.
-            self._schedule_abort()
+        elif kind == "tool.execution_complete":
+            cid = str(data.get("toolCallId") or "")
+            if cid:
+                if cid in self._pending_tool_calls and cid not in self._recorded_tool_results:
+                    self.flush_pending_assistant_to_transcript()
+                    res_obj = data.get("result")
+                    if isinstance(res_obj, dict):
+                        res_text = str(res_obj.get("content") or res_obj.get("detailedContent") or "")
+                    elif res_obj is not None:
+                        res_text = str(res_obj)
+                    else:
+                        err = data.get("error")
+                        res_text = str(err.get("message") if isinstance(err, dict) else (err or ""))
+                    ok = bool(data.get("success", True))
+                    self.harness.transcript.append_tool_result(cid, res_text, success=ok)
+                    self._recorded_tool_results.add(cid)
+                self._pending_tool_calls.discard(cid)
+            if self.reload_requested and not self._pending_tool_calls:
+                # Abort the current SDK session after all pending sibling tools complete
+                # so the outer loop reloads a clean transcript with no unanswered calls.
+                self._schedule_abort()
         elif kind == "session.error":
             self._on_session_error(data)

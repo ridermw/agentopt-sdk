@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +13,7 @@ from typing import Any, Callable
 from hammer.auth import configure_session_account, make_copilot_client
 from hammer.bash import resolve_shell, run_bash_sync
 from hammer.config import copilot_state_dir, default_account
+from hammer.media import images_to_blob_attachments
 from hammer.tasks import EvalTask
 
 
@@ -344,7 +345,11 @@ async def _call_compatible(method: Callable[..., Any], *args: Any, **kwargs: Any
             pending = method(*args, **kwargs)
         except TypeError as exc:
             key = next((k for k in kwargs if f"unexpected keyword argument '{k}'" in str(exc)), None)
-            if key not in ("response_schema", "timeout") and not (key == "model" and kwargs[key] is None):
+            droppable = (
+                key in ("response_schema", "timeout")
+                or (key in ("model", "images", "attachments", "workdir") and kwargs[key] is None)
+            )
+            if not droppable:
                 raise
             del kwargs[key]
         else:
@@ -352,10 +357,29 @@ async def _call_compatible(method: Callable[..., Any], *args: Any, **kwargs: Any
 
 
 async def complete_with_schema(
-    caller: Any, system_prompt: str, user_prompt: str, *, schema: dict[str, Any], model: str | None = None,
+    caller: Any,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema: dict[str, Any],
+    model: str | None = None,
+    images: Sequence[str | Path] | None = None,
+    workdir: Path | None = None,
 ) -> str:
     """Request structured text while retaining support for plain text callers."""
-    return await _call_compatible(caller.complete, system_prompt, user_prompt, model=model, response_schema=schema)
+    extra: dict[str, Any] = {}
+    if images:
+        extra["images"] = images
+        if workdir is not None:
+            extra["workdir"] = workdir
+    return await _call_compatible(
+        caller.complete,
+        system_prompt,
+        user_prompt,
+        model=model,
+        response_schema=schema,
+        **extra,
+    )
 
 
 class CopilotSdkTextCaller:
@@ -423,32 +447,64 @@ class CopilotSdkTextCaller:
             await self._client.delete_session(session.session_id)
 
     @staticmethod
-    async def _send_text(session: Any, prompt: str, schema: dict[str, Any] | type[Any] | None) -> str:
-        res = await _call_compatible(session.send_and_wait, prompt, response_schema=schema, timeout=300.0)
+    async def _send_text(
+        session: Any,
+        prompt: str,
+        schema: dict[str, Any] | type[Any] | None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
+        extra = {"attachments": attachments} if attachments else {}
+        res = await _call_compatible(
+            session.send_and_wait,
+            prompt,
+            response_schema=schema,
+            timeout=300.0,
+            **extra,
+        )
         return str(getattr(getattr(res, "data", None), "content", "") or "")
 
     async def complete(
-        self, system_prompt: str, user_prompt: str, *, model: str | None = None,
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model: str | None = None,
         response_schema: dict[str, Any] | type[Any] | None = None,
+        images: Sequence[str | Path] | None = None,
+        workdir: Path | None = None,
     ) -> str:
+        attachments = images_to_blob_attachments(images, workdir=workdir)[0] if images else None
         async with self._session(system_prompt, model) as session:
-            return await self._send_text(session, user_prompt, response_schema)
+            return await self._send_text(session, user_prompt, response_schema, attachments=attachments)
 
     async def complete_json(
-        self, system_prompt: str, user_prompt: str, *, schema: dict[str, Any] | type[Any], model: str | None = None,
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        schema: dict[str, Any] | type[Any],
+        model: str | None = None,
+        images: Sequence[str | Path] | None = None,
+        workdir: Path | None = None,
     ) -> dict[str, Any]:
         """Return a JSON object, using SDK validation for typed responses when available."""
         from pydantic import BaseModel
 
+        attachments = images_to_blob_attachments(images, workdir=workdir)[0] if images else None
         if isinstance(schema, type) and issubclass(schema, BaseModel):
             async with self._session(system_prompt, model) as session:
                 typed = getattr(session, "send_and_wait_typed", None)
                 if callable(typed):
-                    result = await typed(user_prompt, schema, timeout=300.0)
+                    extra = {"attachments": attachments} if attachments else {}
+                    result = await _call_compatible(
+                        typed, user_prompt, schema, timeout=300.0, **extra
+                    )
                     return result.model_dump()
-                raw = await self._send_text(session, user_prompt, schema)
+                raw = await self._send_text(session, user_prompt, schema, attachments=attachments)
         else:
-            raw = await self.complete(system_prompt, user_prompt, model=model, response_schema=schema)
+            raw = await self.complete(
+                system_prompt, user_prompt, model=model, response_schema=schema, images=images, workdir=workdir
+            )
         return extract_json_object(raw)
 
 
@@ -460,18 +516,37 @@ class CopilotJudge:
         self.caller = caller
         self._cache: dict[str, EvalScore] = {}
 
-    async def score(self, task_text: str, candidate_text: str, *, tags: list[str] | None = None) -> EvalScore:
-        key = json.dumps([self.spec.to_dict(), task_text, candidate_text, sorted(tags or [])], sort_keys=True)
+    async def score(
+        self,
+        task_text: str,
+        candidate_text: str,
+        *,
+        tags: list[str] | None = None,
+        images: Sequence[str | Path] | None = None,
+        workdir: Path | None = None,
+    ) -> EvalScore:
+        image_descriptors: list[dict[str, Any]] = []
+        if images:
+            _, image_descriptors = images_to_blob_attachments(images, workdir=workdir)
+        key = json.dumps(
+            [self.spec.to_dict(), task_text, candidate_text, sorted(tags or []), image_descriptors],
+            sort_keys=True,
+        )
         if key in self._cache:
             return self._cache[key]
 
         prompt = self.spec.build_observation_prompt(task_text, candidate_text)
+        if image_descriptors:
+            names = ", ".join(d["name"] for d in image_descriptors)
+            prompt = f"{prompt}\n\nAttached visual artifacts for inspection: {names}\n"
         raw = await complete_with_schema(
             self.caller,
             "You are a precise structured evaluator. Output only valid JSON.",
             prompt,
             schema=self.spec.build_observation_schema(),
             model=self.spec.model,
+            images=images,
+            workdir=workdir,
         )
         parsed = extract_json_object(raw)
         raw_obs = parsed.get("observations") if isinstance(parsed.get("observations"), dict) else {}

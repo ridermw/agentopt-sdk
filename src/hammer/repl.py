@@ -403,6 +403,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         _select_session,
         _shell_from_args,
         _timing_kwargs,
+        _vision_kwargs,
     )
 
     cwd = Path.cwd()
@@ -421,6 +422,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         shell=_shell_from_args(args) or RuntimeConfig().shell,
         **_budget_kwargs(args),
         **_timing_kwargs(args),
+        **_vision_kwargs(args),
     )
     out = Console()
     err = Console(stderr=True)

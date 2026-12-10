@@ -113,6 +113,62 @@ def _assistant_events(index: int, content_str: str, raw_calls: Any) -> list[dict
     return events
 
 
+def count_inline_images(items: list[dict[str, Any]]) -> int:
+    """Count inline image_url/input_image parts across transcript *items*."""
+    total = 0
+    for item in items:
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                total += 1
+    return total
+
+
+def prune_inline_images(items: list[dict[str, Any]], max_inline_images: int) -> tuple[list[dict[str, Any]], int]:
+    """Keep only the newest *max_inline_images* inline image parts; replace older ones with text notes.
+
+    Does not mutate *items*. Older image blobs stay recoverable from disk or pre-edit archives.
+    ``max_inline_images=0`` prunes all inline image parts.
+    """
+    if max_inline_images < 0:
+        raise ValueError("max_inline_images must be >= 0")
+    positions: list[tuple[int, int]] = []
+    for item_idx, item in enumerate(items):
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part_idx, part in enumerate(content):
+            if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                positions.append((item_idx, part_idx))
+
+    drop_count = len(positions) - max_inline_images
+    if drop_count <= 0:
+        return list(items), 0
+
+    to_drop = set(positions[:drop_count])
+    pruned: list[dict[str, Any]] = []
+    for item_idx, item in enumerate(items):
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, list) or not any(item_idx == i for i, _ in to_drop):
+            pruned.append(item)
+            continue
+        new_parts: list[Any] = []
+        for part_idx, part in enumerate(content):
+            if (item_idx, part_idx) in to_drop:
+                new_parts.append(
+                    {
+                        "type": "text",
+                        "text": "[older inline image pruned to stay within max_inline_images; original remains on disk]",
+                    }
+                )
+            else:
+                new_parts.append(part)
+        pruned.append({**item, "content": new_parts})
+    return pruned, drop_count
+
+
 def items_to_sdk_events(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert editable Chat-Completions-shaped transcript items to SDK import_conversation events."""
     events: list[dict[str, Any]] = []

@@ -19,6 +19,7 @@ from hammer.evaluators import (
     score_deterministic,
 )
 from hammer.harness import HammerHarness, Observer
+from hammer.media import MediaError
 from hammer.permissions import PermissionPolicy
 from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from hammer.skills import LocalSkillProvider
@@ -84,6 +85,47 @@ class SuiteReport:
         }
 
 
+def _collect_judge_images(
+    task: EvalTask, workdir: Path, events: list[dict[str, Any]]
+) -> tuple[list[Path], list[str]]:
+    """Resolve optional visual artifacts to attach to CopilotJudge.score.
+
+    Returns ``(resolved_paths, missing_explicit_paths)``. Explicitly configured
+    ``task.metadata["judge_images"]`` that are absent are reported in the second list
+    so visual evals fail closed instead of silently grading text-only.
+    """
+    meta = task.metadata if isinstance(task.metadata, dict) else {}
+    seen: set[Path] = set()
+    resolved: list[Path] = []
+    missing_explicit: list[str] = []
+
+    def _resolve(raw: str) -> Path:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = workdir / p
+        return p.resolve()
+
+    for item in meta.get("judge_images") or []:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = _resolve(item.strip())
+        if not p.is_file():
+            missing_explicit.append(item.strip())
+            continue
+        if p not in seen:
+            seen.add(p)
+            resolved.append(p)
+
+    if meta.get("judge_attach_viewed_images"):
+        for ev in events:
+            if ev.get("kind") == "tool_call" and ev.get("tool") == "view_media" and ev.get("success") and ev.get("path"):
+                p = _resolve(str(ev["path"]))
+                if p.is_file() and p not in seen:
+                    seen.add(p)
+                    resolved.append(p)
+    return resolved, missing_explicit
+
+
 async def _run_single_rollout(
     task: EvalTask,
     *,
@@ -106,6 +148,7 @@ async def _run_single_rollout(
     account: str | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    max_inline_images: int | None = None,
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -152,6 +195,7 @@ async def _run_single_rollout(
             **({"shell": shell} if shell else {}),
             **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
             **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
+            **({"max_inline_images": max_inline_images} if max_inline_images is not None else {}),
         )
         async with HammerHarness(
             cfg,
@@ -175,17 +219,45 @@ async def _run_single_rollout(
             skills_read=used_skills,
         )
 
-        if judge is not None and det_score is None:
-            score = await judge.score(task.prompt, res.reply, tags=task.tags)
-        elif judge is not None and det_score is not None:
-            j_score = await judge.score(task.prompt, res.reply, tags=task.tags)
-            score = EvalScore(
-                hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
-                soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
-                rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
-                observations=j_score.observations,
-                details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+        judge_images, missing_judge_images = _collect_judge_images(task, workdir, events) if judge is not None else ([], [])
+        if judge is not None and missing_judge_images:
+            j_score = EvalScore(
+                0.0,
+                0.0,
+                f"missing required judge_images: {', '.join(missing_judge_images)}",
+                details={"missing_judge_images": missing_judge_images},
             )
+            if det_score is None:
+                score = j_score
+            else:
+                score = EvalScore(
+                    hard=0.0,
+                    soft=round(0.5 * det_score.soft, 4),
+                    rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
+                    details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+                )
+        elif judge is not None:
+            try:
+                j_score = await judge.score(
+                    task.prompt, res.reply, tags=task.tags, images=judge_images or None, workdir=workdir
+                )
+            except (MediaError, OSError) as exc:
+                j_score = EvalScore(
+                    0.0,
+                    0.0,
+                    f"invalid judge_images: {exc}",
+                    details={"media_error": str(exc)},
+                )
+            if det_score is None:
+                score = j_score
+            else:
+                score = EvalScore(
+                    hard=1.0 if (det_score.hard >= 1.0 and j_score.hard >= 1.0) else 0.0,
+                    soft=round(0.5 * det_score.soft + 0.5 * j_score.soft, 4),
+                    rationale=f"verifier: {det_score.rationale} | judge: {j_score.rationale}",
+                    observations=j_score.observations,
+                    details={"deterministic": det_score.to_dict(), "judge": j_score.to_dict()},
+                )
         elif det_score is not None:
             score = det_score
         else:
@@ -284,6 +356,7 @@ async def run_eval_suite(
     max_tokens: int | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    max_inline_images: int | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on HammerHarness and score every trajectory.
 
@@ -335,6 +408,7 @@ async def run_eval_suite(
                 max_tokens=max_tokens,
                 turn_timeout_s=turn_timeout_s,
                 heartbeat_interval_s=heartbeat_interval_s,
+                max_inline_images=max_inline_images,
             )
 
     try:

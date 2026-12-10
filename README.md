@@ -81,7 +81,7 @@ See **[docs/workflows.md](docs/workflows.md)** for full CLI examples, REPL comma
   { "agent_servers": { "Hammer": { "type": "custom", "command": "hammer", "args": ["acp"] } } }
   ```
 - **MCP without tool bloat:** By default (`cli` mode), configured MCP servers (`--mcp-config`, `$HAMMER_MCP_CONFIG`, or `~/.hammer/mcp.json`) are called through the shell via `hammer mcp` so stdout pipes into `jq`/Python. Pass `--mcp-native` to forward servers directly to the Copilot SDK.
-- **Opt-in vision (`--view-media`):** Adds a single `view_media(path)` tool returning native SDK binary attachments (PNG, JPEG, GIF, WebP up to 4 MiB) for UI or screenshot loops.
+- **Opt-in vision (`--view-media`, `--max-inline-images N`):** Adds a single `view_media(path)` tool returning native SDK binary attachments (PNG, JPEG, GIF, WebP up to 4 MiB) for `emkay` / `mockui` / GUI loops. Set `--max-inline-images N` (or `HAMMER_MAX_INLINE_IMAGES`) to prune older inline screenshots to their on-disk paths, and attach visual artifacts to `CopilotJudge` via `task.metadata["judge_images"]`.
 - **Windows and PowerShell:** Runs natively on Windows without WSL (`custom:powershell` via `pwsh`/`powershell.exe`, `taskkill /T /F` tree termination, UTF-8 output, optional `command_powershell` task verifiers). Override anywhere with `--shell auto|bash|pwsh|powershell` or `HAMMER_SHELL`.
 
 ## Environment Variables
@@ -97,6 +97,7 @@ See **[docs/workflows.md](docs/workflows.md)** for full CLI examples, REPL comma
 | `HAMMER_PERMISSIONS` | Default permission policy: `interactive`, `auto`, or `deny` (pass `--yolo` for `auto`) |
 | `HAMMER_TURN_TIMEOUT` | Per-prompt timeout in seconds (`0` = unlimited, default: `3600`) |
 | `HAMMER_HEARTBEAT` | Tool execution heartbeat interval in seconds (`0` = off, default: `30`) |
+| `HAMMER_MAX_INLINE_IMAGES` | Max inline images kept in context before pruning older ones to paths (default: unlimited) |
 | `HAMMER_MCP_CONFIG` | Path to MCP server configuration JSON (fallback: `~/.hammer/mcp.json`) |
 
 ## Development

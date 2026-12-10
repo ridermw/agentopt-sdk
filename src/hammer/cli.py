@@ -186,6 +186,12 @@ def _timing_kwargs(args: argparse.Namespace) -> dict[str, float]:
     return out
 
 
+def _vision_kwargs(args: argparse.Namespace) -> dict[str, int]:
+    if getattr(args, "max_inline_images", None) is not None:
+        return {"max_inline_images": int(args.max_inline_images)}
+    return {}
+
+
 class _RootParser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         parsed = super().parse_args(args, namespace)
@@ -240,6 +246,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--view-media", action="store_true",
         help="Opt in to a second tool, view_media, that shows image files (PNG/JPEG/GIF/WebP) natively to the model.",
+    )
+    parser.add_argument(
+        "--max-inline-images", type=_positive_int, default=None, metavar="N",
+        help="Keep at most N inline images in context, pruning older ones to on-disk paths (default: HAMMER_MAX_INLINE_IMAGES or unlimited).",
     )
 
     _add_shell_arg(parser)
@@ -302,6 +312,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--view-media", action="store_true", default=argparse.SUPPRESS,
         help="Opt in to the view_media image tool for every task.",
+    )
+    p_eval.add_argument(
+        "--max-inline-images", type=_positive_int, default=argparse.SUPPRESS, metavar="N",
+        help="Keep at most N inline images in context during eval rollouts.",
     )
     _add_parallel_args(p_eval)
 
@@ -728,6 +742,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         **_mcp_runtime_kwargs(args),
         **_budget_kwargs(args),
         **_timing_kwargs(args),
+        **_vision_kwargs(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args),
     )
@@ -1174,6 +1189,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         shell=_shell_from_args(args) or RuntimeConfig().shell,
         **_budget_kwargs(args),
         **_timing_kwargs(args),
+        **_vision_kwargs(args),
     )
     err = Console(stderr=True)
     stream_json = bool(getattr(args, "stream_json", False))
