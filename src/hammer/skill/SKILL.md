@@ -63,6 +63,7 @@ hammer mcp call <server> <tool> '<json>'
 - `--turn-timeout SECONDS` / `HAMMER_TURN_TIMEOUT`: per-prompt timeout (`0` = unlimited for multi-hour jobs; default `3600`).
 - `--heartbeat SECONDS` / `HAMMER_HEARTBEAT`: tool progress heartbeat interval across REPL, `-p`, `--stream-json`, and `acp` (`0` = off; default `30`).
 - `--max-inline-images N` / `HAMMER_MAX_INLINE_IMAGES`: keep only the newest N screenshots inline in long `--view-media` loops, replacing older image blobs with on-disk file paths.
+- `--sandbox off|os` / `HAMMER_SANDBOX`, `--sandbox-no-network`, `--sandbox-allow PATH`: opt-in zero-Docker OS sandbox (macOS Seatbelt / Linux `bwrap`, fail-closed) scoping child writes to `workdir` and blocking reads of `~/.ssh`, `~/.aws`, `~/.azure`, and `~/.hammer/copilot-sdk`.
 
 ## Operational Guardrails
 

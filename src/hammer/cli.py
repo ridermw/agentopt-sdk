@@ -26,12 +26,14 @@ from hammer.config import (
     copilot_state_dir,
     default_account,
     default_permissions,
+    default_sandbox,
     discover_mcp_config_path,
     find_latest_session,
     load_mcp_config,
     make_session_dir,
     resolve_session_dir,
 )
+from hammer.sandbox import SANDBOX_CHOICES
 from hammer.distill import DEFAULT_MAX_FILE_CHARS, DEFAULT_MAX_TOTAL_CHARS, distill_skill, resolve_out_path
 from hammer.eval_runner import run_eval_suite, write_suite_report
 from hammer.evalopt import evolve_evaluator, load_preference_pairs
@@ -192,12 +194,58 @@ def _vision_kwargs(args: argparse.Namespace) -> dict[str, int]:
     return {}
 
 
+def _add_sandbox_args(p: argparse.ArgumentParser, *, subcommand: bool = False) -> None:
+    """--sandbox / --sandbox-no-network / --sandbox-allow: Tier 1 native OS sandbox."""
+    default_mode = argparse.SUPPRESS if subcommand else None
+    default_flag = argparse.SUPPRESS if subcommand else False
+    allow_dest = "command_sandbox_allow" if subcommand else "sandbox_allow"
+    allow_default: Any = argparse.SUPPRESS if subcommand else []
+    p.add_argument(
+        "--sandbox",
+        choices=list(SANDBOX_CHOICES),
+        default=default_mode,
+        help="Native OS sandbox for child shell commands: off (default) or os (Seatbelt/bwrap, fail-closed; env: HAMMER_SANDBOX).",
+    )
+    p.add_argument(
+        "--sandbox-no-network",
+        action="store_true",
+        default=default_flag,
+        help="With --sandbox os: block outbound network access for child shell commands.",
+    )
+    p.add_argument(
+        "--sandbox-allow",
+        dest=allow_dest,
+        metavar="PATH",
+        action="append",
+        default=allow_default,
+        help="With --sandbox os: allow extra read/write path outside workdir (repeatable).",
+    )
+
+
+def _sandbox_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    mode = getattr(args, "sandbox", None)
+    if mode is not None:
+        out["sandbox"] = mode
+    else:
+        env_mode = default_sandbox()
+        if env_mode != "off":
+            out["sandbox"] = env_mode
+    if getattr(args, "sandbox_no_network", False):
+        out["sandbox_no_network"] = True
+    allows = tuple(str(p) for p in (getattr(args, "sandbox_allow", None) or ()) if str(p).strip())
+    if allows:
+        out["sandbox_allow"] = allows
+    return out
+
+
 class _RootParser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         parsed = super().parse_args(args, namespace)
         # Argparse parses subcommands in a fresh namespace. Keep their skill
         # paths separate until both sides of the command have been parsed.
         parsed.skills = parsed.skills + vars(parsed).pop("command_skills", [])
+        parsed.sandbox_allow = list(parsed.sandbox_allow) + list(vars(parsed).pop("command_sandbox_allow", []))
         return parsed
 
 
@@ -253,11 +301,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     _add_shell_arg(parser)
+    _add_sandbox_args(parser)
     sub = parser.add_subparsers(dest="subcommand", parser_class=argparse.ArgumentParser)
 
     p_acp = sub.add_parser("acp", help="Serve Agent Client Protocol v1 over stdio.")
     p_acp.add_argument("--model", default=argparse.SUPPRESS, help="Copilot model ID.")
     _add_shell_arg(p_acp, default=argparse.SUPPRESS)
+    _add_sandbox_args(p_acp, subcommand=True)
     p_acp.add_argument("--skills", dest="command_skills", metavar="SKILLS", action="append", type=Path, default=argparse.SUPPRESS,
                        help="Include local skills as prompt text (repeatable).")
     p_acp.add_argument("--skill-file", type=Path, default=argparse.SUPPRESS, help="Pin a skill into the prompt.")
@@ -320,6 +370,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_parallel_args(p_eval)
 
     _add_shell_arg(p_eval, default=argparse.SUPPRESS)
+    _add_sandbox_args(p_eval, subcommand=True)
 
     p_evalopt = sub.add_parser("evalopt", help="Evolve an EvaluatorSpec from pairwise human preferences.")
     p_evalopt.add_argument("--seed", required=True, type=Path, help="Seed EvaluatorSpec JSON file.")
@@ -348,6 +399,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_parallel_args(p_opt)
 
     _add_shell_arg(p_opt, default=argparse.SUPPRESS)
+    _add_sandbox_args(p_opt, subcommand=True)
 
     p_sleep = sub.add_parser("sleep", help="Harvest recent local sessions, optimize a skill, and stage a proposal.")
     p_sleep.add_argument("--project", type=Path, default=Path.cwd(), help="Filter harvested sessions to this project path.")
@@ -409,6 +461,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_parallel_args(p_bench, default_workers=2)
 
     _add_shell_arg(p_bench, default=argparse.SUPPRESS)
+    _add_sandbox_args(p_bench, subcommand=True)
 
     p_mine = sub.add_parser("mine", help="Disagreement-based preference mining for EvalOpt.")
     mine_sub = p_mine.add_subparsers(dest="mine_command", required=True)
@@ -743,6 +796,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         **_budget_kwargs(args),
         **_timing_kwargs(args),
         **_vision_kwargs(args),
+        **_sandbox_kwargs(args),
         enable_view_media=bool(getattr(args, "view_media", False)),
         shell=_shell_from_args(args),
     )
@@ -852,6 +906,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         rollouts_k=args.rollouts_k,
         shell=_shell_from_args(args),
         **_timing_kwargs(args),
+        **_sandbox_kwargs(args),
     )
 
     table = Table(title="hammer optimize")
@@ -1043,6 +1098,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         on_cell=on_cell,
         shell=_shell_from_args(args),
         **_timing_kwargs(args),
+        **_sandbox_kwargs(args),
     )
     out.print(render_bench_table(result))
     out.print(render_efficiency_table(result))
@@ -1151,7 +1207,8 @@ async def _cmd_acp(args: argparse.Namespace) -> int:
     from hammer.acp import AcpServer, serve_stdio
 
     cfg = RuntimeConfig(account=args.account, copilot_home=args.copilot_home, bash_timeout_s=args.timeout,
-                        reasoning_effort=args.effort, **_budget_kwargs(args), **_timing_kwargs(args))
+                        reasoning_effort=args.effort, **_budget_kwargs(args), **_timing_kwargs(args),
+                        **_sandbox_kwargs(args))
     cfg.model = args.model or cfg.model
     cfg.shell = args.shell or cfg.shell
     provider, pinned = _load_skills_from_args(args)
@@ -1190,6 +1247,7 @@ async def _cmd_headless(args: argparse.Namespace) -> int:
         **_budget_kwargs(args),
         **_timing_kwargs(args),
         **_vision_kwargs(args),
+        **_sandbox_kwargs(args),
     )
     err = Console(stderr=True)
     stream_json = bool(getattr(args, "stream_json", False))

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hammer.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite
+from hammer.eval_runner import SuiteReport, TaskRunOutcome, run_eval_suite, shared_copilot_client
 from hammer.evaluators import (
     CopilotSdkTextCaller, EvaluatorSpec, array_schema, complete_with_schema, extract_json_object, object_schema,
 )
@@ -447,6 +447,9 @@ async def optimize_skill(
     shell: str | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    sandbox: str | None = None,
+    sandbox_no_network: bool = False,
+    sandbox_allow: tuple[str, ...] = (),
     observer: Any = None,
     parse_retries: int = DEFAULT_PARSE_RETRIES,
 ) -> OptimizationResult:
@@ -472,6 +475,9 @@ async def optimize_skill(
         **({"shell": shell} if shell else {}),
         **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
         **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
+        **({"sandbox": sandbox} if sandbox is not None else {}),
+        **({"sandbox_no_network": sandbox_no_network} if sandbox_no_network else {}),
+        **({"sandbox_allow": tuple(sandbox_allow)} if sandbox_allow else {}),
         **({"observer": observer} if observer is not None else {}),
     }
     eval_totals: dict[str, Any] = {
@@ -483,7 +489,9 @@ async def optimize_skill(
         "nano_aiu": 0.0,
     }
 
-    async def _eval_skill(split_tasks: list[EvalTask], skill_md: str) -> SuiteReport:
+    async def _eval_skill(
+        split_tasks: list[EvalTask], skill_md: str, *, shared_client: Any | None = None
+    ) -> SuiteReport:
         if use_skill_provider:
             meta, _ = parse_frontmatter(skill_md)
             provider = LocalSkillProvider.from_entries(
@@ -504,6 +512,7 @@ async def optimize_skill(
                 copilot_home=copilot_home,
                 account=account,
                 client_factory=client_factory,
+                shared_client=shared_client,
                 workers=workers,
                 rollouts_k=rollouts_k,
                 mcp_servers=mcp_servers,
@@ -519,6 +528,7 @@ async def optimize_skill(
                 copilot_home=copilot_home,
                 account=account,
                 client_factory=client_factory,
+                shared_client=shared_client,
                 workers=workers,
                 rollouts_k=rollouts_k,
                 mcp_servers=mcp_servers,
@@ -533,129 +543,130 @@ async def optimize_skill(
         return rep
 
     best_skill = base_skill
-    best_dev = await _eval_skill(dev_tasks, best_skill)
-    baseline_dev_hard = best_dev.mean_hard
-    baseline_dev_soft = best_dev.mean_soft
-
     history: list[EpochRecord] = []
     rejected: list[RejectedEntry] = []
     stalled = 0
-
-    async with CopilotSdkTextCaller(
-        model=optimizer_model,
-        copilot_home=copilot_home,
-        account=account,
-        client_factory=client_factory,
-    ) as optimizer_caller:
-        for epoch in range(1, epochs + 1):
-            train_report = await _eval_skill(train_tasks, best_skill)
-            if train_report.passed == train_report.total and train_report.mean_soft >= 1.0:
-                history.append(
-                    EpochRecord(
-                        epoch=epoch,
-                        mode="normal",
-                        train_hard=train_report.mean_hard,
-                        train_soft=train_report.mean_soft,
-                        dev_before_hard=best_dev.mean_hard,
-                        dev_before_soft=best_dev.mean_soft,
-                        dev_after_hard=best_dev.mean_hard,
-                        dev_after_soft=best_dev.mean_soft,
-                        accepted=False,
-                        reason="train split already at 100%; stopping early",
-                        applied_edits=[],
-                    )
-                )
-                break
-
-            is_slow = stalled >= slow_update_patience
-            reflect_prompt = _build_reflection_prompt(
-                best_skill,
-                train_report,
-                rejected,
-                edit_budget=edit_budget,
-                preferences=preferences,
-                slow_update=is_slow,
-            )
-            try:
-                proposed = await _propose_edits(optimizer_caller, reflect_prompt, retries=parse_retries)
-            except _InvalidEditProposal as exc:
-                stalled += 1
-                history.append(
-                    EpochRecord(
-                        epoch=epoch,
-                        mode="slow_update" if is_slow else "normal",
-                        train_hard=train_report.mean_hard,
-                        train_soft=train_report.mean_soft,
-                        dev_before_hard=best_dev.mean_hard,
-                        dev_before_soft=best_dev.mean_soft,
-                        dev_after_hard=best_dev.mean_hard,
-                        dev_after_soft=best_dev.mean_soft,
-                        accepted=False,
-                        reason=f"optimizer returned invalid edit JSON: {exc}",
-                        applied_edits=[],
-                    )
-                )
-                continue
-
-            candidate_skill, applied = apply_edits(best_skill, proposed, budget=edit_budget)
-            if not applied:
-                stalled += 1
-                history.append(
-                    EpochRecord(
-                        epoch=epoch,
-                        mode="slow_update" if is_slow else "normal",
-                        train_hard=train_report.mean_hard,
-                        train_soft=train_report.mean_soft,
-                        dev_before_hard=best_dev.mean_hard,
-                        dev_before_soft=best_dev.mean_soft,
-                        dev_after_hard=best_dev.mean_hard,
-                        dev_after_soft=best_dev.mean_soft,
-                        accepted=False,
-                        reason="no applicable edits proposed",
-                        applied_edits=[],
-                    )
-                )
-                continue
-
-            cand_dev = await _eval_skill(dev_tasks, candidate_skill)
-            accepted, reason = _passes_gate(best_dev, cand_dev, no_regression=no_regression)
-            prev_dev_hard, prev_dev_soft = best_dev.mean_hard, best_dev.mean_soft
-
-            if accepted:
-                best_skill = candidate_skill
-                best_dev = cand_dev
-                stalled = 0
-            else:
-                stalled += 1
-                rejected.append(
-                    RejectedEntry(
-                        epoch=epoch,
-                        edits=applied,
-                        dev_before=prev_dev_hard,
-                        dev_after=cand_dev.mean_hard,
-                        reason=reason,
-                    )
-                )
-
-            history.append(
-                EpochRecord(
-                    epoch=epoch,
-                    mode="slow_update" if is_slow else "normal",
-                    train_hard=train_report.mean_hard,
-                    train_soft=train_report.mean_soft,
-                    dev_before_hard=prev_dev_hard,
-                    dev_before_soft=prev_dev_soft,
-                    dev_after_hard=cand_dev.mean_hard,
-                    dev_after_soft=cand_dev.mean_soft,
-                    accepted=accepted,
-                    reason=reason,
-                    applied_edits=applied,
-                )
-            )
-
     test_report: SuiteReport | None = None
-    if test_tasks:
-        test_report = await _eval_skill(test_tasks, best_skill)
+
+    async with shared_copilot_client(copilot_home, enabled=client_factory is None) as shared:
+        best_dev = await _eval_skill(dev_tasks, best_skill, shared_client=shared)
+        baseline_dev_hard = best_dev.mean_hard
+        baseline_dev_soft = best_dev.mean_soft
+
+        async with CopilotSdkTextCaller(
+            model=optimizer_model,
+            copilot_home=copilot_home,
+            account=account,
+            client_factory=client_factory,
+        ) as optimizer_caller:
+            for epoch in range(1, epochs + 1):
+                train_report = await _eval_skill(train_tasks, best_skill, shared_client=shared)
+                if train_report.passed == train_report.total and train_report.mean_soft >= 1.0:
+                    history.append(
+                        EpochRecord(
+                            epoch=epoch,
+                            mode="normal",
+                            train_hard=train_report.mean_hard,
+                            train_soft=train_report.mean_soft,
+                            dev_before_hard=best_dev.mean_hard,
+                            dev_before_soft=best_dev.mean_soft,
+                            dev_after_hard=best_dev.mean_hard,
+                            dev_after_soft=best_dev.mean_soft,
+                            accepted=False,
+                            reason="train split already at 100%; stopping early",
+                            applied_edits=[],
+                        )
+                    )
+                    break
+
+                is_slow = stalled >= slow_update_patience
+                reflect_prompt = _build_reflection_prompt(
+                    best_skill,
+                    train_report,
+                    rejected,
+                    edit_budget=edit_budget,
+                    preferences=preferences,
+                    slow_update=is_slow,
+                )
+                try:
+                    proposed = await _propose_edits(optimizer_caller, reflect_prompt, retries=parse_retries)
+                except _InvalidEditProposal as exc:
+                    stalled += 1
+                    history.append(
+                        EpochRecord(
+                            epoch=epoch,
+                            mode="slow_update" if is_slow else "normal",
+                            train_hard=train_report.mean_hard,
+                            train_soft=train_report.mean_soft,
+                            dev_before_hard=best_dev.mean_hard,
+                            dev_before_soft=best_dev.mean_soft,
+                            dev_after_hard=best_dev.mean_hard,
+                            dev_after_soft=best_dev.mean_soft,
+                            accepted=False,
+                            reason=f"optimizer returned invalid edit JSON: {exc}",
+                            applied_edits=[],
+                        )
+                    )
+                    continue
+
+                candidate_skill, applied = apply_edits(best_skill, proposed, budget=edit_budget)
+                if not applied:
+                    stalled += 1
+                    history.append(
+                        EpochRecord(
+                            epoch=epoch,
+                            mode="slow_update" if is_slow else "normal",
+                            train_hard=train_report.mean_hard,
+                            train_soft=train_report.mean_soft,
+                            dev_before_hard=best_dev.mean_hard,
+                            dev_before_soft=best_dev.mean_soft,
+                            dev_after_hard=best_dev.mean_hard,
+                            dev_after_soft=best_dev.mean_soft,
+                            accepted=False,
+                            reason="no applicable edits proposed",
+                            applied_edits=[],
+                        )
+                    )
+                    continue
+
+                cand_dev = await _eval_skill(dev_tasks, candidate_skill, shared_client=shared)
+                accepted, reason = _passes_gate(best_dev, cand_dev, no_regression=no_regression)
+                prev_dev_hard, prev_dev_soft = best_dev.mean_hard, best_dev.mean_soft
+
+                if accepted:
+                    best_skill = candidate_skill
+                    best_dev = cand_dev
+                    stalled = 0
+                else:
+                    stalled += 1
+                    rejected.append(
+                        RejectedEntry(
+                            epoch=epoch,
+                            edits=applied,
+                            dev_before=prev_dev_hard,
+                            dev_after=cand_dev.mean_hard,
+                            reason=reason,
+                        )
+                    )
+
+                history.append(
+                    EpochRecord(
+                        epoch=epoch,
+                        mode="slow_update" if is_slow else "normal",
+                        train_hard=train_report.mean_hard,
+                        train_soft=train_report.mean_soft,
+                        dev_before_hard=prev_dev_hard,
+                        dev_before_soft=prev_dev_soft,
+                        dev_after_hard=cand_dev.mean_hard,
+                        dev_after_soft=cand_dev.mean_soft,
+                        accepted=accepted,
+                        reason=reason,
+                        applied_edits=applied,
+                    )
+                )
+
+        if test_tasks:
+            test_report = await _eval_skill(test_tasks, best_skill, shared_client=shared)
 
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)

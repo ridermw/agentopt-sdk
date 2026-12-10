@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from hammer.sandbox import default_sandbox
+
 
 PRIVATE_DIR_MODE = 0o700
 
@@ -302,6 +304,10 @@ class RuntimeConfig:
     max_inline_images: int | None = field(default_factory=default_max_inline_images)
     # Shell behind the single tool: auto (PowerShell on Windows, bash elsewhere) | bash | pwsh | powershell.
     shell: str = field(default_factory=lambda: os.environ.get("HAMMER_SHELL") or "auto")
+    # Tier 1 native OS sandbox for child shell commands (default: off; os = Seatbelt/bwrap, fail-closed).
+    sandbox: str = field(default_factory=default_sandbox)
+    sandbox_no_network: bool = False
+    sandbox_allow: tuple[str, ...] = ()
     # Optional per-prompt budgets for headless workers: stop cleanly once this many model turns
     # (LLM calls) or input+output tokens have been used. None means unlimited.
     max_turns: int | None = None
@@ -322,6 +328,9 @@ class RuntimeConfig:
             "mcp_mode": self.mcp_mode,
             "enable_view_media": self.enable_view_media,
             "shell": self.shell,
+            "sandbox": self.sandbox,
+            "sandbox_no_network": self.sandbox_no_network,
+            "sandbox_allow": list(self.sandbox_allow),
             "max_turns": self.max_turns,
             "max_tokens": self.max_tokens,
         }

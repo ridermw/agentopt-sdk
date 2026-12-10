@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from hammer.sandbox import SandboxConfig, sanitize_sandbox_env, wrap_shell_argv
+
 
 def current_user() -> str:
     try:
@@ -297,6 +299,9 @@ def run_bash_sync(
     background_after_s: int | None = None,
     shell: "str | ShellSpec | None" = "auto",
     env: dict[str, str] | None = None,
+    sandbox: SandboxConfig | None = None,
+    session_dir: Path | None = None,
+    copilot_home: Path | None = None,
 ) -> BashExecution:
     """Execute a shell command (bash or PowerShell) synchronously with process-group timeout enforcement.
 
@@ -308,6 +313,14 @@ def run_bash_sync(
     left running detached and a ``backgrounded=True`` result is returned instead.
     """
     spec = resolve_shell(shell)
+    argv = wrap_shell_argv(
+        spec.argv(spec.wrap(command)),
+        config=sandbox,
+        workdir=workdir,
+        session_dir=session_dir,
+        copilot_home=copilot_home,
+    )
+    effective_env = sanitize_sandbox_env(env) if (sandbox is not None and sandbox.enabled) else env
     if background_after_s is not None and background_after_s > 0:
         return _run_bash_with_handoff(
             command,
@@ -318,13 +331,14 @@ def run_bash_sync(
             description=description,
             on_process=on_process,
             spec=spec,
-            env=env,
+            env=effective_env,
+            argv=argv,
         )
     t0 = time.monotonic()
     proc = subprocess.Popen(
-        spec.argv(spec.wrap(command)),
+        argv,
         cwd=str(workdir),
-        env=env,
+        env=effective_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -389,6 +403,7 @@ def _run_bash_with_handoff(
     on_process: Callable[[subprocess.Popen[str]], Any] | None,
     spec: ShellSpec | None = None,
     env: dict[str, str] | None = None,
+    argv: list[str] | None = None,
 ) -> BashExecution:
     """Run with stdout+stderr in a log file; detach instead of killing after background_after_s."""
     if output_file is None:
@@ -400,13 +415,14 @@ def _run_bash_with_handoff(
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
     spec = spec or resolve_shell("auto")
+    cmd_argv = argv if argv is not None else spec.argv(spec.wrap(command))
     t0 = time.monotonic()
     # The parent's handle to the log is closed as soon as the child is spawned (the
     # child keeps its own inherited handle), so on Windows the log can be read, and
     # deleted once the child exits, without sharing violations from this process.
     with open(log_path, "wb") as log_fh:
         proc = subprocess.Popen(
-            spec.argv(spec.wrap(command)),
+            cmd_argv,
             cwd=str(workdir),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -471,6 +487,9 @@ async def run_bash(
     background_after_s: int | None = None,
     shell: "str | ShellSpec | None" = "auto",
     env: dict[str, str] | None = None,
+    sandbox: SandboxConfig | None = None,
+    session_dir: Path | None = None,
+    copilot_home: Path | None = None,
 ) -> BashExecution:
     """Async wrapper running the shell in a worker thread so the SDK event loop stays responsive."""
     return await asyncio.to_thread(
@@ -485,4 +504,7 @@ async def run_bash(
         background_after_s=background_after_s,
         shell=shell,
         env=env,
+        sandbox=sandbox,
+        session_dir=session_dir,
+        copilot_home=copilot_home,
     )

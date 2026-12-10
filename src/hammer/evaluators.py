@@ -14,6 +14,7 @@ from hammer.auth import configure_session_account, make_copilot_client
 from hammer.bash import resolve_shell, run_bash_sync
 from hammer.config import copilot_state_dir, default_account
 from hammer.media import images_to_blob_attachments
+from hammer.sandbox import SandboxConfig
 from hammer.tasks import EvalTask
 
 
@@ -81,14 +82,27 @@ def _score_regex(spec: dict[str, Any], reply: str) -> EvalScore:
     return EvalScore(1.0 if matched else 0.0, 1.0 if matched else 0.0, f"regex matched={matched}")
 
 
-def _score_shell(spec: dict[str, Any], workdir: Path) -> EvalScore:
+def _score_shell(
+    spec: dict[str, Any],
+    workdir: Path,
+    *,
+    sandbox: SandboxConfig | None = None,
+    copilot_home: Path | None = None,
+) -> EvalScore:
     shell_choice = spec.get("shell", "auto")
     cmd = str(spec["command"])
     # Optional PowerShell variant so one suite runs natively on POSIX (bash) and Windows (PowerShell).
     if spec.get("command_powershell") and resolve_shell(shell_choice).is_powershell:
         cmd = str(spec["command_powershell"])
     timeout_s = int(spec.get("timeout_s") or 60)
-    res = run_bash_sync(cmd, workdir=workdir, timeout_s=timeout_s, shell=shell_choice)
+    res = run_bash_sync(
+        cmd,
+        workdir=workdir,
+        timeout_s=timeout_s,
+        shell=shell_choice,
+        sandbox=sandbox,
+        copilot_home=copilot_home,
+    )
     passed = (not res.timed_out) and (res.exit_code == 0)
     snippet = (res.raw_output or "").strip()[:400]
     reason = f"shell verifier exit={res.exit_code}" + (f": {snippet}" if snippet else "")
@@ -108,6 +122,8 @@ def _score_composite(
     workdir: Path,
     trajectory_events: list[dict[str, Any]] | None,
     skills_read: list[str] | None,
+    sandbox: SandboxConfig | None = None,
+    copilot_home: Path | None = None,
 ) -> EvalScore:
     sub_specs = list(spec.get("checks") or [])
     if not sub_specs:
@@ -121,6 +137,8 @@ def _score_composite(
             workdir=workdir,
             trajectory_events=trajectory_events,
             skills_read=skills_read,
+            sandbox=sandbox,
+            copilot_home=copilot_home,
         )
         if score is not None:
             scores.append(score)
@@ -157,6 +175,8 @@ def score_deterministic(
     workdir: Path,
     trajectory_events: list[dict[str, Any]] | None = None,
     skills_read: list[str] | None = None,
+    sandbox: SandboxConfig | None = None,
+    copilot_home: Path | None = None,
 ) -> EvalScore | None:
     """Run any deterministic verifier configured on *task*, or return None if none is defined."""
     spec = task.verifier
@@ -171,11 +191,12 @@ def score_deterministic(
     if kind == "regex":
         return _score_regex(spec, reply)
     if kind == "shell":
-        return _score_shell(spec, workdir)
+        return _score_shell(spec, workdir, sandbox=sandbox, copilot_home=copilot_home)
     if kind == "composite":
         return _score_composite(
             task, spec, reply=reply, workdir=workdir,
             trajectory_events=trajectory_events, skills_read=skills_read,
+            sandbox=sandbox, copilot_home=copilot_home,
         )
     if kind == "skill_used":
         return _score_skill_used(spec, skills_read)

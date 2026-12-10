@@ -53,6 +53,7 @@ from hammer.config import (
 from hammer.locking import SessionBusyError, SessionLock
 from hammer.meter import Meter
 from hammer.permissions import PermissionPolicy
+from hammer.sandbox import SandboxConfig, validate_sandbox
 from hammer.trajectory import TrajectoryLogger
 from hammer.transcript import IMAGE_PART_DOC, TranscriptStore, count_inline_images, items_to_sdk_events, prune_inline_images, write_json_atomic
 
@@ -82,8 +83,10 @@ def render_system_prompt(
     skill_catalog_block: str = "",
     active_skill_markdown: str | None = None,
     shell_tool: str = "bash",
+    extra_blocks: list[str] | None = None,
 ) -> str:
     raw = template_path.read_text(encoding="utf-8")
+    has_inline_transcript = "{transcript_path}" in raw
     prompt = (
         raw.replace("{transcript_path}", str(transcript_path))
         .replace("{image_part}", IMAGE_PART_DOC)
@@ -93,6 +96,13 @@ def render_system_prompt(
         prompt = f"{prompt.rstrip()}\n\n{skill_catalog_block.strip()}\n"
     if active_skill_markdown and active_skill_markdown.strip():
         prompt = f"{prompt.rstrip()}\n\n## Active Skill\n{active_skill_markdown.strip()}\n"
+    for block in extra_blocks or ():
+        if block.strip():
+            prompt = f"{prompt.rstrip()}\n\n{block.strip()}\n"
+    # Keep the per-session transcript path at the very end so static prompt + skills
+    # stay byte-identical across sessions for cross-session prompt caching.
+    if not has_inline_transcript:
+        prompt = f"{prompt.rstrip()}\n\nTranscript: {transcript_path}\n"
     return prompt
 
 
@@ -213,6 +223,8 @@ class HammerHarness:
         skill_provider: Any | None = None,
         active_skill_markdown: str | None = None,
         client_factory: Callable[[Path], Any] | None = None,
+        client: Any | None = None,
+        sandbox_config: SandboxConfig | None = None,
         mcp_servers: dict[str, Any] | None = None,
         max_turns: int | None = None,
         max_tokens: int | None = None,
@@ -230,6 +242,13 @@ class HammerHarness:
         self.skill_provider = skill_provider
         self.active_skill_markdown = active_skill_markdown
         self._client_factory = client_factory or make_copilot_client
+        self._borrowed_client: Any | None = client
+        self._owns_client: bool = client is None
+        self.sandbox_config = sandbox_config or SandboxConfig(
+            mode=getattr(config, "sandbox", "off"),
+            no_network=bool(getattr(config, "sandbox_no_network", False)),
+            allow_paths=tuple(Path(p) for p in (getattr(config, "sandbox_allow", ()) or ())),
+        )
 
         self._client: Any | None = None
         self._session: Any | None = None
@@ -260,18 +279,21 @@ class HammerHarness:
             if self.skill_provider is not None and hasattr(self.skill_provider, "format_catalog_prompt")
             else ""
         )
+        extra_blocks: list[str] = []
+        if self.mcp_cli_enabled:
+            extra_blocks.append(
+                mcp_cli_prompt_line(
+                    sorted(self.mcp_servers or {}),
+                    command=mcp_bridge_command(powershell=self.shell_spec.is_powershell),
+                )
+            )
         prompt = render_system_prompt(
             transcript.path,
             skill_catalog_block=catalog_block,
             active_skill_markdown=self.active_skill_markdown,
             shell_tool=self.shell_spec.tool_name,
+            extra_blocks=extra_blocks,
         )
-        if self.mcp_cli_enabled:
-            hint = mcp_cli_prompt_line(
-                sorted(self.mcp_servers or {}),
-                command=mcp_bridge_command(powershell=self.shell_spec.is_powershell),
-            )
-            prompt = f"{prompt.rstrip()}\n\n{hint}\n"
         self.transcript = transcript
         self.trajectory = trajectory
         self.prompt = prompt
@@ -317,13 +339,18 @@ class HammerHarness:
     async def start(self) -> None:
         if self._client is not None:
             return
+        # Fail closed before starting the SDK if an unsupported OS sandbox was requested.
+        validate_sandbox(self.sandbox_config)
         # Advisory lock: a second process driving the same session fails fast with SessionBusyError.
         self._lock.acquire()
         try:
             self._shell_env = self._build_mcp_shell_env(self.session_dir)
-            state_dir = copilot_state_dir(self.config.copilot_home)
-            self._client = self._client_factory(state_dir)
-            await self._client.start()
+            if self._borrowed_client is not None:
+                self._client = self._borrowed_client
+            else:
+                state_dir = copilot_state_dir(self.config.copilot_home)
+                self._client = self._client_factory(state_dir)
+                await self._client.start()
             self.trajectory.record(
                 "session_start",
                 session_dir=str(self.session_dir),
@@ -331,7 +358,7 @@ class HammerHarness:
             )
         except BaseException:
             try:
-                if self._client is not None:
+                if self._client is not None and self._owns_client:
                     with contextlib.suppress(Exception):
                         await self._client.stop()
             finally:
@@ -525,7 +552,7 @@ class HammerHarness:
             await self._destroy_session()
         finally:
             try:
-                if self._client is not None:
+                if self._client is not None and self._owns_client:
                     with contextlib.suppress(Exception):
                         await self._client.stop()
             finally:
@@ -629,6 +656,9 @@ class HammerHarness:
                     background_after_s=background_after_s,
                     shell=self.shell_spec,
                     env=self._shell_env,
+                    sandbox=self.sandbox_config,
+                    session_dir=self.session_dir,
+                    copilot_home=copilot_state_dir(self.config.copilot_home),
                 )
             finally:
                 if heartbeat_task is not None:
