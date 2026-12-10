@@ -1155,6 +1155,7 @@ class _TurnState:
         self.final_text = ""
         self.errors: list[str] = []
         self._pending_assistant: tuple[str, list[dict[str, Any]]] | None = None
+        self._pending_tool_calls: set[str] = set()
         self._abort_scheduled = False
         self.budget_reason: str | None = None
         self._message_requested_tools = False
@@ -1233,6 +1234,7 @@ class _TurnState:
             for c in raw_calls
         ]
         self._message_requested_tools = bool(tool_calls)
+        self._pending_tool_calls.update(c["id"] for c in tool_calls if c["id"])
         self._pending_assistant = (content, tool_calls)
         if not tool_calls and content:
             self.final_text = content
@@ -1275,9 +1277,13 @@ class _TurnState:
             self._on_usage(data)
         elif kind == "assistant.message":
             self._on_assistant_message(data)
-        elif kind == "tool.execution_complete" and self.reload_requested:
-            # Abort the current SDK session after the tool completes so the outer loop
-            # can reload the edited transcript.json before the next LLM call.
-            self._schedule_abort()
+        elif kind == "tool.execution_complete":
+            cid = str(data.get("toolCallId") or "")
+            if cid:
+                self._pending_tool_calls.discard(cid)
+            if self.reload_requested and not self._pending_tool_calls:
+                # Abort the current SDK session after all pending sibling tools complete
+                # so the outer loop reloads a clean transcript with no unanswered calls.
+                self._schedule_abort()
         elif kind == "session.error":
             self._on_session_error(data)

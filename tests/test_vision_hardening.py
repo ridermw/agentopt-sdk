@@ -367,3 +367,31 @@ def test_max_inline_images_cli_and_env(monkeypatch):
     ) == {"max_inline_images": 2}
     with pytest.raises(SystemExit):
         parser.parse_args(["--max-inline-images", "0"])
+
+
+def test_batched_tool_calls_wait_for_all_siblings_before_reload_abort(tmp_path: Path):
+    from hammer.harness import _TurnState
+
+    client = FakeClient([[{"reply": "ok"}]])
+    harness = HammerHarness(RuntimeConfig(workdir=tmp_path), session_dir=tmp_path / "sess", client_factory=lambda _: client)
+    state = _TurnState(harness)
+    aborted: list[bool] = []
+    state._schedule_abort = lambda: aborted.append(True)  # type: ignore[method-assign]
+
+    state.on_event(
+        {
+            "type": "assistant.message",
+            "data": {
+                "content": "",
+                "toolRequests": [
+                    {"toolCallId": "c1", "name": "view_media", "arguments": {"path": "a.png"}},
+                    {"toolCallId": "c2", "name": "view_media", "arguments": {"path": "b.png"}},
+                ],
+            },
+        }
+    )
+    state.reload_requested = True
+    state.on_event({"type": "tool.execution_complete", "data": {"toolCallId": "c1", "success": True}})
+    assert aborted == []  # sibling c2 still pending
+    state.on_event({"type": "tool.execution_complete", "data": {"toolCallId": "c2", "success": True}})
+    assert aborted == [True]
