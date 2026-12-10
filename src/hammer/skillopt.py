@@ -447,6 +447,7 @@ async def optimize_skill(
     shell: str | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    observer: Any = None,
     parse_retries: int = DEFAULT_PARSE_RETRIES,
 ) -> OptimizationResult:
     """Run the closed-loop SkillOpt optimization over train/dev/(optional test) splits."""
@@ -471,6 +472,7 @@ async def optimize_skill(
         **({"shell": shell} if shell else {}),
         **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
         **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
+        **({"observer": observer} if observer is not None else {}),
     }
     eval_totals: dict[str, Any] = {
         "phases": 0,

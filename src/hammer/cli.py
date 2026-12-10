@@ -814,6 +814,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
     initial_md = args.skill.read_text(encoding="utf-8") if args.skill is not None else ""
     judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
     out = Console()
+    err = Console(stderr=True)
 
     res = await optimize_skill(
         tasks,
@@ -831,6 +832,7 @@ async def _cmd_optimize(args: argparse.Namespace) -> int:
         copilot_home=args.copilot_home,
         account=args.account,
         out_dir=args.out,
+        observer=_make_observer(err, stream_text_to=None),
         workers=args.workers,
         rollouts_k=args.rollouts_k,
         shell=_shell_from_args(args),
@@ -892,6 +894,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
 
     initial_md = args.skill.read_text(encoding="utf-8") if args.skill.exists() else ""
     judge_spec = EvaluatorSpec.load(args.judge) if args.judge is not None else None
+    err = Console(stderr=True)
     res = await optimize_skill(
         tasks,
         initial_skill=initial_md,
@@ -905,6 +908,7 @@ async def _cmd_sleep(args: argparse.Namespace) -> int:
         preferences=args.preferences,
         copilot_home=args.copilot_home,
         account=args.account,
+        observer=_make_observer(err, stream_text_to=None),
         **_timing_kwargs(args),
     )
     if res.best_skill == initial_md:
@@ -1020,6 +1024,7 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
         rollouts_k=args.rollouts_k,
         copilot_home=args.copilot_home,
         account=args.account,
+        observer=_make_observer(err, stream_text_to=None),
         on_cell=on_cell,
         shell=_shell_from_args(args),
         **_timing_kwargs(args),

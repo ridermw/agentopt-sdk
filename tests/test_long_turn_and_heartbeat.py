@@ -163,3 +163,74 @@ def test_heartbeat_surfaces_in_observer_stream_json_and_acp(tmp_path: Path):
     assert frame["method"] == "session/update"
     upd = frame["params"]["update"]
     assert upd == {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "title": "train (60s)"}
+
+
+async def test_bench_optimize_and_sleep_cli_pass_observer_for_live_heartbeats(monkeypatch, tmp_path: Path):
+    from hammer import bench as bench_mod
+    from hammer.bench import BASELINE, BenchCell, BenchResult
+    from hammer.skillopt import OptimizationResult, optimize_skill
+    from hammer.sleep import SessionDigest
+    from hammer.tasks import EvalTask
+
+    suite = tmp_path / "tasks.jsonl"
+    suite.write_text(json.dumps(EvalTask(id="t1", prompt="hi", reference="hi", split="dev").to_dict()) + "\n", encoding="utf-8")
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: demo\ndescription: d\n---\nrule\n", encoding="utf-8")
+    parser = cli._build_parser()
+    seen_observers: list[tuple[str, Any]] = []
+
+    async def fake_bench(tasks, models, variants, **kwargs):
+        seen_observers.append(("bench", kwargs.get("observer")))
+        cell = BenchCell(model="m1", skill=BASELINE, mean_hard=1.0, mean_soft=1.0, passed=1, total=1)
+        return BenchResult(
+            models=["m1"], skills=[], cells=[cell],
+            target_evolvability={"m1": {"mean_delta_hard": 0.0, "mean_delta_soft": 0.0}},
+            skill_efficacy={},
+        )
+
+    async def fake_opt(tasks, **kwargs):
+        seen_observers.append(("opt", kwargs.get("observer")))
+        return OptimizationResult(
+            best_skill=skill.read_text(encoding="utf-8"),
+            baseline_dev_hard=1.0, baseline_dev_soft=1.0,
+            best_dev_hard=1.0, best_dev_soft=1.0, history=[],
+        )
+
+    monkeypatch.setattr(bench_mod, "run_transfer_bench", fake_bench)
+    monkeypatch.setattr(cli, "optimize_skill", fake_opt)
+    monkeypatch.setattr(cli, "harvest_sessions", lambda **kw: [SessionDigest(session_id="s1", cwd=str(tmp_path), intent="fix")])
+
+    assert await cli._cmd_bench(
+        parser.parse_args(["bench", "--suite", str(suite), "--models", "m1", "--heartbeat", "1", "--out", str(tmp_path / "b.json")])
+    ) == 0
+    assert await cli._cmd_optimize(
+        parser.parse_args(["optimize", "--suite", str(suite), "--skill", str(skill), "--heartbeat", "1", "--out", str(tmp_path / "o")])
+    ) == 0
+    assert await cli._cmd_sleep(
+        parser.parse_args(["sleep", "--skill", str(skill), "--heartbeat", "1"])
+    ) == 0
+    assert len(seen_observers) == 3 and all(callable(obs) for _, obs in seen_observers)
+
+    # Verify optimize_skill itself forwards observer to run_eval_suite in both skill modes.
+    from hammer import skillopt as skillopt_mod
+
+    forwarded: list[Any] = []
+    real_eval = skillopt_mod.run_eval_suite
+
+    async def spy_eval(*args, **kwargs):
+        forwarded.append(kwargs.get("observer"))
+        return await real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(skillopt_mod, "run_eval_suite", spy_eval)
+    def marker_obs(kind: str, data: dict[str, Any]) -> None:
+        return None
+    for via_provider in (False, True):
+        await optimize_skill(
+            [EvalTask(id="t1", prompt="hi", reference="hi", split="train"), EvalTask(id="t2", prompt="hi", reference="hi", split="dev")],
+            initial_skill=skill.read_text(encoding="utf-8"),
+            epochs=1,
+            use_skill_provider=via_provider,
+            observer=marker_obs,
+            client_factory=lambda _: FakeClient([[{"reply": "hi"}], [{"reply": "hi"}], [{"reply": '{"edits": []}'}]]),
+        )
+    assert forwarded and all(obs is marker_obs for obs in forwarded)
