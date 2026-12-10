@@ -251,8 +251,8 @@ def _read_log_tail(log_path: Path, *, max_bytes: int = _JOB_TAIL_MAX_BYTES, max_
         raw = fh.read(max_bytes)
     text = raw.decode("utf-8", errors="replace")
     lines = text.splitlines()
-    if truncated and lines:
-        # Drop the likely partial first line when seeking mid-file.
+    if truncated and len(lines) > 1:
+        # Drop the likely partial first line when seeking mid-file, while preserving a single long line.
         lines = lines[1:]
     tail = lines[-max_lines:]
     body = "\n".join(tail) or "(empty log)"

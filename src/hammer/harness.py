@@ -141,15 +141,44 @@ class BackgroundJob:
     description: str
     command: str
     log_path: Path | None
-    proc: subprocess.Popen[str]
+    proc: subprocess.Popen[str] | None
+    _exit_code: int | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def start_reaper(self) -> None:
+        """Reap the child asynchronously so finished background jobs never linger as zombies."""
+        proc = self.proc
+        if proc is None:
+            return
+
+        def _reap() -> None:
+            rc = proc.wait()
+            with self._lock:
+                self._exit_code = rc
+                self.proc = None
+
+        threading.Thread(target=_reap, name=f"hammer-reap-{self.pid}", daemon=True).start()
+
+    def _poll(self) -> int | None:
+        with self._lock:
+            if self._exit_code is not None:
+                return self._exit_code
+            proc = self.proc
+            if proc is None:
+                return 0
+            rc = proc.poll()
+            if rc is not None:
+                self._exit_code = rc
+                self.proc = None
+            return rc
 
     @property
     def is_running(self) -> bool:
-        return self.proc.poll() is None
+        return self._poll() is None
 
     @property
     def status(self) -> str:
-        rc = self.proc.poll()
+        rc = self._poll()
         return "running" if rc is None else f"exited({rc})"
 
 
@@ -329,15 +358,18 @@ class HammerHarness:
             return list(self._background_jobs)
 
     def kill_background_job(self, pid: int) -> bool:
-        """Terminate a detached background job by PID. Returns True if found and killed."""
+        """Terminate a detached background job by PID. Returns True if found."""
         with self._procs_lock:
             job = next((j for j in self._background_jobs if j.pid == pid), None)
         if job is None:
             return False
-        if job.proc.poll() is None:
-            kill_process_tree(job.proc)
+        with job._lock:
+            proc = job.proc
+        if proc is not None and proc.poll() is None:
+            kill_process_tree(proc)
             with contextlib.suppress(subprocess.TimeoutExpired):
-                job.proc.wait(timeout=2)
+                proc.wait(timeout=2)
+            job._poll()
         return True
 
     def kill_running_processes(self) -> int:
@@ -564,15 +596,15 @@ class HammerHarness:
                     proc_handle = next((p for p in self._running_procs if p.pid == execution.pid), None)
                     self._running_procs = {p for p in self._running_procs if p.pid != execution.pid}
                     if execution.backgrounded and proc_handle is not None:
-                        self._background_jobs.append(
-                            BackgroundJob(
-                                pid=execution.pid,
-                                description=description or command[:80],
-                                command=command,
-                                log_path=execution.output_file,
-                                proc=proc_handle,
-                            )
+                        job = BackgroundJob(
+                            pid=execution.pid,
+                            description=description or command[:80],
+                            command=command,
+                            log_path=execution.output_file,
+                            proc=proc_handle,
                         )
+                        self._background_jobs.append(job)
+                        job.start_reaper()
             if epoch != self._cancel_epoch:
                 # Cancellation or a budget stop owns transcript repair for this turn.
                 return ToolResult(

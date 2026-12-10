@@ -392,7 +392,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Destination for --install (default: auto-detect existing ~/.config/opencode, ~/.copilot, ~/.claude, ~/.agents).",
     )
-    p_skill.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+    p_skill.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output.")
 
     for p in (parser, p_acp, p_logout, p_check, p_quota, p_models, p_eval, p_evalopt, p_opt, p_sleep, p_distill, p_envgen, p_bench, p_sel):
         p.add_argument("--account", metavar="SELECTOR", default=default_account() if p is parser else argparse.SUPPRESS,

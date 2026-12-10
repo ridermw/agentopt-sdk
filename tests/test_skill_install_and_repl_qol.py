@@ -61,9 +61,10 @@ def test_cli_skill_subcommand_path_and_install_json(monkeypatch, tmp_path: Path,
 
     (tmp_path / ".copilot").mkdir()
     monkeypatch.setattr(cli, "install_bundled_skill", lambda target: install_bundled_skill(target, home=tmp_path))
-    assert cli._cmd_skill(parser.parse_args(["skill", "--install", "--json"])) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["installed"] == [str(tmp_path / ".copilot" / "skills" / "hammer" / "SKILL.md")]
+    for argv in (["skill", "--install", "--json"], ["--json", "skill", "--install"]):
+        assert cli._cmd_skill(parser.parse_args(argv)) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["installed"] == [str(tmp_path / ".copilot" / "skills" / "hammer" / "SKILL.md")]
 
 
 def test_yolo_flag_and_hammer_permissions_env(monkeypatch):
@@ -179,6 +180,13 @@ def test_read_log_tail_bounds_large_logs_and_concurrent_skill_installs(tmp_path:
     tailed = repl._read_log_tail(big_log, max_bytes=4096, max_lines=30)
     assert "final-line-ok" in tailed
     assert "[truncated to last 4,096 bytes]" in tailed
+
+    # A single >max_bytes line without newlines still preserves its trailing marker.
+    one_long = tmp_path / "one_long.log"
+    one_long.write_text("a" * 8000 + "TAIL_END_MARKER", encoding="utf-8")
+    tailed_long = repl._read_log_tail(one_long, max_bytes=4096, max_lines=30)
+    assert "TAIL_END_MARKER" in tailed_long
+    assert "[truncated to last 4,096 bytes]" in tailed_long
 
     home = tmp_path / "concurrent_home"
     (home / ".copilot").mkdir(parents=True)
