@@ -400,6 +400,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         _make_observer,
         _mcp_runtime_kwargs,
         _resolve_permissions,
+        _sandbox_kwargs,
         _select_session,
         _shell_from_args,
         _timing_kwargs,
@@ -423,6 +424,7 @@ async def _cmd_repl(args: argparse.Namespace) -> int:
         **_budget_kwargs(args),
         **_timing_kwargs(args),
         **_vision_kwargs(args),
+        **_sandbox_kwargs(args),
     )
     out = Console()
     err = Console(stderr=True)

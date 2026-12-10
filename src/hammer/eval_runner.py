@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
+from hammer.auth import make_copilot_client
 from hammer.bash import run_bash_sync
-from hammer.config import RuntimeConfig, default_account, make_session_dir
+from hammer.config import RuntimeConfig, copilot_state_dir, default_account, make_session_dir
 from hammer.evaluators import (
     CopilotJudge,
     CopilotSdkTextCaller,
@@ -22,8 +24,26 @@ from hammer.harness import HammerHarness, Observer
 from hammer.media import MediaError
 from hammer.permissions import PermissionPolicy
 from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
+from hammer.sandbox import SandboxConfig, validate_sandbox
 from hammer.skills import LocalSkillProvider
 from hammer.tasks import EvalTask
+
+
+@contextlib.asynccontextmanager
+async def shared_copilot_client(
+    copilot_home: Path | None, *, enabled: bool = True
+) -> AsyncIterator[Any | None]:
+    """Start one CopilotClient for a batch of eval/bench/optimize rollouts and close it cleanly."""
+    if not enabled:
+        yield None
+        return
+    client = make_copilot_client(copilot_state_dir(copilot_home))
+    await client.start()
+    try:
+        yield client
+    finally:
+        with contextlib.suppress(Exception):
+            await client.stop()
 
 
 @dataclass
@@ -138,6 +158,7 @@ async def _run_single_rollout(
     base_workdir: Path | None,
     observer: Observer | None,
     client_factory: Callable[[Path], Any] | None,
+    shared_client: Any | None = None,
     mcp_servers: dict[str, Any] | None,
     enable_view_media: bool = False,
     mcp_mode: str = "cli",
@@ -149,6 +170,9 @@ async def _run_single_rollout(
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
     max_inline_images: int | None = None,
+    sandbox: str | None = None,
+    sandbox_no_network: bool = False,
+    sandbox_allow: tuple[str, ...] = (),
 ) -> TaskRunOutcome:
     """Run one task once (one rollout) and score the resulting trajectory."""
     if skill_provider is not None:
@@ -196,6 +220,9 @@ async def _run_single_rollout(
             **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
             **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
             **({"max_inline_images": max_inline_images} if max_inline_images is not None else {}),
+            **({"sandbox": sandbox} if sandbox is not None else {}),
+            **({"sandbox_no_network": sandbox_no_network} if sandbox_no_network else {}),
+            **({"sandbox_allow": tuple(sandbox_allow)} if sandbox_allow else {}),
         )
         async with HammerHarness(
             cfg,
@@ -205,6 +232,7 @@ async def _run_single_rollout(
             skill_provider=skill_provider,
             active_skill_markdown=active_skill_markdown,
             client_factory=client_factory,
+            client=shared_client,
         ) as harness:
             res = await harness.run(task.prompt)
             events = harness.trajectory.read_all()
@@ -357,6 +385,10 @@ async def run_eval_suite(
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
     max_inline_images: int | None = None,
+    sandbox: str | None = None,
+    sandbox_no_network: bool = False,
+    sandbox_allow: tuple[str, ...] = (),
+    shared_client: Any | None = None,
 ) -> SuiteReport:
     """Execute a suite of EvalTasks on HammerHarness and score every trajectory.
 
@@ -367,61 +399,78 @@ async def run_eval_suite(
     account = account or default_account()
     workers = max(1, int(workers))
     rollouts_k = max(1, int(rollouts_k))
+    if sandbox is not None:
+        validate_sandbox(
+            SandboxConfig(
+                mode=sandbox,
+                no_network=sandbox_no_network,
+                allow_paths=tuple(Path(p) for p in sandbox_allow),
+            )
+        )
     judge_caller: CopilotSdkTextCaller | None = None
     judge: CopilotJudge | None = None
-    if judge_spec is not None:
-        judge_caller = CopilotSdkTextCaller(
-            model=judge_model or judge_spec.model or model,
-            copilot_home=copilot_home,
-            account=account,
-            client_factory=client_factory,
-        )
-        await judge_caller.start()
-        judge = CopilotJudge(judge_spec, judge_caller)
 
-    if not isolated_workdir and workers > 1:
-        # Concurrent rollouts in one shared directory would trample each other's files.
-        workers = 1
+    async with shared_copilot_client(
+        copilot_home, enabled=shared_client is None and client_factory is None and bool(tasks)
+    ) as own_client:
+        active_client = shared_client if shared_client is not None else own_client
+        try:
+            if judge_spec is not None:
+                judge_caller = CopilotSdkTextCaller(
+                    model=judge_model or judge_spec.model or model,
+                    copilot_home=copilot_home,
+                    account=account,
+                    client_factory=client_factory,
+                )
+                await judge_caller.start()
+                judge = CopilotJudge(judge_spec, judge_caller)
 
-    semaphore = asyncio.Semaphore(workers)
+            if not isolated_workdir and workers > 1:
+                # Concurrent rollouts in one shared directory would trample each other's files.
+                workers = 1
 
-    async def _one(task: EvalTask) -> TaskRunOutcome:
-        async with semaphore:
-            return await _run_single_rollout(
-                task,
-                model=model,
-                judge=judge,
-                skill_provider=skill_provider if workers == 1 else _clone_provider(skill_provider),
-                active_skill_markdown=active_skill_markdown,
-                copilot_home=copilot_home,
-                account=account,
-                isolated_workdir=isolated_workdir,
-                base_workdir=base_workdir,
-                observer=observer,
-                client_factory=client_factory,
-                mcp_servers=mcp_servers,
-                enable_view_media=enable_view_media,
-                shell=shell,
-                mcp_mode=mcp_mode,
-                mcp_config_path=mcp_config_path,
-                max_turns=max_turns,
-                max_tokens=max_tokens,
-                turn_timeout_s=turn_timeout_s,
-                heartbeat_interval_s=heartbeat_interval_s,
-                max_inline_images=max_inline_images,
-            )
+            semaphore = asyncio.Semaphore(workers)
 
-    try:
-        if workers == 1:
-            per_task = []
-            for task in tasks:
-                per_task.append([await _one(task) for _ in range(rollouts_k)])
-        else:
-            flat = await asyncio.gather(*(_one(task) for task in tasks for _ in range(rollouts_k)))
-            per_task = [list(flat[i * rollouts_k : (i + 1) * rollouts_k]) for i in range(len(tasks))]
-    finally:
-        if judge_caller is not None:
-            await judge_caller.close()
+            async def _one(task: EvalTask) -> TaskRunOutcome:
+                async with semaphore:
+                    return await _run_single_rollout(
+                        task,
+                        model=model,
+                        judge=judge,
+                        skill_provider=skill_provider if workers == 1 else _clone_provider(skill_provider),
+                        active_skill_markdown=active_skill_markdown,
+                        copilot_home=copilot_home,
+                        account=account,
+                        isolated_workdir=isolated_workdir,
+                        base_workdir=base_workdir,
+                        observer=observer,
+                        client_factory=client_factory,
+                        shared_client=active_client,
+                        mcp_servers=mcp_servers,
+                        enable_view_media=enable_view_media,
+                        shell=shell,
+                        mcp_mode=mcp_mode,
+                        mcp_config_path=mcp_config_path,
+                        max_turns=max_turns,
+                        max_tokens=max_tokens,
+                        turn_timeout_s=turn_timeout_s,
+                        heartbeat_interval_s=heartbeat_interval_s,
+                        max_inline_images=max_inline_images,
+                        sandbox=sandbox,
+                        sandbox_no_network=sandbox_no_network,
+                        sandbox_allow=sandbox_allow,
+                    )
+
+            if workers == 1:
+                per_task = []
+                for task in tasks:
+                    per_task.append([await _one(task) for _ in range(rollouts_k)])
+            else:
+                flat = await asyncio.gather(*(_one(task) for task in tasks for _ in range(rollouts_k)))
+                per_task = [list(flat[i * rollouts_k : (i + 1) * rollouts_k]) for i in range(len(tasks))]
+        finally:
+            if judge_caller is not None:
+                await judge_caller.close()
 
     outcomes = [aggregate_rollouts(group) for group in per_task]
     total = len(outcomes)

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from hammer.eval_runner import SuiteReport, run_eval_suite
+from hammer.eval_runner import SuiteReport, run_eval_suite, shared_copilot_client
 from hammer.evaluators import EvaluatorSpec
 from hammer.provenance import append_cost_row, collect_run_metadata, config_digest, write_run_meta
 from hammer.skills import LocalSkillProvider, parse_frontmatter
@@ -266,6 +266,9 @@ async def run_transfer_bench(
     shell: str | None = None,
     turn_timeout_s: float | None = None,
     heartbeat_interval_s: float | None = None,
+    sandbox: str | None = None,
+    sandbox_no_network: bool = False,
+    sandbox_allow: tuple[str, ...] = (),
 ) -> BenchResult:
     """Evaluate baseline plus every skill variant on every model and build the transfer matrix."""
     if not models:
@@ -275,29 +278,38 @@ async def run_transfer_bench(
     run = eval_fn or run_eval_suite
     all_variants = [SkillVariant(name=BASELINE), *variants]
     reports: dict[tuple[str, str], SuiteReport] = {}
-    for model in models:
-        for variant in all_variants:
-            rep = await run(
-                tasks,
-                model=model,
-                judge_spec=judge_spec,
-                judge_model=judge_model,
-                skill_provider=variant.provider(),
-                active_skill_markdown=variant.markdown,
-                copilot_home=copilot_home,
-                account=account,
-                observer=observer,
-                client_factory=client_factory,
-                workers=workers,
-                rollouts_k=rollouts_k,
-                mcp_servers=mcp_servers,
-                **({"shell": shell} if shell else {}),
-                **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
-                **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
-            )
-            reports[(model, variant.name)] = rep
-            if on_cell is not None:
-                on_cell(model, variant.name, rep)
+    extra_kw: dict[str, Any] = {
+        **({"shell": shell} if shell else {}),
+        **({"turn_timeout_s": turn_timeout_s} if turn_timeout_s is not None else {}),
+        **({"heartbeat_interval_s": heartbeat_interval_s} if heartbeat_interval_s is not None else {}),
+        **({"sandbox": sandbox} if sandbox is not None else {}),
+        **({"sandbox_no_network": sandbox_no_network} if sandbox_no_network else {}),
+        **({"sandbox_allow": tuple(sandbox_allow)} if sandbox_allow else {}),
+    }
+    async with shared_copilot_client(copilot_home, enabled=client_factory is None and eval_fn is None) as shared:
+        if shared is not None:
+            extra_kw["shared_client"] = shared
+        for model in models:
+            for variant in all_variants:
+                rep = await run(
+                    tasks,
+                    model=model,
+                    judge_spec=judge_spec,
+                    judge_model=judge_model,
+                    skill_provider=variant.provider(),
+                    active_skill_markdown=variant.markdown,
+                    copilot_home=copilot_home,
+                    account=account,
+                    observer=observer,
+                    client_factory=client_factory,
+                    workers=workers,
+                    rollouts_k=rollouts_k,
+                    mcp_servers=mcp_servers,
+                    **extra_kw,
+                )
+                reports[(model, variant.name)] = rep
+                if on_cell is not None:
+                    on_cell(model, variant.name, rep)
     return compute_transfer_matrix(reports, models, [v.name for v in variants], include_reports=True)
 
 
