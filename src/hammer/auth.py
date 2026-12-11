@@ -134,14 +134,20 @@ async def temporary_session(client: Any) -> AsyncIterator[Any]:
             await client.delete_session(session.session_id)
 
 
+def _session_account_api(session: Any) -> Any:
+    """Return the session-scoped account RPC group across SDK 2.0.6 (.accounts) and 2.0.12+ (.account)."""
+    api = getattr(session.rpc, "account", None)
+    return api if api is not None else session.rpc.accounts
+
+
 async def _active_account(session: Any) -> Any:
-    result = await session.rpc.accounts.get_active()
+    result = await _session_account_api(session).get_active()
     # Older SDKs wrap the account in AccountsGetActiveResult.
     return getattr(result, "account", result)
 
 
 async def session_accounts(client: Any, session: Any) -> list[AccountSummary]:
-    accounts = session.rpc.accounts
+    accounts = _session_account_api(session)
     if hasattr(accounts, "list"):
         return [AccountSummary.from_sdk(row, active=row.active) for row in await accounts.list()]
     # Newer SDKs list shared identities on the client, without session state.
@@ -156,9 +162,9 @@ async def switch_session_account(client: Any, session: Any, selector: str) -> Ac
 
     rows = await session_accounts(client, session)
     account_id = resolve_account_id(selector, rows)
-    accounts_api = session.rpc.accounts
+    accounts_api = _session_account_api(session)
     if hasattr(accounts_api, "set_active"):
-        req_cls = getattr(sdk_rpc, "AccountsSetActiveRequest", None)
+        req_cls = getattr(sdk_rpc, "AccountSetActiveRequest", None) or getattr(sdk_rpc, "AccountsSetActiveRequest", None)
         req = req_cls(account_id=account_id) if req_cls is not None else {"accountId": account_id}
         await accounts_api.set_active(req)
     else:
@@ -267,7 +273,7 @@ async def logout_copilot(
             async with temporary_session(client) as session:
                 account_id = resolve_account_id(account, await session_accounts(client, session))
                 if hasattr(sdk_rpc, "AccountsLogoutRequest"):
-                    await session.rpc.accounts.logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
+                    await _session_account_api(session).logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
                 else:
                     await client.rpc.account.logout(sdk_rpc.AccountLogoutRequest(account_id=account_id))
                 info = await session.rpc.git_hub_auth.get_status()
