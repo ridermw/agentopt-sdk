@@ -15,16 +15,19 @@ from hammer.harness import HammerHarness
 from test_harness import FakeClient
 
 
-_ACCOUNTS_API = SessionRpc(SimpleNamespace(), "s").accounts
+_SAMPLE_RPC = SessionRpc(SimpleNamespace(), "s")
+_HAS_SINGULAR_ACCOUNT = hasattr(_SAMPLE_RPC, "account")
+_ACCOUNTS_API = getattr(_SAMPLE_RPC, "account", None) or _SAMPLE_RPC.accounts
+_SESSION_PREFIX = "session.account" if _HAS_SINGULAR_ACCOUNT else "session.accounts"
 _SESSION_LIST = hasattr(_ACCOUNTS_API, "list")
-_SWITCH_METHOD = "session.accounts.setActive" if hasattr(_ACCOUNTS_API, "set_active") else "session.accounts.switchActive"
-_LIST_CALLS = ([call("session.accounts.list", {"sessionId": "s"})] if _SESSION_LIST else
-               [call("account.list", {}), call("session.accounts.getActive", {"sessionId": "s"})])
+_SWITCH_METHOD = f"{_SESSION_PREFIX}.setActive" if hasattr(_ACCOUNTS_API, "set_active") else f"{_SESSION_PREFIX}.switchActive"
+_LIST_CALLS = ([call(f"{_SESSION_PREFIX}.list", {"sessionId": "s"})] if _SESSION_LIST else
+               [call("account.list", {}), call(f"{_SESSION_PREFIX}.getActive", {"sessionId": "s"})])
 
 
 def targeted_logout_call(account_id):
     if _SESSION_LIST:
-        return call("session.accounts.logout", {"sessionId": "s", "accountId": account_id})
+        return call(f"{_SESSION_PREFIX}.logout", {"sessionId": "s", "accountId": account_id})
     return call("account.logout", {"accountId": account_id})
 
 
@@ -44,13 +47,17 @@ def sdk(monkeypatch, tmp_path):
     transport = SimpleNamespace(request=AsyncMock())
     responses = {
         "session.accounts.list": ROWS,
+        "session.account.list": ROWS,
         "account.list": [{k: v for k, v in row.items() if k not in {"active", "switchable"}} for row in ROWS],
         "account.logoutCurrent": True,
         "account.logout": {"hasMoreUsers": True},
         "session.accounts.getActive": {"account": ROWS[0]} if _SESSION_LIST else ROWS[0],
+        "session.account.getActive": ROWS[0],
         "session.accounts.switchActive": None,
         "session.accounts.setActive": None,
+        "session.account.setActive": None,
         "session.accounts.logout": True,
+        "session.account.logout": True,
         "session.gitHubAuth.getStatus": {"isAuthenticated": True, "login": "example"},
         "session.model.list": {"list": [{"id": "example-model", "name": "Example Model"}]},
     }
@@ -59,7 +66,9 @@ def sdk(monkeypatch, tmp_path):
             rows = [dict(row, active=row["accountId"] == params["accountId"]) for row in ROWS]
             active = next(row for row in rows if row["active"])
             responses["session.accounts.list"] = rows
+            responses["session.account.list"] = rows
             responses["session.accounts.getActive"] = {"account": active} if _SESSION_LIST else active
+            responses["session.account.getActive"] = active
         return responses[method]
 
     transport.request.side_effect = respond
@@ -193,7 +202,9 @@ async def test_repl_picker_switches_and_reimports(sdk, tmp_path, capsys):
     class AccountClient(FakeClient):
         async def create_session(self, **params):
             session = await super().create_session(**params)
-            session.rpc.accounts = sdk.session.rpc.accounts
+            acc_api = getattr(sdk.session.rpc, "account", None) or sdk.session.rpc.accounts
+            session.rpc.account = acc_api
+            session.rpc.accounts = acc_api
             return session
 
     client = AccountClient([[{"reply": "first"}], [{"reply": "second"}]])

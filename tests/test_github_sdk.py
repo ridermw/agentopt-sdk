@@ -121,22 +121,37 @@ def test_normalize_github_host(monkeypatch):
 def test_login_host_and_verification_uri(url, valid, sdk_client, tmp_path, capsys, monkeypatch):
     request, _ = sdk_client
     host = "https://example.ghe.com"
-    request.side_effect = [
-        {"flowId": "flow", "step": {"kind": "device-code", "userCode": "ABCD", "verificationUri": url}},
-        {"kind": "completed", "result": {"status": "completed"}} if valid else None,
-    ]
+    has_public_auth = hasattr(ServerRpc(SimpleNamespace()).account, "authenticate")
+    if has_public_auth:
+        request.side_effect = [
+            {"flowId": "flow"},
+            {"kind": "device-code", "userCode": "ABCD", "verificationUri": url},
+            {"kind": "completed", "account": {"accountId": "id-1", "host": host, "login": "example", "kind": "gitHubEnterpriseCloud", "supportsInference": True}} if valid else None,
+        ]
+    else:
+        request.side_effect = [
+            {"flowId": "flow", "step": {"kind": "device-code", "userCode": "ABCD", "verificationUri": url}},
+            {"kind": "completed", "result": {"status": "completed"}} if valid else None,
+        ]
     browser = Mock()
     monkeypatch.setattr(auth.webbrowser, "open", browser)
     with pytest.raises(SystemExit) as exc:
         cli.main(["login", "--allow-plaintext", "--host", "example.ghe.com/", "--copilot-home", str(tmp_path)])
-    assert request.await_args_list[0] == call("account.deviceCodeLogin.begin", {"host": host})
+    if has_public_auth:
+        assert request.await_args_list[0] == call(
+            "account.authenticate.begin",
+            {"kind": "gitHubEnterpriseCloud", "method": "device-code", "host": host},
+        )
+    else:
+        assert request.await_args_list[0] == call("account.deviceCodeLogin.begin", {"host": host})
     output = capsys.readouterr()
     if valid:
         assert exc.value.code == 0 and url in output.out and "ABCD" in output.out
         browser.assert_called_once_with(url)
     else:
         assert exc.value.code == 1 and "Unexpected verification URL" in output.err and not output.out
-        request.assert_awaited_with("account.deviceCodeLogin.cancel", {"flowId": "flow"})
+        expected_cancel = "account.authenticate.cancel" if has_public_auth else "account.deviceCodeLogin.cancel"
+        request.assert_awaited_with(expected_cancel, {"flowId": "flow"})
         browser.assert_not_called()
 
 

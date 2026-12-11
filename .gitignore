@@ -11,3 +11,5 @@ build/
 .env.*
 .hammer/
 .DS_Store
+
+.impeccable/

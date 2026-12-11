@@ -134,14 +134,20 @@ async def temporary_session(client: Any) -> AsyncIterator[Any]:
             await client.delete_session(session.session_id)
 
 
+def _session_account_api(session: Any) -> Any:
+    """Return the session-scoped account RPC group across SDK 2.0.6 (.accounts) and 2.0.12+ (.account)."""
+    api = getattr(session.rpc, "account", None)
+    return api if api is not None else session.rpc.accounts
+
+
 async def _active_account(session: Any) -> Any:
-    result = await session.rpc.accounts.get_active()
+    result = await _session_account_api(session).get_active()
     # Older SDKs wrap the account in AccountsGetActiveResult.
     return getattr(result, "account", result)
 
 
 async def session_accounts(client: Any, session: Any) -> list[AccountSummary]:
-    accounts = session.rpc.accounts
+    accounts = _session_account_api(session)
     if hasattr(accounts, "list"):
         return [AccountSummary.from_sdk(row, active=row.active) for row in await accounts.list()]
     # Newer SDKs list shared identities on the client, without session state.
@@ -156,9 +162,9 @@ async def switch_session_account(client: Any, session: Any, selector: str) -> Ac
 
     rows = await session_accounts(client, session)
     account_id = resolve_account_id(selector, rows)
-    accounts_api = session.rpc.accounts
+    accounts_api = _session_account_api(session)
     if hasattr(accounts_api, "set_active"):
-        req_cls = getattr(sdk_rpc, "AccountsSetActiveRequest", None)
+        req_cls = getattr(sdk_rpc, "AccountSetActiveRequest", None) or getattr(sdk_rpc, "AccountsSetActiveRequest", None)
         req = req_cls(account_id=account_id) if req_cls is not None else {"accountId": account_id}
         await accounts_api.set_active(req)
     else:
@@ -267,7 +273,7 @@ async def logout_copilot(
             async with temporary_session(client) as session:
                 account_id = resolve_account_id(account, await session_accounts(client, session))
                 if hasattr(sdk_rpc, "AccountsLogoutRequest"):
-                    await session.rpc.accounts.logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
+                    await _session_account_api(session).logout(sdk_rpc.AccountsLogoutRequest(account_id=account_id))
                 else:
                     await client.rpc.account.logout(sdk_rpc.AccountLogoutRequest(account_id=account_id))
                 info = await session.rpc.git_hub_auth.get_status()
@@ -291,9 +297,87 @@ async def login_copilot(
     base = state_dir or copilot_state_dir()
     client = make_copilot_client(base)
     async with client:
-        api = _InternalServerRpc(await client._started_client()).account.device_code_login
+        public_auth = getattr(getattr(client, "rpc", None), "account", None)
+        auth_api = getattr(public_auth, "authenticate", None)
         flow = None
         answered = False
+        if auth_api is not None:
+            try:
+                is_default = normalized_host == "https://github.com"
+                req_kind = (
+                    sdk.AccountAuthenticateBeginRequestKind.GIT_HUB
+                    if is_default
+                    else sdk.AccountAuthenticateBeginRequestKind.GIT_HUB_ENTERPRISE_CLOUD
+                )
+                flow = await auth_api.begin(
+                    sdk.AccountAuthenticateBeginRequest(
+                        kind=req_kind,
+                        method=sdk.AuthenticateMethod.DEVICE_CODE,
+                        host=None if is_default else normalized_host,
+                    )
+                )
+                step = await auth_api.advance(sdk.AccountAuthenticateAdvanceRequest(flow_id=flow.flow_id))
+                while True:
+                    data = step.to_dict()
+                    kind = data.get("kind")
+                    if kind == "completed":
+                        flow = None
+                        acct = data.get("account") or {}
+                        login = str(acct.get("login") or "")
+                        if not login:
+                            info = await client.get_auth_status()
+                            return AuthStatus(authenticated=bool(info.is_authenticated), login=str(info.login or ""))
+                        return AuthStatus(
+                            authenticated=True,
+                            login=login,
+                            host=acct.get("host") or normalized_host,
+                            account_id=acct.get("accountId"),
+                        )
+
+                    decision = None
+                    if kind == "plaintext-consent-required":
+                        if not allow_plaintext or answered:
+                            raise RuntimeError(
+                                f"GitHub authorized the sign-in, but it was not saved under {base}. "
+                                "Re-run `hammer login` and agree to keep the sign-in in that file."
+                            )
+                        decision = answered = True
+                    elif kind == "device-code":
+                        url = str(data.get("verificationUri") or "")
+                        code = str(data.get("userCode") or "")
+                        if not _is_verification_url(url, normalized_host):
+                            raise RuntimeError("Unexpected verification URL from Copilot runtime.")
+                        if on_device_code is not None:
+                            on_device_code(url, code)
+                        if open_browser:
+                            with contextlib.suppress(Exception):
+                                webbrowser.open(url)
+                    elif kind == "failed":
+                        reason = data.get("reason")
+                        if reason == "storage-declined":
+                            raise RuntimeError("GitHub sign-in was declined; nothing was saved.")
+                        msg = data.get("message") or reason or "unknown"
+                        raise RuntimeError(f"Copilot sign-in failed ({msg}).")
+                    else:
+                        raise RuntimeError(f"Copilot sign-in stopped unexpectedly (kind={kind}).")
+
+                    try:
+                        step = await auth_api.advance(
+                            sdk.AccountAuthenticateAdvanceRequest(
+                                flow_id=flow.flow_id,
+                                allow_plaintext=decision,
+                            )
+                        )
+                    except Exception as exc:
+                        if decision is None and "expired" in str(exc).lower():
+                            raise RuntimeError("The GitHub device code expired before it was authorized.") from None
+                        raise
+            finally:
+                if flow is not None:
+                    with contextlib.suppress(Exception):
+                        await auth_api.cancel(sdk.AccountAuthenticateFlow(flow_id=flow.flow_id))
+
+        api = _InternalServerRpc(await client._started_client()).account.device_code_login
         try:
             flow = await api._begin(sdk.AccountDeviceCodeLoginBeginRequest(host=normalized_host))
             step = flow.step
