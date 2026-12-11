@@ -297,9 +297,87 @@ async def login_copilot(
     base = state_dir or copilot_state_dir()
     client = make_copilot_client(base)
     async with client:
-        api = _InternalServerRpc(await client._started_client()).account.device_code_login
+        public_auth = getattr(getattr(client, "rpc", None), "account", None)
+        auth_api = getattr(public_auth, "authenticate", None)
         flow = None
         answered = False
+        if auth_api is not None:
+            try:
+                is_default = normalized_host == DEFAULT_GITHUB_HOST
+                req_kind = (
+                    sdk.AccountAuthenticateBeginRequestKind.GIT_HUB
+                    if is_default
+                    else sdk.AccountAuthenticateBeginRequestKind.GIT_HUB_ENTERPRISE_CLOUD
+                )
+                flow = await auth_api.begin(
+                    sdk.AccountAuthenticateBeginRequest(
+                        kind=req_kind,
+                        method=sdk.AuthenticateMethod.DEVICE_CODE,
+                        host=None if is_default else normalized_host,
+                    )
+                )
+                step = await auth_api.advance(sdk.AccountAuthenticateAdvanceRequest(flow_id=flow.flow_id))
+                while True:
+                    data = step.to_dict()
+                    kind = data.get("kind")
+                    if kind == "completed":
+                        flow = None
+                        acct = data.get("account") or {}
+                        login = str(acct.get("login") or "")
+                        if not login:
+                            info = await client.get_auth_status()
+                            return AuthStatus(authenticated=bool(info.is_authenticated), login=str(info.login or ""))
+                        return AuthStatus(
+                            authenticated=True,
+                            login=login,
+                            host=acct.get("host") or normalized_host,
+                            account_id=acct.get("accountId"),
+                        )
+
+                    decision = None
+                    if kind == "plaintext-consent-required":
+                        if not allow_plaintext or answered:
+                            raise RuntimeError(
+                                f"GitHub authorized the sign-in, but it was not saved under {base}. "
+                                "Re-run `hammer login` and agree to keep the sign-in in that file."
+                            )
+                        decision = answered = True
+                    elif kind == "device-code":
+                        url = str(data.get("verificationUri") or "")
+                        code = str(data.get("userCode") or "")
+                        if not _is_verification_url(url, normalized_host):
+                            raise RuntimeError("Unexpected verification URL from Copilot runtime.")
+                        if on_device_code is not None:
+                            on_device_code(url, code)
+                        if open_browser:
+                            with contextlib.suppress(Exception):
+                                webbrowser.open(url)
+                    elif kind == "failed":
+                        reason = data.get("reason")
+                        if reason == "storage-declined":
+                            raise RuntimeError("GitHub sign-in was declined; nothing was saved.")
+                        msg = data.get("message") or reason or "unknown"
+                        raise RuntimeError(f"Copilot sign-in failed ({msg}).")
+                    else:
+                        raise RuntimeError(f"Copilot sign-in stopped unexpectedly (kind={kind}).")
+
+                    try:
+                        step = await auth_api.advance(
+                            sdk.AccountAuthenticateAdvanceRequest(
+                                flow_id=flow.flow_id,
+                                allow_plaintext=decision,
+                            )
+                        )
+                    except Exception as exc:
+                        if decision is None and "expired" in str(exc).lower():
+                            raise RuntimeError("The GitHub device code expired before it was authorized.") from None
+                        raise
+            finally:
+                if flow is not None:
+                    with contextlib.suppress(Exception):
+                        await auth_api.cancel(sdk.AccountAuthenticateFlow(flow_id=flow.flow_id))
+
+        api = _InternalServerRpc(await client._started_client()).account.device_code_login
         try:
             flow = await api._begin(sdk.AccountDeviceCodeLoginBeginRequest(host=normalized_host))
             step = flow.step

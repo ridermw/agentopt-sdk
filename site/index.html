@@ -420,13 +420,13 @@
       <div class="notebook-plate task-sample">
         <div class="plate-head">
           <h3>Sample <code>tasks.jsonl</code> Entry (Cross-Platform + Visual Judge)</h3>
-          <button type="button" class="copy-btn" data-copy-target="sample-task-json">Copy JSON</button>
+          <button type="button" class="copy-btn" data-copy-target="sample-task-json" data-copy-jsonl="true">Copy JSONL</button>
         </div>
         <pre><code id="sample-task-json">{
   "id": "render-dashboard-card",
   "split": "dev",
   "prompt": "Fix the overflow bug in card.html and render preview.png at 390px width.",
-  "setup_cmd": "cp fixtures/card.html .",
+  "setup_cmd": "printf '<div style=\"width:600px\">Card</div>' > card.html",
   "verifier": {
     "type": "shell",
     "command": "test -s preview.png",

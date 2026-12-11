@@ -99,13 +99,12 @@
   --max-turns 15 \\
   --max-tokens 150000 \\
   --stream-json`,
-      outLabel: "stream-json output (excerpt)",
-      output: `{"type":"tool_start","tool":"bash","desc":"Run parser unit tests"}
+      outLabel: "stream-json output (NDJSON, one event per line)",
+      output: `{"type":"tool_start","tool":"bash","description":"Run parser tests"}
 {"type":"tool_done","tool":"bash","exit_code":1,"elapsed_s":0.64}
-{"type":"tool_start","tool":"bash","desc":"Patch bug, rerun pytest"}
+{"type":"tool_start","tool":"bash","description":"Patch bug, rerun pytest"}
 {"type":"tool_done","tool":"bash","exit_code":0,"elapsed_s":0.58}
-{"type":"result","ok":true,"reply":"Fixed slice bug; 14/14 pass.",
- "meter":{"turns":3,"in":2754,"out":221,"elapsed_s":9.8}}`
+{"type":"result","ok":true,"reply":"14/14 pass.","meter":{"turns":3,"input_tokens":2754,"output_tokens":221,"elapsed_s":9.8}}`
     },
     sandbox: {
       title: "Zero-Docker Tier 1 OS Sandbox",
@@ -494,7 +493,14 @@ premium_interactions   94.2%         58 / 1000            2027-01-01`
     if (!btn) return;
     const el = document.getElementById(btn.dataset.copyTarget);
     if (!el) return;
-    const text = el.textContent || "";
+    let text = el.textContent || "";
+    if (btn.dataset.copyJsonl === "true") {
+      try {
+        text = JSON.stringify(JSON.parse(text));
+      } catch {
+        // Fall back to raw text if invalid JSON.
+      }
+    }
     const orig = btn.textContent;
     try {
       await navigator.clipboard.writeText(text);
