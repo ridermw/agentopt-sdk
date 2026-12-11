@@ -426,11 +426,11 @@
   "id": "render-dashboard-card",
   "split": "dev",
   "prompt": "Fix the overflow bug in card.html and render preview.png at 390px width.",
-  "setup_cmd": "printf '<div style=\"width:600px\">Card</div>' > card.html",
+  "setup_cmd": "python -c \"open('card.html','w').write('&lt;div style=width:600px&gt;Card&lt;/div&gt;')\"",
   "verifier": {
     "type": "shell",
     "command": "test -s preview.png",
-    "command_powershell": "if (-not (Test-Path preview.png)) { exit 1 }"
+    "command_powershell": "if (-not (Test-Path preview.png -PathType Leaf) -or (Get-Item preview.png).Length -le 0) { exit 1 }"
   },
   "metadata": {
     "judge_images": ["preview.png"]
