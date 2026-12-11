@@ -303,7 +303,7 @@ async def login_copilot(
         answered = False
         if auth_api is not None:
             try:
-                is_default = normalized_host == DEFAULT_GITHUB_HOST
+                is_default = normalized_host == "https://github.com"
                 req_kind = (
                     sdk.AccountAuthenticateBeginRequestKind.GIT_HUB
                     if is_default
