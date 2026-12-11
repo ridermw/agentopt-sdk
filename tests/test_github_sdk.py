@@ -1,6 +1,8 @@
 """Offline tests for native Copilot telemetry and device-code authentication."""
 
 import json
+import sys
+from io import BytesIO, TextIOWrapper
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
@@ -174,7 +176,8 @@ def test_auth_source_priority(monkeypatch, tmp_path):
         assert auth.detect_auth_source(tmp_path) == expected
 
 
-def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(("encoding", "success_label"), [("utf-8", "\u2713"), ("cp1252", "OK")])
+def test_check_displays_auth_source(monkeypatch, tmp_path, encoding, success_label):
     monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "dummy-value")
     monkeypatch.setattr(cli, "get_auth_status", AsyncMock(return_value=auth.AuthStatus(True, "example", "https://github.com", "id-1")))
     monkeypatch.setattr(cli, "list_models", AsyncMock(return_value=[]))
@@ -185,8 +188,12 @@ def test_check_displays_auth_source(monkeypatch, tmp_path, capsys):
         reply="hammer-check-ok", session_dir=tmp_path, errors=[], meter={"tool_calls": 1, "input_tokens": 1},
     ))
     monkeypatch.setattr(cli, "HammerHarness", Mock(return_value=harness))
-    run_cli(["check", "--copilot-home", str(tmp_path)])
-    output = capsys.readouterr().out
+    with TextIOWrapper(BytesIO(), encoding=encoding) as stdout:
+        monkeypatch.setattr(sys, "stdout", stdout)
+        run_cli(["check", "--copilot-home", str(tmp_path)])
+        stdout.flush()
+        output = stdout.buffer.getvalue().decode(encoding)
     assert "auth: signed in as example (via COPILOT_GITHUB_TOKEN)" in output
+    assert f"{success_label} meter:" in output
     assert "host: https://github.com  accountId: id-1" in output.splitlines()
     assert "dummy-value" not in output

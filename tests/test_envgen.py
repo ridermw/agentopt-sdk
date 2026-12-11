@@ -154,7 +154,7 @@ async def test_run_envgen_end_to_end_with_fake_caller(tmp_path: Path) -> None:
         {
             "tasks": [
                 _good_task("make-out"),
-                {**_good_task("vacuous"), "verifier": {"type": "shell", "command": "test -f seed.txt"}},
+                {**_good_task("vacuous"), "verifier": {"type": "shell", "command": sh.file_has_line("seed.txt", "seed")}},
                 {"id": "reply-check", "split": "dev", "prompt": "Say the magic word.",
                  "verifier": {"type": "contains", "required": ["xyzzy"]}},
             ]

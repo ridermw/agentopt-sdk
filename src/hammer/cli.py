@@ -711,19 +711,24 @@ async def _cmd_quota(args: argparse.Namespace) -> int:
 async def _cmd_check(args: argparse.Namespace) -> int:
     state_dir = copilot_state_dir(args.copilot_home)
     console = Console()
+    passed, failed = "\u2713", "\u2717"
+    try:
+        (passed + failed).encode(console.encoding)
+    except UnicodeEncodeError:
+        passed, failed = "OK", "FAIL"
     console.print(f"hammer {__version__} check (state: {state_dir})")
 
     status = await get_auth_status(state_dir, account=args.account)
     if status.host or status.account_id:
         console.print(f"host: {status.host or '-'}  accountId: {status.account_id or '-'}", markup=False)
     if not status.authenticated:
-        console.print("[red]✗ auth:[/red] not signed in. Run `hammer login` (or set HAMMER_COPILOT_HOME).")
+        console.print(f"[red]{failed} auth:[/red] not signed in. Run `hammer login` (or set HAMMER_COPILOT_HOME).")
         return 1
-    console.print(f"[green]✓ auth:[/green] signed in as {escape(status.login)} (via {escape(detect_auth_source(state_dir))})")
+    console.print(f"[green]{passed} auth:[/green] signed in as {escape(status.login)} (via {escape(detect_auth_source(state_dir))})")
 
     models = await list_models(state_dir, account=args.account)
     sample = ", ".join(m.id for m in models[:6])
-    console.print(f"[green]✓ models:[/green] {len(models)} listed ({sample})")
+    console.print(f"[green]{passed} models:[/green] {len(models)} listed ({sample})")
 
     cfg = RuntimeConfig(
         account=args.account,
@@ -742,10 +747,10 @@ async def _cmd_check(args: argparse.Namespace) -> int:
     ok_tool = res.meter.get("tool_calls", 0) >= 1
     ok_reply = "hammer-check-ok" in res.reply
     ok_tokens = res.meter.get("input_tokens", 0) > 0
-    console.print(f"[{'green' if ok_tool else 'red'}]{'✓' if ok_tool else '✗'} {harness.shell_spec.tool_name} tool:[/] calls={res.meter.get('tool_calls', 0)}")
-    console.print(f"[{'green' if ok_reply else 'red'}]{'✓' if ok_reply else '✗'} reply:[/] {res.reply.strip()!r}")
+    console.print(f"[{'green' if ok_tool else 'red'}]{passed if ok_tool else failed} {harness.shell_spec.tool_name} tool:[/] calls={res.meter.get('tool_calls', 0)}")
+    console.print(f"[{'green' if ok_reply else 'red'}]{passed if ok_reply else failed} reply:[/] {res.reply.strip()!r}")
     console.print(
-        f"[{'green' if ok_tokens else 'red'}]{'✓' if ok_tokens else '✗'} meter:[/] "
+        f"[{'green' if ok_tokens else 'red'}]{passed if ok_tokens else failed} meter:[/] "
         f"turns={res.meter.get('turns')} in={res.meter.get('input_tokens')} out={res.meter.get('output_tokens')} "
         f"model={res.meter.get('last_model')}"
     )
