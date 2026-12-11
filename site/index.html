@@ -36,7 +36,7 @@
       <a class="brand" href="#top" aria-label="hammer home">
         <img src="assets/hammer-logo-light.svg" alt="" width="36" height="36">
         <span class="brand-name">hammer</span>
-        <span class="brand-ver">v0.5.3</span>
+        <span class="brand-ver">v0.6.0</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
         <a href="#story">Story</a>
@@ -443,7 +443,7 @@
       <div class="reading-clearing">
         <h2>Zero-Docker OS sandboxing, fail-closed</h2>
         <p>
-          By default <code>--sandbox</code> is <code>off</code> so local tools like <code>gh</code>, <code>git push</code>, and <code>uv</code> run unobstructed. When you want hard confinement for untrusted repos, <code>--yolo</code> runs, or automated <code>eval</code> suites, pass <code>--sandbox os</code> (or set <code>HAMMER_SANDBOX=os</code>). No Docker Desktop required.
+          By default <code>--sandbox</code> is <code>off</code> so local tools like <code>gh</code>, <code>git push</code>, and <code>uv</code> run unobstructed. When you want hard confinement for untrusted repos, <code>--yolo</code> runs, or automated <code>eval</code> suites, pass <code>--sandbox os</code> (or set <code>HAMMER_SANDBOX=os</code>). No Docker Desktop required. Windows uses Microsoft Execution Containers and requires Windows 11 ProcessContainer support plus PowerShell 7. Run <code>hammer sandbox install</code> once to install its signed executor.
         </p>
       </div>
 
@@ -464,6 +464,7 @@
             <span class="boundary-label">OS Kernel Boundary</span>
             <span class="boundary-tech">macOS <code>sandbox-exec</code> (Seatbelt)</span>
             <span class="boundary-tech">Linux <code>bwrap --unshare-pid</code></span>
+            <span class="boundary-tech">Windows <code>wxc-exec</code> (MXC ProcessContainer; PowerShell 7)</span>
             <span class="boundary-tech">Fail-closed if unavailable</span>
           </div>
 

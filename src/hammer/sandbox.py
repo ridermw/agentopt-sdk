@@ -7,16 +7,25 @@ is available on the host: hammer never silently falls back to running unsandboxe
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import json
 import os
 import shutil
 import sys
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 
 SANDBOX_CHOICES = ("off", "os")
+
+MXC_PACKAGE_VERSION = "1.1.0"
+MXC_PACKAGE_INTEGRITY = (
+    "sha512-tSOPZ14ddCiXHc4hVNQp5Yi22HSQEfXh58Z4O/tLzERi+23rfRmMrJoxVK5jZYhlll68u4eF/UlQSaXWyUMj4w=="
+)
 
 # Sensitive credential and token locations relative to $HOME that sandboxed child
 # shells should neither read nor write unless explicitly inside workdir or allow_paths.
@@ -156,21 +165,75 @@ def detect_sandbox_backend(platform: str | None = None) -> tuple[str, str] | Non
     if plat.startswith("linux"):
         exe = shutil.which("bwrap")
         return ("bwrap", exe) if exe else None
+    if plat == "win32":
+        from hammer.mxc import MxcError, resolve_mxc_executor
+
+        try:
+            exe, _ = resolve_mxc_executor()
+        except MxcError as exc:
+            raise SandboxError(str(exc)) from exc
+        return ("mxc", str(exe)) if exe else None
     return None
 
 
-def validate_sandbox(config: SandboxConfig | None, *, platform: str | None = None) -> tuple[str, str] | None:
+def validate_sandbox(
+    config: SandboxConfig | None,
+    *,
+    platform: str | None = None,
+    shell_argv: Sequence[str] | None = None,
+) -> tuple[str, str] | None:
     """Verify that *config* can be enforced on this platform, raising SandboxError if not."""
     if config is None or not config.enabled:
         return None
     plat = platform or sys.platform
+    if plat == "win32":
+        backend = detect_sandbox_backend(plat)
+        if backend is None:
+            raise SandboxError(
+                "OS sandbox (--sandbox os) on Windows requires the MXC executor; run `hammer sandbox install` "
+                "or set HAMMER_MXC_EXEC to its path. Refusing to run unsandboxed."
+            )
+        _, executable = backend
+        if shell_argv:
+            shell_name = Path(shell_argv[0]).name.lower()
+            if shell_name not in {"pwsh", "pwsh.exe"}:
+                raise SandboxError(
+                    "Windows OS sandbox requires PowerShell 7 (`pwsh`); run `winget install Microsoft.PowerShell`. "
+                    "Windows PowerShell 5.1 is not supported."
+                )
+        from hammer.mxc import MxcError, _detect_powershell7, probe_mxc_executor, verify_authenticode
+
+        powershell, _, powershell_error = _detect_powershell7()
+        if powershell_error:
+            raise SandboxError(powershell_error)
+        if shell_argv and powershell and Path(shell_argv[0]).name.lower() not in {
+            Path(powershell).name.lower(),
+            "pwsh",
+            "pwsh.exe",
+        }:
+            raise SandboxError(
+                "Windows OS sandbox requires the PowerShell 7 executable found on PATH; "
+                "select `pwsh` with `--shell pwsh`."
+            )
+        if shell_argv and powershell:
+            shell_path = Path(shell_argv[0])
+            if not shell_path.is_absolute() or os.path.normcase(str(shell_path.resolve())) != os.path.normcase(
+                str(Path(powershell).resolve())
+            ):
+                raise SandboxError(
+                    "Windows OS sandbox requires the verified PowerShell 7 executable found on PATH; "
+                    "select `pwsh` with `--shell pwsh`."
+                )
+        try:
+            verify_authenticode(Path(executable))
+            probe_mxc_executor(Path(executable))
+        except MxcError as exc:
+            raise SandboxError(str(exc)) from exc
+        return backend
+
     backend = detect_sandbox_backend(plat)
     if backend is not None:
         return backend
-    if plat == "win32":
-        raise SandboxError(
-            "OS sandbox (--sandbox os) is not yet supported on Windows; refusing to run unsandboxed."
-        )
     if plat.startswith("linux"):
         raise SandboxError(
             "OS sandbox (--sandbox os) requires bubblewrap ('bwrap') on Linux, but 'bwrap' was not found on PATH."
@@ -232,6 +295,310 @@ def _collect_sensitive_paths(
                 seen.add(key)
                 denied.append(variant)
     return denied
+
+
+def _collect_mxc_sensitive_paths(
+    *,
+    home: Path,
+    copilot_home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    candidates = _collect_sensitive_paths(allowed_roots=(), copilot_home=copilot_home, home=home)
+    candidates.extend(
+        home / relative
+        for relative in (
+            "AppData/Roaming/GitHub CLI",
+            "AppData/Roaming/NuGet/NuGet.Config",
+            "AppData/Roaming/npm/etc/npmrc",
+            "AppData/Roaming/pip/pip.ini",
+            "AppData/Roaming/Cargo/credentials.toml",
+            "AppData/Roaming/Microsoft/Credentials",
+            "AppData/Roaming/Microsoft/Protect",
+            "AppData/Roaming/Microsoft/Vault",
+            "AppData/Local/Microsoft/Credentials",
+            "AppData/Local/Microsoft/Protect",
+            "AppData/Local/Microsoft/Vault",
+            ".git-credentials",
+            "_netrc",
+            ".npmrc",
+            ".pypirc",
+            ".docker",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".nuget/NuGet/NuGet.Config",
+        )
+    )
+    env_paths = {key.upper(): value for key, value in (env or {}).items()}
+    roaming = env_paths.get("APPDATA")
+    if roaming:
+        roaming_path = Path(roaming).expanduser()
+        candidates.extend(
+            roaming_path / relative
+            for relative in (
+                "GitHub CLI",
+                "NuGet/NuGet.Config",
+                "npm/etc/npmrc",
+                "pip/pip.ini",
+                "Cargo/credentials.toml",
+                "Microsoft/Credentials",
+                "Microsoft/Protect",
+                "Microsoft/Vault",
+            )
+        )
+    local_appdata = env_paths.get("LOCALAPPDATA")
+    if local_appdata:
+        local_appdata_path = Path(local_appdata).expanduser()
+        candidates.extend(
+            local_appdata_path / relative
+            for relative in (
+                "Microsoft/Credentials",
+                "Microsoft/Protect",
+                "Microsoft/Vault",
+            )
+        )
+    for key in ("DOCKER_CONFIG", "CARGO_HOME"):
+        value = env_paths.get(key)
+        if value:
+            config_home = Path(value).expanduser()
+            candidates.append(config_home if key == "DOCKER_CONFIG" else config_home / "credentials")
+            candidates.append(config_home / "credentials.toml")
+    for key in ("NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE"):
+        value = env_paths.get(key)
+        if value:
+            candidates.append(Path(value).expanduser())
+
+    denied: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        for variant in _path_variants(candidate):
+            key = str(variant)
+            if key not in seen:
+                seen.add(key)
+                denied.append(variant)
+    return denied
+
+
+def build_mxc_policy(
+    *,
+    workdir: Path,
+    config: SandboxConfig,
+    command_temp_dir: Path,
+    session_dir: Path | None = None,
+    copilot_home: Path | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    shell_executable: Path | None = None,
+    mxc_executable: Path | None = None,
+    command_line: str,
+) -> dict[str, Any]:
+    """Build an MXC 1.0.0 ProcessContainer request for one PowerShell command."""
+    if not command_line.strip() or "\x00" in command_line:
+        raise SandboxError("MXC requires a non-empty PowerShell command line.")
+
+    wd = workdir.expanduser().resolve(strict=False)
+    session_root = (session_dir or workdir).expanduser().resolve(strict=False)
+    command_temp = command_temp_dir.expanduser().resolve(strict=False)
+    policy_dir = session_root / "sandbox"
+    profile = (home or Path.home()).expanduser().resolve(strict=False)
+    verified_allows = config.verify_allow_targets()
+    writable_roots = [wd, session_root, *verified_allows]
+    host_temp_root = Path(tempfile.gettempdir()).expanduser().resolve(strict=False)
+    if any(path == host_temp_root or _is_within(host_temp_root, path) for path in writable_roots):
+        raise SandboxError(f"MXC cannot grant the denied host temp root: {host_temp_root}")
+    if any(_is_within(command_temp, root) or _is_within(root, command_temp) for root in writable_roots):
+        raise SandboxError(f"MXC command temp path must be separate from writable paths: {command_temp}")
+    try:
+        if not command_temp.is_dir():
+            raise SandboxError(f"MXC command temp path is not an existing directory: {command_temp}")
+    except OSError as exc:
+        raise SandboxError(f"Unable to inspect MXC command temp path {command_temp}: {exc}") from exc
+    sanitized_env = sanitize_sandbox_env(env)
+    system_root_value = next((value for key, value in sanitized_env.items() if key.upper() == "SYSTEMROOT"), None)
+    if not system_root_value:
+        raise SandboxError("Windows MXC requires SystemRoot in the host environment; refusing to run unsandboxed.")
+    system_root = Path(system_root_value).expanduser().resolve(strict=False)
+    try:
+        system_root_is_dir = system_root.is_dir()
+    except OSError as exc:
+        raise SandboxError(f"Unable to inspect Windows SystemRoot {system_root}: {exc}") from exc
+    if not system_root_is_dir:
+        raise SandboxError(f"Windows SystemRoot is not an existing directory: {system_root}")
+
+    sensitive_paths = _collect_mxc_sensitive_paths(
+        home=profile,
+        copilot_home=copilot_home,
+        env=sanitized_env,
+    )
+    for sensitive_path in sensitive_paths:
+        if any(
+            _is_within(sensitive_path, root) or _is_within(root, sensitive_path)
+            for root in (wd, session_root)
+        ):
+            raise SandboxError(
+                f"MXC writable path overlaps a protected credential location: {sensitive_path}"
+            )
+        if any(_is_within(sensitive_path, root) for root in verified_allows):
+            raise SandboxError(
+                f"MXC allow path covers a protected credential location: {sensitive_path}"
+            )
+
+    executor_dir = None
+    if mxc_executable is not None:
+        executor_dir = Path(mxc_executable).expanduser().resolve(strict=False).parent
+        if any(
+            _is_within(executor_dir, root) or _is_within(root, executor_dir)
+            for root in (*writable_roots, command_temp)
+        ):
+            raise SandboxError(f"MXC writable path overlaps the executor directory: {executor_dir}")
+
+    child_env = {
+        key: value
+        for key, value in sanitized_env.items()
+        if key.upper() not in {"SYSTEMROOT", "LOCALAPPDATA", "TEMP", "TMP"}
+    }
+    child_env.update(
+        {
+            "SystemRoot": str(system_root),
+            "LOCALAPPDATA": str(command_temp),
+            "TEMP": str(command_temp),
+            "TMP": str(command_temp),
+        }
+    )
+
+    readonly_paths: list[Path] = [profile, system_root]
+    if shell_executable is not None:
+        shell_path = Path(shell_executable).expanduser()
+        if shell_path.is_absolute():
+            try:
+                shell_parent_exists = shell_path.parent.is_dir()
+            except OSError as exc:
+                raise SandboxError(f"Unable to inspect PowerShell directory {shell_path.parent}: {exc}") from exc
+            if shell_parent_exists:
+                readonly_paths.append(shell_path.parent.resolve(strict=False))
+    path_value = next((value for key, value in sanitized_env.items() if key.upper() == "PATH"), "")
+    for raw_path in path_value.split(os.pathsep):
+        if raw_path:
+            path = Path(raw_path).expanduser()
+            if path.is_absolute():
+                try:
+                    if path.is_dir():
+                        readonly_paths.append(path.resolve(strict=False))
+                except OSError:
+                    continue
+
+    readwrite_paths: list[Path] = [wd, session_root, command_temp, *verified_allows]
+    denied_paths = [*sensitive_paths, host_temp_root, policy_dir]
+    if executor_dir is not None:
+        denied_paths.append(executor_dir)
+
+    def path_strings(paths: Sequence[Path]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for path in paths:
+            value = str(path.expanduser().resolve(strict=False))
+            if value not in seen:
+                seen.add(value)
+                result.append(value)
+        return result
+
+    return {
+        "version": "1.0.0",
+        "containment": "processcontainer",
+        "filesystem": {
+            "readwritePaths": path_strings(readwrite_paths),
+            "readonlyPaths": path_strings(readonly_paths),
+            "deniedPaths": path_strings(denied_paths),
+        },
+        "network": {
+            "egress": {"default": "deny" if config.no_network else "allow"},
+            "ingress": {"default": "deny", "hostLoopback": "deny"},
+        },
+        "ui": {"disable": False, "clipboard": "none", "injection": False},
+        "process": {
+            "commandLine": command_line,
+            "cwd": str(wd),
+            "env": [f"{key}={value}" for key, value in child_env.items()],
+            "timeout": 0,
+        },
+    }
+
+
+def build_mxc_argv(
+    shell_argv: Sequence[str],
+    *,
+    mxc_executable: Path,
+    workdir: Path,
+    config: SandboxConfig,
+    session_dir: Path | None = None,
+    command_temp_dir: Path | None = None,
+    copilot_home: Path | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Write a one-shot MXC policy and return the executor command line."""
+    if len(shell_argv) < 2 or shell_argv[-2].lower() != "-command":
+        raise SandboxError("Windows MXC requires a PowerShell command; refusing to run unsandboxed.")
+    shell_executable = Path(shell_argv[0]).expanduser()
+    command = shell_argv[-1]
+    encoded_command = base64.b64encode(command.encode("utf-16le")).decode("ascii")
+    command_line = subprocess.list2cmdline(
+        [
+            str(shell_executable),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded_command,
+        ]
+    )
+    session_root = (session_dir or workdir).expanduser().resolve(strict=False)
+    command_temp: Path | None = None
+    owns_command_temp = command_temp_dir is None
+    policy_dir = session_root / "sandbox"
+    policy_path: Path | None = None
+    try:
+        session_root.mkdir(parents=True, exist_ok=True)
+        if command_temp_dir is None:
+            command_temp = Path(tempfile.mkdtemp(prefix="hammer-mxc-"))
+        else:
+            command_temp = command_temp_dir.expanduser().resolve(strict=False)
+            command_temp.mkdir(parents=True, exist_ok=True)
+        policy = build_mxc_policy(
+            workdir=workdir,
+            config=config,
+            command_temp_dir=command_temp,
+            session_dir=session_dir,
+            copilot_home=copilot_home,
+            home=home,
+            env=env,
+            shell_executable=shell_executable,
+            mxc_executable=mxc_executable,
+            command_line=command_line,
+        )
+        policy_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="policy-",
+            suffix=".json",
+            dir=policy_dir,
+            delete=False,
+        ) as policy_file:
+            policy_path = Path(policy_file.name)
+            json.dump(policy, policy_file, ensure_ascii=False)
+    except OSError as exc:
+        if policy_path is not None:
+            with contextlib.suppress(OSError):
+                policy_path.unlink()
+        if owns_command_temp and command_temp is not None:
+            shutil.rmtree(command_temp, ignore_errors=True)
+        raise SandboxError(f"Unable to write the MXC policy file: {exc}") from exc
+    except SandboxError:
+        if owns_command_temp and command_temp is not None:
+            shutil.rmtree(command_temp, ignore_errors=True)
+        raise
+    assert policy_path is not None
+    return [str(mxc_executable), str(policy_path)]
 
 
 def _narrow_allow_exceptions(
@@ -408,14 +775,16 @@ def wrap_shell_argv(
     config: SandboxConfig | None,
     workdir: Path,
     session_dir: Path | None = None,
+    command_temp_dir: Path | None = None,
     copilot_home: Path | None = None,
     platform: str | None = None,
     home: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Wrap *shell_argv* in the requested OS sandbox, or return it unchanged when off."""
     if config is None or not config.enabled:
         return list(shell_argv)
-    backend = validate_sandbox(config, platform=platform)
+    backend = validate_sandbox(config, platform=platform, shell_argv=shell_argv)
     assert backend is not None
     kind, exe = backend
     if kind == "seatbelt":
@@ -436,5 +805,17 @@ def wrap_shell_argv(
             session_dir=session_dir,
             copilot_home=copilot_home,
             home=home,
+        )
+    if kind == "mxc":
+        return build_mxc_argv(
+            shell_argv,
+            mxc_executable=Path(exe),
+            workdir=workdir,
+            config=config,
+            session_dir=session_dir,
+            command_temp_dir=command_temp_dir,
+            copilot_home=copilot_home,
+            home=home,
+            env=env,
         )
     raise SandboxError(f"Unsupported sandbox backend: {kind!r}")

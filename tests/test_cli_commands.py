@@ -6,7 +6,10 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from hammer import cli, repl
+from hammer import mxc as mxc_mod
 from hammer.bench import BenchCell, BenchResult
 from hammer.config import RuntimeConfig
 from hammer.envgen import BehaviorMap, EnvGenResult, FailureMode
@@ -17,6 +20,71 @@ from hammer.skillopt import EpochRecord, OptimizationResult
 from hammer.sleep import SessionDigest
 from hammer.tasks import EvalTask
 from test_harness import FakeClient
+
+
+def test_sandbox_management_commands_parse_and_reject_unknown_actions():
+    parser = cli._build_parser()
+    install = parser.parse_args(["sandbox", "install"])
+    status = parser.parse_args(["sandbox", "status"])
+    assert install.subcommand == "sandbox"
+    assert install.sandbox_action == "install"
+    assert status.subcommand == "sandbox"
+    assert status.sandbox_action == "status"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["sandbox", "unknown"])
+
+
+def test_sandbox_management_commands_dispatch_and_report_failures(monkeypatch, capsys, tmp_path):
+    executable = tmp_path / "wxc-exec.exe"
+    monkeypatch.setattr(mxc_mod, "install_mxc_executor", lambda: executable)
+    monkeypatch.setattr(
+        mxc_mod,
+        "get_mxc_status",
+        lambda: mxc_mod.MxcStatus(executable, "HAMMER_MXC_EXEC", "1.1.0", "valid", "passed", "pwsh.exe", "7.6.1", None),
+    )
+
+    def run(*argv: str) -> int:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(list(argv))
+        return int(exc.value.code)
+
+    assert run("sandbox", "install") == 0
+    assert str(executable) in capsys.readouterr().out
+    assert run("sandbox", "status") == 0
+    output = capsys.readouterr().out
+    assert str(executable) in output
+    assert "Microsoft Authenticode: valid" in output
+    assert "PowerShell 7: 7.6.1" in output
+
+    monkeypatch.setattr(
+        mxc_mod,
+        "get_mxc_status",
+        lambda: mxc_mod.MxcStatus(None, None, "1.1.0", "not installed", "not run", None, None, "run `hammer sandbox install`"),
+    )
+    assert run("sandbox", "status") == 1
+    assert "hammer sandbox install" in capsys.readouterr().err
+
+    def reject_install():
+        raise mxc_mod.MxcError("Windows only")
+
+    monkeypatch.setattr(mxc_mod, "install_mxc_executor", reject_install)
+    assert run("sandbox", "install") == 1
+    assert "Windows only" in capsys.readouterr().err
+
+
+def test_sandbox_install_and_status_are_windows_only(monkeypatch, capsys):
+    monkeypatch.setattr(mxc_mod.sys, "platform", "linux")
+
+    def run(*argv: str) -> int:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(list(argv))
+        return int(exc.value.code)
+
+    assert run("sandbox", "install") == 1
+    assert "only on Windows" in capsys.readouterr().err
+    assert run("sandbox", "status") == 1
+    assert "only on Windows" in capsys.readouterr().err
 
 
 def _write_suite(path: Path, split: str = "dev") -> Path:

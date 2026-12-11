@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import errno
 import getpass
+import json
+import logging
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from hammer.sandbox import SandboxConfig, sanitize_sandbox_env, wrap_shell_argv
+
+
+logger = logging.getLogger(__name__)
 
 
 def current_user() -> str:
@@ -43,6 +51,29 @@ POWERSHELL_EPILOGUE = (
     "$__hammer_ok = $?; $__hammer_code = $LASTEXITCODE; "
     "if (-not $__hammer_ok) { if ($__hammer_code) { exit $__hammer_code } else { exit 1 } }"
 )
+
+_WINDOWS_ERROR_MODE_LOCK = threading.Lock()
+_WINDOWS_ERROR_MODE_FLAGS = 0x0001 | 0x0002 | 0x8000
+
+
+@contextlib.contextmanager
+def _windows_error_mode_for_child():
+    if sys.platform != "win32":
+        yield
+        return
+    with _WINDOWS_ERROR_MODE_LOCK:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_error_mode = kernel32.GetErrorMode
+        get_error_mode.restype = ctypes.c_uint
+        set_error_mode = kernel32.SetErrorMode
+        set_error_mode.argtypes = [ctypes.c_uint]
+        set_error_mode.restype = ctypes.c_uint
+        previous = get_error_mode()
+        set_error_mode(previous | _WINDOWS_ERROR_MODE_FLAGS)
+        try:
+            yield
+        finally:
+            set_error_mode(previous)
 
 
 @dataclass(frozen=True)
@@ -80,7 +111,15 @@ class ShellSpec:
         return f"{POWERSHELL_PRELUDE}\n{command}\n{POWERSHELL_EPILOGUE}"
 
 
-def _powershell_spec(name: str) -> ShellSpec:
+def _powershell_spec(name: str, *, secure_search: bool = False) -> ShellSpec:
+    if secure_search:
+        from hammer.mxc import _windows_powershell_path, _which_absolute_path
+
+        if name == "pwsh":
+            exe = _which_absolute_path("pwsh.exe") or "pwsh"
+        else:
+            exe = _windows_powershell_path() or "powershell.exe"
+        return ShellSpec(kind="powershell", executable=exe, tool_name="powershell")
     if name == "pwsh":
         exe = shutil.which("pwsh") or "pwsh"
     else:
@@ -88,7 +127,12 @@ def _powershell_spec(name: str) -> ShellSpec:
     return ShellSpec(kind="powershell", executable=exe, tool_name="powershell")
 
 
-def resolve_shell(shell: "str | ShellSpec | None" = "auto", platform: str | None = None) -> ShellSpec:
+def resolve_shell(
+    shell: "str | ShellSpec | None" = "auto",
+    platform: str | None = None,
+    *,
+    secure_search: bool = False,
+) -> ShellSpec:
     """Resolve a shell choice (auto|bash|pwsh|powershell) to a concrete ShellSpec.
 
     ``auto`` picks PowerShell on Windows (``pwsh`` if installed, else Windows
@@ -105,15 +149,20 @@ def resolve_shell(shell: "str | ShellSpec | None" = "auto", platform: str | None
     plat = platform or sys.platform
     if choice == "auto":
         if plat == "win32":
-            pwsh = shutil.which("pwsh")
+            if secure_search:
+                from hammer.mxc import _which_absolute_path
+
+                pwsh = _which_absolute_path("pwsh.exe")
+            else:
+                pwsh = shutil.which("pwsh")
             if pwsh:
                 return ShellSpec(kind="powershell", executable=pwsh, tool_name="powershell")
-            return _powershell_spec("powershell")
+            return _powershell_spec("powershell", secure_search=secure_search)
         return ShellSpec(kind="bash", executable="bash", tool_name="bash")
     if choice == "bash":
         return ShellSpec(kind="bash", executable="bash", tool_name="bash")
     if choice in ("pwsh", "powershell"):
-        return _powershell_spec(choice)
+        return _powershell_spec(choice, secure_search=secure_search)
     raise ValueError(f"unknown shell {shell!r}; expected one of: {', '.join(SHELL_CHOICES)}")
 
 
@@ -133,19 +182,22 @@ def kill_process_tree(proc: Any, platform: str | None = None) -> None:
     """
     if (platform or sys.platform) == "win32":
         ok = False
-        try:
-            res = subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=30,
-                **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}),
-            )
-            ok = res.returncode == 0
-        except Exception:
-            ok = False
+        system_root = os.environ.get("SystemRoot")
+        taskkill = Path(system_root) / "System32" / "taskkill.exe" if system_root else None
+        if taskkill is not None and taskkill.is_absolute() and taskkill.is_file():
+            try:
+                res = subprocess.run(
+                    [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=30,
+                    **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}),
+                )
+                ok = res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
         if not ok:
             with contextlib.suppress(Exception):
                 proc.kill()
@@ -312,84 +364,118 @@ def run_bash_sync(
     command is never killed: if it is still running after that many seconds it is
     left running detached and a ``backgrounded=True`` result is returned instead.
     """
-    spec = resolve_shell(shell)
-    argv = wrap_shell_argv(
-        spec.argv(spec.wrap(command)),
-        config=sandbox,
-        workdir=workdir,
-        session_dir=session_dir,
-        copilot_home=copilot_home,
-    )
+    mxc_sandbox = sandbox is not None and sandbox.enabled and sys.platform == "win32"
+    spec = resolve_shell(shell, secure_search=mxc_sandbox)
     effective_env = sanitize_sandbox_env(env) if (sandbox is not None and sandbox.enabled) else env
-    if background_after_s is not None and background_after_s > 0:
-        return _run_bash_with_handoff(
-            command,
-            workdir=workdir,
-            background_after_s=background_after_s,
-            max_chars=max_chars,
-            output_file=output_file,
-            description=description,
-            on_process=on_process,
-            spec=spec,
-            env=effective_env,
-            argv=argv,
-        )
-    t0 = time.monotonic()
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(workdir),
-        env=effective_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_platform_kwargs(),
-    )
-    if on_process is not None:
-        on_process(proc)
-    timed_out = False
+    policy_dir = (session_dir or workdir) / "sandbox"
+    command_temp_dir = _create_mxc_command_temp_dir(policy_dir=policy_dir) if mxc_sandbox else None
+    policy_path: Path | None = None
+    defer_mxc_cleanup = False
+    proc: subprocess.Popen[str] | None = None
     try:
-        stdout, _ = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        kill_process_tree(proc)
-        partial = exc.output
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", errors="replace")
-        rest, _ = proc.communicate()
-        stdout = (partial or "") + (rest or "")
+        argv = wrap_shell_argv(
+            spec.argv(spec.wrap(command)),
+            config=sandbox,
+            workdir=workdir,
+            session_dir=session_dir,
+            command_temp_dir=command_temp_dir,
+            copilot_home=copilot_home,
+            env=effective_env,
+        )
+        if mxc_sandbox:
+            policy_path = Path(argv[1])
+            if command_temp_dir is not None:
+                _record_mxc_policy_path(command_temp_dir, policy_path)
+        if background_after_s is not None and background_after_s > 0:
+            result = _run_bash_with_handoff(
+                command,
+                workdir=workdir,
+                background_after_s=background_after_s,
+                max_chars=max_chars,
+                output_file=output_file,
+                description=description,
+                on_process=on_process,
+                spec=spec,
+                env=effective_env,
+                argv=argv,
+                mxc_sandbox=mxc_sandbox,
+                mxc_command_temp_dir=command_temp_dir,
+                mxc_policy_path=policy_path,
+            )
+            defer_mxc_cleanup = result.backgrounded
+            return result
 
-    elapsed_s = round(time.monotonic() - t0, 3)
-    exit_code = None if timed_out else proc.returncode
-    raw_output = (stdout or "").removeprefix("\ufeff")  # Windows PowerShell may emit a UTF-8 BOM
+        t0 = time.monotonic()
+        mode_context = _windows_error_mode_for_child() if mxc_sandbox else contextlib.nullcontext()
+        with mode_context:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(workdir),
+                env=effective_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **popen_platform_kwargs(),
+            )
+        if mxc_sandbox and command_temp_dir is not None:
+            _record_mxc_executor_pid(command_temp_dir, proc.pid, policy_path)
+        if on_process is not None:
+            on_process(proc)
+        timed_out = False
+        try:
+            stdout, _ = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            kill_process_tree(proc)
+            try:
+                stdout, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired as killed_exc:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
+                stdout = killed_exc.output or exc.output
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
 
-    saved_path: Path | None = None
-    if output_file is not None and (len(raw_output) > max_chars or timed_out):
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_text(raw_output, encoding="utf-8")
-        saved_path = output_file
+        elapsed_s = round(time.monotonic() - t0, 3)
+        exit_code = None if timed_out else proc.returncode
+        raw_output = (stdout or "").removeprefix("\ufeff")  # Windows PowerShell may emit a UTF-8 BOM
 
-    body = truncate_middle(raw_output, max_chars, saved_path)
-    if timed_out:
-        header = f"[timed out after {timeout_s}s; process group killed]"
-    else:
-        header = f"[exit_code={exit_code} elapsed={elapsed_s:.2f}s]"
+        saved_path: Path | None = None
+        if output_file is not None and (len(raw_output) > max_chars or timed_out):
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            output_file.write_text(raw_output, encoding="utf-8")
+            saved_path = output_file
 
-    llm_output = f"{header}\n{body}" if body else header
-    return BashExecution(
-        command=command,
-        description=description,
-        timeout_s=timeout_s,
-        exit_code=exit_code,
-        timed_out=timed_out,
-        elapsed_s=elapsed_s,
-        raw_output=raw_output,
-        llm_output=llm_output,
-        output_file=saved_path,
-        pid=proc.pid,
-    )
+        body = truncate_middle(raw_output, max_chars, saved_path)
+        if timed_out:
+            header = f"[timed out after {timeout_s}s; process group killed]"
+        else:
+            header = f"[exit_code={exit_code} elapsed={elapsed_s:.2f}s]"
+
+        llm_output = f"{header}\n{body}" if body else header
+        return BashExecution(
+            command=command,
+            description=description,
+            timeout_s=timeout_s,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            elapsed_s=elapsed_s,
+            raw_output=raw_output,
+            llm_output=llm_output,
+            output_file=saved_path,
+            pid=proc.pid,
+        )
+    finally:
+        if command_temp_dir is not None and not defer_mxc_cleanup:
+            if proc is not None and proc.returncode is None:
+                _start_mxc_cleanup_after_process_exit(proc, command_temp_dir, policy_path)
+            else:
+                _cleanup_mxc_command_files(command_temp_dir, policy_path)
 
 
 def _run_bash_with_handoff(
@@ -404,6 +490,9 @@ def _run_bash_with_handoff(
     spec: ShellSpec | None = None,
     env: dict[str, str] | None = None,
     argv: list[str] | None = None,
+    mxc_sandbox: bool = False,
+    mxc_command_temp_dir: Path | None = None,
+    mxc_policy_path: Path | None = None,
 ) -> BashExecution:
     """Run with stdout+stderr in a log file; detach instead of killing after background_after_s."""
     if output_file is None:
@@ -421,16 +510,20 @@ def _run_bash_with_handoff(
     # child keeps its own inherited handle), so on Windows the log can be read, and
     # deleted once the child exits, without sharing violations from this process.
     with open(log_path, "wb") as log_fh:
-        proc = subprocess.Popen(
-            cmd_argv,
-            cwd=str(workdir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            **popen_platform_kwargs(),
-        )
+        mode_context = _windows_error_mode_for_child() if mxc_sandbox else contextlib.nullcontext()
+        with mode_context:
+            proc = subprocess.Popen(
+                cmd_argv,
+                cwd=str(workdir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                **popen_platform_kwargs(),
+            )
+    if mxc_sandbox and mxc_command_temp_dir is not None:
+        _record_mxc_executor_pid(mxc_command_temp_dir, proc.pid, mxc_policy_path)
     if on_process is not None:
         on_process(proc)  # type: ignore[arg-type]
 
@@ -439,6 +532,9 @@ def _run_bash_with_handoff(
         proc.wait(timeout=background_after_s)
     except subprocess.TimeoutExpired:
         backgrounded = True
+
+    if backgrounded and mxc_sandbox and mxc_command_temp_dir is not None:
+        _start_mxc_cleanup_after_process_exit(proc, mxc_command_temp_dir, mxc_policy_path)
 
     elapsed_s = round(time.monotonic() - t0, 3)
     raw_output = _read_log(log_path)
@@ -463,6 +559,210 @@ def _run_bash_with_handoff(
         pid=proc.pid,
         backgrounded=backgrounded,
     )
+
+
+def _cleanup_mxc_after_process_exit(
+    proc: subprocess.Popen[str], command_temp_dir: Path, policy_path: Path | None
+) -> None:
+    try:
+        proc.wait()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Unable to wait for the background MXC process; temp data remains at %s: %s", command_temp_dir, exc)
+        return
+    _cleanup_mxc_command_files(command_temp_dir, policy_path)
+
+
+def _start_mxc_cleanup_after_process_exit(
+    proc: subprocess.Popen[str], command_temp_dir: Path, policy_path: Path | None
+) -> None:
+    try:
+        threading.Thread(
+            target=_cleanup_mxc_after_process_exit,
+            args=(proc, command_temp_dir, policy_path),
+            name="hammer-mxc-cleanup",
+            daemon=True,
+        ).start()
+    except RuntimeError as exc:
+        logger.warning(
+            "Unable to start MXC cleanup worker; stale temp data remains at %s: %s",
+            command_temp_dir,
+            exc,
+        )
+
+
+def _cleanup_mxc_command_files(command_temp_dir: Path, policy_path: Path | None) -> None:
+    if policy_path is not None:
+        try:
+            policy_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Unable to remove MXC policy file %s: %s", policy_path, exc)
+    try:
+        shutil.rmtree(command_temp_dir)
+    except FileNotFoundError:
+        _remove_mxc_owner_marker(command_temp_dir)
+    except OSError as exc:
+        logger.warning("Unable to remove MXC command temp directory %s: %s", command_temp_dir, exc)
+    else:
+        _remove_mxc_owner_marker(command_temp_dir)
+
+
+def _mxc_owner_marker(command_temp_dir: Path) -> Path:
+    return command_temp_dir.with_name(f"{command_temp_dir.name}.owner")
+
+
+def _create_mxc_command_temp_dir(*, policy_dir: Path | None = None) -> Path:
+    _cleanup_stale_mxc_temp_dirs(policy_dir=policy_dir)
+    command_temp_dir = Path(tempfile.mkdtemp(prefix="hammer-mxc-"))
+    try:
+        _write_mxc_owner_marker(command_temp_dir, "pending", os.getpid())
+    except OSError:
+        shutil.rmtree(command_temp_dir, ignore_errors=True)
+        raise
+    return command_temp_dir
+
+
+def _write_mxc_owner_marker(
+    command_temp_dir: Path, state: str, pid: int, policy_path: Path | None = None
+) -> None:
+    marker = _mxc_owner_marker(command_temp_dir)
+    marker.write_text(
+        json.dumps(
+            {
+                "state": state,
+                "pid": pid,
+                "policy_path": str(policy_path) if policy_path is not None else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _record_mxc_policy_path(command_temp_dir: Path, policy_path: Path) -> None:
+    try:
+        _write_mxc_owner_marker(command_temp_dir, "pending", os.getpid(), policy_path)
+    except OSError as exc:
+        logger.warning("Unable to record MXC policy ownership for %s: %s", command_temp_dir, exc)
+
+
+def _record_mxc_executor_pid(
+    command_temp_dir: Path, pid: int, policy_path: Path | None = None
+) -> None:
+    try:
+        _write_mxc_owner_marker(command_temp_dir, "executor", pid, policy_path)
+    except OSError as exc:
+        logger.warning("Unable to record MXC executor ownership for %s: %s", command_temp_dir, exc)
+
+
+def _remove_mxc_owner_marker(command_temp_dir: Path) -> None:
+    try:
+        _mxc_owner_marker(command_temp_dir).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Unable to remove MXC temp owner marker for %s: %s", command_temp_dir, exc)
+
+
+def _mxc_pid_is_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            open_process.restype = ctypes.c_void_p
+            handle = open_process(0x00100000, False, pid)  # SYNCHRONIZE
+        except OSError as exc:
+            logger.warning("Unable to check MXC executor process %s: %s", pid, exc)
+            return True
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: no process has this PID.
+                return False
+            logger.warning("Unable to open MXC executor process %s for a liveness check (error %s)", pid, error)
+            return True
+
+        try:
+            wait_for_single_object = kernel32.WaitForSingleObject
+            wait_for_single_object.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            wait_for_single_object.restype = ctypes.c_uint32
+            result = wait_for_single_object(handle, 0)
+            if result == 0x00000102:  # WAIT_TIMEOUT
+                return True
+            if result == 0x00000000:  # WAIT_OBJECT_0
+                return False
+            logger.warning(
+                "Unable to check MXC executor process %s state (wait result 0x%08x)",
+                pid,
+                result,
+            )
+            return True
+        finally:
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [ctypes.c_void_p]
+            close_handle.restype = ctypes.c_int
+            close_handle(handle)
+
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        logger.warning("Unable to check MXC executor process %s: %s", pid, exc)
+        return True
+    return True
+
+
+def _cleanup_stale_mxc_temp_dirs(
+    temp_root: Path | None = None, *, policy_dir: Path | None = None
+) -> None:
+    root = temp_root or Path(tempfile.gettempdir())
+    try:
+        markers = root.glob("hammer-mxc-*.owner")
+        for marker in markers:
+            try:
+                owner = json.loads(marker.read_text(encoding="utf-8"))
+                if not isinstance(owner, dict):
+                    raise ValueError("owner marker must contain a JSON object")
+                status = owner.get("state")
+                pid = int(owner.get("pid", 0))
+                policy_value = owner.get("policy_path")
+            except (OSError, ValueError) as exc:
+                logger.warning("Unable to read MXC temp owner marker %s: %s", marker, exc)
+                continue
+            if status != "executor" or pid <= 0 or _mxc_pid_is_running(pid):
+                continue
+            can_remove_temp = True
+            if isinstance(policy_value, str) and policy_dir is not None:
+                policy_path = Path(policy_value)
+                if (
+                    policy_path.is_absolute()
+                    and policy_path.parent.resolve(strict=False) == policy_dir.resolve(strict=False)
+                    and policy_path.name.startswith("policy-")
+                    and policy_path.suffix == ".json"
+                ):
+                    try:
+                        policy_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("Unable to remove stale MXC policy file %s: %s", policy_path, exc)
+                        can_remove_temp = False
+            if not can_remove_temp:
+                continue
+            command_temp_dir = marker.with_suffix("")
+            if not command_temp_dir.name.startswith("hammer-mxc-"):
+                continue
+            try:
+                if command_temp_dir.is_symlink():
+                    command_temp_dir.unlink()
+                elif command_temp_dir.exists():
+                    shutil.rmtree(command_temp_dir)
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Unable to remove stale MXC temp directory %s: %s", command_temp_dir, exc)
+    except OSError as exc:
+        logger.warning("Unable to scan for stale MXC temp directories in %s: %s", root, exc)
 
 
 def _read_log(path: Path) -> str:
