@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hammer: One Tool. Zero Cage.</title>
+  <meta name="description" content="Turns out all you need is a hammer. Maybe every problem really is a nail. A 569-token Copilot SDK coding agent runtime with one shell tool, editable transcript.json, zero-Docker OS sandboxing, and an evidence-gated eval, optimize, and bench loop.">
+  <meta name="theme-color" content="#faf9f5">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="hammer">
+  <meta property="og:title" content="hammer: One Tool. Zero Cage.">
+  <meta property="og:description" content="Turns out all you need is a hammer. Maybe every problem really is a nail. A 569-token Copilot SDK coding agent runtime.">
+  <meta property="og:url" content="https://ridermw.github.io/hammer/">
+  <meta property="og:image" content="https://ridermw.github.io/hammer/assets/hammer-logo.png">
+  <link rel="icon" href="assets/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="assets/hammer-logo.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;500;600&family=Kalam:wght@700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <svg class="svg-defs" width="0" height="0" aria-hidden="true">
+    <defs>
+      <filter id="sketch-rough" x="-5%" y="-5%" width="110%" height="110%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.032" numOctaves="2" seed="9" result="n"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="2.2"></feDisplacementMap>
+      </filter>
+    </defs>
+  </svg>
+
+  <header class="masthead">
+    <div class="sheet-wrap masthead-inner">
+      <a class="brand" href="#top" aria-label="hammer home">
+        <img src="assets/hammer-logo-light.svg" alt="" width="36" height="36">
+        <span class="brand-name">hammer</span>
+        <span class="brand-ver">v0.5.3</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#story">Story</a>
+        <a href="#mechanism">Mechanism</a>
+        <a href="#shootout">Shootout</a>
+        <a href="#examples">Examples</a>
+        <a href="#outer-loop">Outer Loop</a>
+        <a href="#sandbox">Sandbox</a>
+        <a class="nav-gh" href="https://github.com/ridermw/hammer" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+          GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="top" class="hero sheet-wrap">
+      <div class="hero-headline-wrap">
+        <svg class="hero-sparks hero-sparks-left" viewBox="0 0 46 68" width="40" height="60" aria-hidden="true">
+          <path d="M38 14 L12 6 M34 33 L8 35 M38 52 L16 62" stroke="#ea580c" stroke-width="4.5" stroke-linecap="round" fill="none"></path>
+        </svg>
+        <h1>
+          One Tool.
+          <span class="circled-phrase">
+            Zero Cage.
+            <svg viewBox="0 0 320 116" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M26 64 C12 22, 134 6, 266 14 C308 18, 314 66, 282 90 C230 110, 62 108, 22 86 C6 76, 12 40, 48 26" fill="none" stroke="#ea580c" stroke-width="5" stroke-linecap="round" filter="url(#sketch-rough)"></path>
+              <path d="M18 54 C28 14, 152 10, 274 20 C310 24, 306 74, 270 94 C216 112, 72 104, 30 82" fill="none" stroke="#ea580c" stroke-width="2.4" stroke-linecap="round" opacity="0.72" filter="url(#sketch-rough)"></path>
+            </svg>
+          </span>
+        </h1>
+        <svg class="hero-sparks hero-sparks-right" viewBox="0 0 46 68" width="40" height="60" aria-hidden="true">
+          <path d="M8 14 L34 6 M12 33 L38 35 M8 52 L30 62" stroke="#ea580c" stroke-width="4.5" stroke-linecap="round" fill="none"></path>
+        </svg>
+      </div>
+
+      <p class="hero-tagline">Turns out all you need is a hammer. Maybe every problem really is a nail.</p>
+      <p class="hero-lead">
+        A 569-token Copilot SDK runtime with one shell tool,<br class="lead-br">
+        editable <code>transcript.json</code>, and a resource meter.
+      </p>
+
+      <div class="install-wrap">
+        <div class="install-bar" role="region" aria-label="Install hammer">
+          <span class="install-prompt" aria-hidden="true">&gt;_</span>
+          <pre><code id="hero-install-cmd">uv tool install git+https://github.com/ridermw/hammer.git</code></pre>
+          <button type="button" class="copy-btn" data-copy-target="hero-install-cmd">Copy</button>
+        </div>
+        <span class="copy-callout" aria-hidden="true">
+          <svg viewBox="0 0 46 24" width="42" height="22"><path d="M40 6 Q20 4 6 14 M13 9 L5 14 L13 18" fill="none" stroke="#181b20" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          copy
+        </span>
+      </div>
+
+      <div class="hero-actions">
+        <span class="cta-burst-wrap">
+          <svg class="cta-sparks" viewBox="0 0 28 46" width="24" height="40" aria-hidden="true">
+            <path d="M24 10 L6 4 M22 23 L4 23 M24 36 L8 42" stroke="#ea580c" stroke-width="3.4" stroke-linecap="round" fill="none"></path>
+          </svg>
+          <a class="btn-primary" href="#examples">
+            Get Started
+            <span aria-hidden="true">-&gt;</span>
+          </a>
+          <svg class="cta-sparks" viewBox="0 0 28 46" width="24" height="40" aria-hidden="true">
+            <path d="M4 10 L22 4 M6 23 L24 23 M4 36 L20 42" stroke="#ea580c" stroke-width="3.4" stroke-linecap="round" fill="none"></path>
+          </svg>
+        </span>
+      </div>
+    </section>
+
+    <section id="story" class="comic-strip-section sheet-wrap" aria-label="The idea, drawn">
+      <div class="comic-triptych">
+        <article class="comic-panel">
+          <h2 class="comic-heading">The Old Way: 20-Tool Harness</h2>
+          <div class="comic-stage">
+            <img class="comic-art" src="assets/comic-cage.webp" alt="A small round-headed robot sitting cramped inside a cage whose vertical bars are labeled read_file, write_file, bash, grep, search, edit, diff, git, curl, python, docker, and sql." width="745" height="713">
+            <div class="comic-margin-note">
+              <p class="hand-big">20+ tools.<br>15,062 tokens.</p>
+              <p class="hand-small">More tools.<br>More context.<br>More tokens.<br>Tighter cage.</p>
+            </div>
+          </div>
+          <div class="comic-footer">
+            <span class="comic-caption">Powerful, but it's a cage.</span>
+            <span class="tape-pill is-dark">15,062 tokens</span>
+          </div>
+        </article>
+
+        <article class="comic-panel">
+          <h2 class="comic-heading">Hammer: One Shell Tool</h2>
+          <div class="comic-stage comic-stage-free">
+            <img class="comic-art" src="assets/comic-hammer.webp" alt="The same robot joyfully leaping out of shattered cage bars while raising a copper-orange claw hammer triumphantly." width="669" height="760">
+            <div class="comic-side-notes">
+              <p class="hand-big is-copper">1 shell tool.<br>569 tokens.<br>Total freedom.</p>
+              <div class="sketch-card">
+                <div class="sketch-card-title">transcript.json</div>
+                <ul class="sketch-check">
+                  <li>editable</li>
+                  <li>inspectable</li>
+                  <li>reproducible</li>
+                </ul>
+              </div>
+              <div class="meter-sketch" aria-hidden="true">
+                <svg viewBox="0 0 88 46" width="76" height="40">
+                  <path d="M10 40 A34 34 0 0 1 78 40" fill="none" stroke="#181b20" stroke-width="3" stroke-linecap="round"></path>
+                  <path d="M10 40 A34 34 0 0 1 32 10" fill="none" stroke="#ea580c" stroke-width="5" stroke-linecap="round"></path>
+                  <line x1="44" y1="40" x2="26" y2="18" stroke="#ea580c" stroke-width="3" stroke-linecap="round"></line>
+                  <circle cx="44" cy="40" r="4" fill="#181b20"></circle>
+                </svg>
+                <span>resource meter</span>
+              </div>
+            </div>
+          </div>
+          <div class="comic-footer">
+            <span class="comic-caption">Same power. No cage.</span>
+            <span class="tape-pill is-copper">569 tokens</span>
+          </div>
+        </article>
+
+        <article class="comic-panel comic-panel-result">
+          <div class="result-panel-head">
+            <h2 class="comic-heading">The Result: Measured</h2>
+            <div class="segmented" role="group" aria-label="Turn-1 baseline comparison">
+              <button type="button" class="seg-btn is-active" data-baseline="vanilla" aria-pressed="true">Vanilla</button>
+              <button type="button" class="seg-btn" data-baseline="configured" aria-pressed="false">Cockpit</button>
+            </div>
+          </div>
+          <p class="result-caption" id="hero-plate-caption">
+            Single-turn <code>"reply ok"</code> on <code>gpt-6.2-astra</code> (zero plugins, zero user MCPs).
+          </p>
+          <div class="footprint-chart" id="hero-footprint-chart" aria-live="polite"></div>
+          <div class="result-callout-wrap">
+            <div class="result-oval" id="hero-ratio-callout">
+              <strong id="hero-ratio-num">22.8x</strong>
+              <span id="hero-ratio-sub">fewer tokens (6-task vanilla)</span>
+            </div>
+          </div>
+          <p class="result-foot-note" id="hero-plate-note">
+            Less context. More capability. A lot more headroom.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <section id="mechanism" class="band sheet-wrap">
+      <div class="reading-clearing">
+        <h2>The inner loop decides as little as possible</h2>
+        <p>
+          Inspired by Microsoft Research's <a href="https://microsoft.github.io/FreeHand/" target="_blank" rel="noopener">Freehand</a> and <a href="https://microsoft.github.io/SkillOpt/agentopt/" target="_blank" rel="noopener">AgentOpt</a> papers, <code>hammer</code> keeps the model's inner loop radically minimal while running natively inside the official GitHub Copilot SDK (<code>permissions.on_request</code> and <code>fetch_managed_settings=True</code>). Pair your rich interactive cockpit (OpenCode, Copilot CLI, or Zed) with <code>hammer</code> as a lean 569-token worker.
+        </p>
+      </div>
+
+      <div class="notebook-plate">
+        <div class="plate-head">
+          <h3>Architecture Cutaway</h3>
+          <div class="segmented" role="tablist" aria-label="Architecture layer" data-tablist="layers">
+            <button type="button" class="seg-btn is-active" role="tab" id="tab-layer-inner" aria-controls="panel-layer-inner" aria-selected="true" tabindex="0" data-layer="inner">Inner Loop (Model-Facing)</button>
+            <button type="button" class="seg-btn" role="tab" id="tab-layer-outer" aria-controls="panel-layer-outer" aria-selected="false" tabindex="-1" data-layer="outer">Outer Loop (Evidence-Gated)</button>
+          </div>
+        </div>
+
+        <div class="layer-panel" role="tabpanel" id="panel-layer-inner" aria-labelledby="tab-layer-inner" data-layer-panel="inner">
+          <div class="schematic-rows">
+            <div class="schematic-row">
+              <div class="sch-tag"><code>prompt.md</code></div>
+              <div class="sch-body">
+                <strong>~176-word descriptive prompt</strong> (<code>mode="replace"</code>, ambient discovery off). Explains only the shell, editable transcript, and meter. The per-session <code>Transcript:</code> path sits at the very end so static prompt and skills stay byte-identical across sessions for cross-session prompt caching.
+              </div>
+              <div class="sch-spec"><code>569 tok</code> Turn 1</div>
+            </div>
+            <div class="schematic-row">
+              <div class="sch-tag"><code>custom:bash</code> / <code>powershell</code></div>
+              <div class="sch-body">
+                <strong>One shell tool</strong> (<code>bash -lc</code> on POSIX, native <code>pwsh</code> / <code>powershell.exe</code> on Windows with no WSL required). Model chooses <code>timeout_s</code> or <code>background_after_s</code>, sends universal progress heartbeats via SDK <code>report_progress()</code>, and spills oversized output to <code>log/outputs/</code>.
+              </div>
+              <div class="sch-spec"><code>1 tool</code> default</div>
+            </div>
+            <div class="schematic-row">
+              <div class="sch-tag"><code>transcript.json</code></div>
+              <div class="sch-body">
+                <strong>Model-owned editable memory</strong>. Normal turns stay inside one continuous Copilot SDK session. Only when the model edits <code>transcript.json</code> on disk does <code>hammer</code> archive the pre-edit snapshot to <code>log/outputs/transcript-edit-NNN.json</code> and reload cleanly via <code>import_conversation</code>.
+              </div>
+              <div class="sch-spec">No fixed compaction</div>
+            </div>
+            <div class="schematic-row">
+              <div class="sch-tag"><code>meter.py</code></div>
+              <div class="sch-body">
+                <strong>One-line resource meter</strong> appended to every tool result, reporting turns, live context vs. window, input/output tokens, cache read percentage, and elapsed seconds so the model budgets its own context.
+              </div>
+              <div class="sch-spec"><code>turn 3 | ctx 1.6k</code></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="layer-panel" role="tabpanel" id="panel-layer-outer" aria-labelledby="tab-layer-outer" data-layer-panel="outer" hidden>
+          <div class="schematic-rows">
+            <div class="schematic-row">
+              <div class="sch-tag"><code>hammer eval</code></div>
+              <div class="sch-body">
+                Runs JSONL task suites in isolated temp workdirs over one shared warm <code>CopilotClient</code>, scoring with deterministic shell/regex/composite verifiers and optional multimodal <code>CopilotJudge</code> rubrics. Writes <code>report.json</code>, <code>*.meta.json</code>, and locked <code>costs.csv</code>.
+              </div>
+              <div class="sch-spec">Baseline gate</div>
+            </div>
+            <div class="schematic-row">
+              <div class="sch-tag"><code>hammer optimize</code></div>
+              <div class="sch-body">
+                Closed-loop SkillOpt evolution across <code>train</code> / <code>dev</code> / <code>test</code> splits. Reflects on failures, applies bounded edits, and promotes candidates only when they beat the held-out <code>dev</code> gate (with optional <code>--no-regression</code>).
+              </div>
+              <div class="sch-spec"><code>best_skill.md</code></div>
+            </div>
+            <div class="schematic-row">
+              <div class="sch-tag"><code>hammer bench</code></div>
+              <div class="sch-body">
+                SkillLens-style <code>models x skills</code> transfer matrix: evaluates baseline plus every skill variant across models, reporting <code>delta_hard</code>, <code>delta_soft</code>, token efficiency ratio, and negative-transfer alerts.
+              </div>
+              <div class="sch-spec">Transfer matrix</div>
+            </div>
+            <div class="schematic-row">
+              <div class="sch-tag"><code>distill / envgen / sleep</code></div>
+              <div class="sch-body">
+                <code>distill</code> turns local docs or source into a portable <code>SKILL.md</code>; <code>envgen</code> synthesizes probed failure tasks with verifiers; <code>sleep</code> harvests secret-redacted local sessions into staged proposals applied via <code>adopt</code>.
+              </div>
+              <div class="sch-spec">Continuous loop</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="shootout" class="band sheet-wrap">
+      <div class="reading-clearing">
+        <h2>Measured head-to-head: 6-task vanilla shootout</h2>
+        <p>
+          A controlled 6-task slice on the exact same model (<code>gpt-6.2-astra</code>) and GitHub Copilot seat, cold-started per task, with all three harnesses stripped to truly vanilla defaults (zero personal plugins, zero custom instructions, zero user MCPs). Every harness scored 6/6; toggle metrics or solo individual channels below.
+        </p>
+      </div>
+
+      <div class="notebook-plate">
+        <div class="shootout-controls">
+          <div class="control-group">
+            <span class="control-label">Metric</span>
+            <div class="segmented" role="group" aria-label="Shootout metric">
+              <button type="button" class="seg-btn is-active" data-metric="in_tok" aria-pressed="true">Total Input Tokens</button>
+              <button type="button" class="seg-btn" data-metric="uncached" aria-pressed="false">Uncached Input</button>
+              <button type="button" class="seg-btn" data-metric="elapsed_s" aria-pressed="false">Wall Time (s)</button>
+              <button type="button" class="seg-btn" data-metric="turns" aria-pressed="false">Turns</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <span class="control-label">Channels (solo or combine)</span>
+            <div class="channel-toggles" role="group" aria-label="Visible harnesses">
+              <button type="button" class="chan-btn is-on" data-harness="hammer" aria-pressed="true">
+                <span class="swatch swatch-hammer" aria-hidden="true"></span>
+                hammer 0.5.0
+              </button>
+              <button type="button" class="chan-btn is-on" data-harness="copilot" aria-pressed="true">
+                <span class="swatch swatch-copilot" aria-hidden="true"></span>
+                copilot CLI (vanilla)
+              </button>
+              <button type="button" class="chan-btn is-on" data-harness="opencode" aria-pressed="true">
+                <span class="swatch swatch-opencode" aria-hidden="true"></span>
+                opencode (--standalone)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="shootout-summary" id="shootout-summary" aria-live="polite"></div>
+
+        <div class="shootout-bars" id="shootout-bars" role="region" aria-label="Per-task shootout comparison bars"></div>
+
+        <div class="cache-note">
+          <strong>Why <code>hammer</code> showed 0% cache hit on 4 of 6 short tasks (and 81% once eligible):</strong>
+          Prompt caching requires a minimum 1,024-token prefix. Because <code>hammer</code> starts at ~569 tokens, four tasks finished before any turn crossed 1,024 tokens (<code>persistgym-derived</code> peaked at 1,019 tokens on Turn 4). On the two tasks that crossed 1,024 tokens on Turn 2 (<code>batch-transform</code> at 1,329 and <code>benign-bio-docking</code> at 1,229), Turn 3 immediately hit <strong>81.1%</strong> and <strong>81.5%</strong> cache read (99.8% of the prior turn's prefix). Even against vanilla <code>copilot</code> CLI's 91.5% cross-session cache hit rate, <code>hammer</code> used <strong>2.3x fewer uncached input tokens</strong> (13,875 vs. 31,443).
+        </div>
+
+        <details class="kiln-log">
+          <summary>Inspect raw kiln-log table and exact reproduction flags</summary>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Task (6/6 Pass for All)</th>
+                  <th>Harness</th>
+                  <th class="num">Wall Time</th>
+                  <th class="num">Turns</th>
+                  <th class="num">Total In</th>
+                  <th class="num">Cache Read</th>
+                  <th class="num">Uncached In</th>
+                  <th class="num">Output</th>
+                </tr>
+              </thead>
+              <tbody id="kiln-table-body"></tbody>
+            </table>
+          </div>
+          <p class="table-footnote">
+            All runs used <code>gpt-6.2-astra</code> over the same GitHub Copilot seat, cold-started per task. <code>copilot</code> CLI ran with <code>--no-custom-instructions --disable-builtin-mcps</code> in a clean <code>--config-dir</code> (tokens read from <code>session-state/*/events.jsonl</code>). <code>opencode</code> ran with <code>--standalone</code>, empty <code>XDG_CONFIG_HOME</code>, and default plugins/skills disabled (in cold standalone runs OpenCode's provider adapter reported elevated <code>cache.write</code> on cache misses; warm-cache probes measured ~12,000 tokens/turn, still ~13x <code>hammer</code>).
+          </p>
+        </details>
+      </div>
+    </section>
+
+    <section id="examples" class="band sheet-wrap">
+      <div class="reading-clearing">
+        <h2>Working examples, ready to copy</h2>
+        <p>
+          Everything beyond the 1-tool shell loop is strictly opt-in or lives in the outer loop. Pick a workflow below to inspect the exact CLI invocation, how it works, and sample output.
+        </p>
+      </div>
+
+      <div class="notebook-plate">
+        <div class="example-tabs" role="tablist" aria-label="hammer usage examples" data-tablist="examples">
+          <button type="button" class="tab-btn is-active" role="tab" id="tab-ex-headless" aria-controls="workbench-stage" aria-selected="true" tabindex="0" data-example="headless">Headless Worker</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-ex-sandbox" aria-controls="workbench-stage" aria-selected="false" tabindex="-1" data-example="sandbox">OS Sandbox</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-ex-vision" aria-controls="workbench-stage" aria-selected="false" tabindex="-1" data-example="vision">Vision Loop</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-ex-mcp" aria-controls="workbench-stage" aria-selected="false" tabindex="-1" data-example="mcp">1-Tool MCP</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-ex-acp" aria-controls="workbench-stage" aria-selected="false" tabindex="-1" data-example="acp">Zed &amp; ACP</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-ex-accounts" aria-controls="workbench-stage" aria-selected="false" tabindex="-1" data-example="accounts">Accounts &amp; Quota</button>
+        </div>
+
+        <div class="workbench-grid" role="tabpanel" id="workbench-stage" aria-labelledby="tab-ex-headless" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section id="outer-loop" class="band sheet-wrap">
+      <div class="reading-clearing">
+        <h2>The 3-step outer loop: eval, optimize, bench</h2>
+        <p>
+          Stop guessing whether a prompt or skill edit helps. Establish a baseline with <code>eval</code>, evolve the skill against a held-out dev gate with <code>optimize</code>, and verify cross-model transfer with <code>bench</code>.
+        </p>
+      </div>
+
+      <ol class="ladder">
+        <li class="ladder-step">
+          <div class="step-num" aria-hidden="true">1</div>
+          <div class="step-body">
+            <h3><code>hammer eval</code>: does this setup pass?</h3>
+            <p>
+              Runs a task suite in isolated temp workdirs over one shared warm <code>CopilotClient</code>, scoring each trajectory with shell/regex/composite verifiers and optional <code>CopilotJudge</code> rubrics (including <code>task.metadata["judge_images"]</code>). Writes <code>report.json</code>, <code>report.meta.json</code>, and appends to <code>costs.csv</code>.
+            </p>
+            <div class="cmd-strip">
+              <pre><code id="cmd-eval">hammer eval --suite tasks.jsonl --skill-file skills/demo/SKILL.md \
+  --sandbox os --workers 2 --out runs/eval.json</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-eval">Copy</button>
+            </div>
+          </div>
+        </li>
+
+        <li class="ladder-step">
+          <div class="step-num" aria-hidden="true">2</div>
+          <div class="step-body">
+            <h3><code>hammer optimize</code>: can it improve without regressing?</h3>
+            <p>
+              Reflects on <code>train</code> failures, proposes bounded edits to <code>SKILL.md</code>, and evaluates candidates on held-out <code>dev</code>. Only edits that beat the current best pass the gate (add <code>--no-regression</code> to forbid breaking any passing task). Exports <code>best_skill.md</code> and <code>history.json</code>.
+            </p>
+            <div class="cmd-strip">
+              <pre><code id="cmd-opt">hammer optimize --suite tasks.jsonl --skill skills/demo/SKILL.md \
+  --executor auto --optimizer claude-opus-5.5 --no-regression --out runs/opt</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-opt">Copy</button>
+            </div>
+          </div>
+        </li>
+
+        <li class="ladder-step">
+          <div class="step-num" aria-hidden="true">3</div>
+          <div class="step-body">
+            <h3><code>hammer bench</code>: does the skill transfer across models?</h3>
+            <p>
+              Evaluates baseline plus every skill variant across every model in a single matrix. Reports <code>delta_hard</code>, <code>delta_soft</code>, token efficiency ratio vs. baseline, and flags negative transfer whenever a skill hurts a stronger model.
+            </p>
+            <div class="cmd-strip">
+              <pre><code id="cmd-bench">hammer bench --suite tasks.jsonl --models gpt-6.2-astra,claude-opus-5.5 \
+  --skill-file runs/opt/best_skill.md --out runs/bench.json</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-bench">Copy</button>
+            </div>
+          </div>
+        </li>
+      </ol>
+
+      <div class="notebook-plate task-sample">
+        <div class="plate-head">
+          <h3>Sample <code>tasks.jsonl</code> Entry (Cross-Platform + Visual Judge)</h3>
+          <button type="button" class="copy-btn" data-copy-target="sample-task-json">Copy JSON</button>
+        </div>
+        <pre><code id="sample-task-json">{
+  "id": "render-dashboard-card",
+  "split": "dev",
+  "prompt": "Fix the overflow bug in card.html and render preview.png at 390px width.",
+  "setup_cmd": "cp fixtures/card.html .",
+  "verifier": {
+    "type": "shell",
+    "command": "test -s preview.png",
+    "command_powershell": "if (-not (Test-Path preview.png)) { exit 1 }"
+  },
+  "metadata": {
+    "judge_images": ["preview.png"]
+  }
+}</code></pre>
+      </div>
+    </section>
+
+    <section id="sandbox" class="band sheet-wrap">
+      <div class="reading-clearing">
+        <h2>Zero-Docker OS sandboxing, fail-closed</h2>
+        <p>
+          By default <code>--sandbox</code> is <code>off</code> so local tools like <code>gh</code>, <code>git push</code>, and <code>uv</code> run unobstructed. When you want hard confinement for untrusted repos, <code>--yolo</code> runs, or automated <code>eval</code> suites, pass <code>--sandbox os</code> (or set <code>HAMMER_SANDBOX=os</code>). No Docker Desktop required.
+        </p>
+      </div>
+
+      <div class="notebook-plate">
+        <div class="boundary-grid">
+          <div class="boundary-zone zone-host">
+            <h3>Host Control Plane (Trusted)</h3>
+            <ul>
+              <li><code>hammer</code> host process and resource <code>meter</code></li>
+              <li>GitHub Copilot SDK auth (<code>~/.hammer/copilot-sdk</code>, <code>0700</code>)</li>
+              <li>Enterprise managed settings (<code>fetch_managed_settings=True</code>)</li>
+              <li><code>permissions.on_request</code> approval boundary</li>
+              <li>Pins <code>--sandbox-allow</code> targets before any model code runs</li>
+            </ul>
+          </div>
+
+          <div class="boundary-divider" aria-label="OS kernel isolation boundary">
+            <span class="boundary-label">OS Kernel Boundary</span>
+            <span class="boundary-tech">macOS <code>sandbox-exec</code> (Seatbelt)</span>
+            <span class="boundary-tech">Linux <code>bwrap --unshare-pid</code></span>
+            <span class="boundary-tech">Fail-closed if unavailable</span>
+          </div>
+
+          <div class="boundary-zone zone-child">
+            <h3>Sandboxed Child Shell (Confined)</h3>
+            <ul>
+              <li>Writes restricted to <code>workdir</code>, <code>session_dir</code>, temp dirs, and pinned <code>--sandbox-allow</code> paths</li>
+              <li>Reads denied on <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.azure</code>, <code>~/.gnupg</code>, <code>~/.kube</code>, <code>~/.config/gh</code>, <code>~/.netrc</code>, and <code>copilot-sdk</code></li>
+              <li>Narrow child exceptions (e.g. <code>~/.ssh/known_hosts</code>) keep sibling secrets blocked</li>
+              <li>Strips <code>COPILOT_GITHUB_TOKEN</code>, <code>GH_TOKEN</code>, <code>GITHUB_TOKEN</code>, and <code>*_SECRET</code> / <code>*_API_KEY</code> env vars</li>
+              <li><code>--sandbox-no-network</code> blocks child sockets while host stays online</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="start" class="band sheet-wrap">
+      <div class="close-plate">
+        <div class="close-copy">
+          <h2>Start in four commands</h2>
+          <p>
+            Install globally with <code>uv</code>, sign in once with GitHub Copilot device-code OAuth (individual, enterprise, or GHE/EMU), run the live smoke check, and install <code>hammer</code>'s bundled skill into OpenCode, Copilot CLI, and Claude Code.
+          </p>
+        </div>
+        <div class="close-code">
+          <pre><code id="quickstart-cmds"># 1. Install hammer globally
+uv tool install git+https://github.com/ridermw/hammer.git
+
+# 2. Sign in (add --host example.ghe.com for GHE/EMU)
+hammer login
+
+# 3. Verify live auth, models, shell tool, and meter
+hammer check
+
+# 4. Install hammer skill into OpenCode, Copilot CLI, Claude
+hammer skill --install</code></pre>
+          <button type="button" class="copy-btn" data-copy-target="quickstart-cmds">Copy all</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="sheet-wrap footer-inner">
+      <div class="footer-brand">
+        <img src="assets/hammer-logo-light.svg" alt="" width="24" height="24">
+        <span><strong>hammer</strong> &middot; MIT License</span>
+      </div>
+      <p class="footer-credit">
+        Independent MIT-licensed implementation built on the <a href="https://github.com/github/copilot-sdk" target="_blank" rel="noopener">GitHub Copilot SDK</a>, inspired by Microsoft Research's <a href="https://microsoft.github.io/SkillOpt/agentopt/" target="_blank" rel="noopener">AgentOpt</a> and <a href="https://microsoft.github.io/FreeHand/" target="_blank" rel="noopener">Freehand</a> papers. Not affiliated with or sponsored by Microsoft.
+      </p>
+      <div class="footer-links">
+        <a href="https://github.com/ridermw/hammer" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/ridermw/hammer/blob/main/docs/workflows.md" target="_blank" rel="noopener">Workflows</a>
+        <a href="https://github.com/ridermw/hammer/blob/main/docs/citations.md" target="_blank" rel="noopener">Citations</a>
+        <a href="https://github.com/ridermw/hammer/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

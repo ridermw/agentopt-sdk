@@ -8,6 +8,7 @@
 </h1>
 
 [![CI](https://github.com/ridermw/hammer/actions/workflows/ci.yml/badge.svg)](https://github.com/ridermw/hammer/actions/workflows/ci.yml)
+[![Site](https://img.shields.io/badge/docs-ridermw.github.io%2Fhammer-ea580c.svg)](https://ridermw.github.io/hammer/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#key-capabilities)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
