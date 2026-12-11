@@ -304,6 +304,11 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_sandbox_args(parser)
     sub = parser.add_subparsers(dest="subcommand", parser_class=argparse.ArgumentParser)
 
+    p_sandbox = sub.add_parser("sandbox", help="Install or inspect the Windows OS sandbox executor.")
+    sandbox_sub = p_sandbox.add_subparsers(dest="sandbox_action", required=True)
+    sandbox_sub.add_parser("install", help="Download and verify the Microsoft MXC executor.")
+    sandbox_sub.add_parser("status", help="Check MXC, PowerShell 7, and host support.")
+
     p_acp = sub.add_parser("acp", help="Serve Agent Client Protocol v1 over stdio.")
     p_acp.add_argument("--model", default=argparse.SUPPRESS, help="Copilot model ID.")
     _add_shell_arg(p_acp, default=argparse.SUPPRESS)
@@ -1303,6 +1308,34 @@ def _emit_headless_json_error(args: argparse.Namespace, exc: BaseException) -> N
         pass
 
 
+def _cmd_sandbox(args: argparse.Namespace) -> int:
+    from hammer.mxc import MxcError, get_mxc_status, install_mxc_executor
+
+    if args.sandbox_action == "install":
+        try:
+            executable = install_mxc_executor()
+        except MxcError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"Installed verified MXC executor: {executable}")
+        return 0
+
+    status = get_mxc_status()
+    print(f"MXC version: {status.version}")
+    print(f"Executor: {status.executable or 'not installed'}")
+    if status.source:
+        print(f"Source: {status.source}")
+    print(f"Microsoft Authenticode: {status.signature}")
+    print(f"Host probe: {status.probe}")
+    print(f"PowerShell 7: {status.powershell_version or 'unavailable'}")
+    if status.powershell:
+        print(f"PowerShell executable: {status.powershell}")
+    if status.error:
+        print(f"error: {status.error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1310,6 +1343,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         if args.subcommand == "acp":
             code = asyncio.run(_cmd_acp(args))
+        elif args.subcommand == "sandbox":
+            code = _cmd_sandbox(args)
         elif args.subcommand == "login":
             code = asyncio.run(_cmd_login(args))
         elif args.subcommand == "accounts":

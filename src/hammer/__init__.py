@@ -1,3 +1,3 @@
 """hammer: Minimal 1-tool agent runtime and optimization kernel on the GitHub Copilot SDK."""
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"

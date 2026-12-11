@@ -108,11 +108,12 @@
     },
     sandbox: {
       title: "Zero-Docker Tier 1 OS Sandbox",
-      summary: "Run autonomous --yolo tasks or untrusted repos inside macOS Seatbelt or Linux bubblewrap without Docker Desktop. Host hammer keeps Copilot auth; the child shell cannot touch credentials.",
+      summary: "Run autonomous --yolo tasks or untrusted repos inside macOS Seatbelt, Linux bubblewrap, or Windows MXC ProcessContainer without Docker Desktop. Windows requires PowerShell 7. Host hammer keeps Copilot auth; the child shell cannot touch credentials.",
       notes: [
         "Restricts child writes to workdir, session_dir, temp dirs, and explicit pinned --sandbox-allow paths.",
         "Blocks reads of ~/.ssh, ~/.aws, ~/.azure, ~/.gnupg, ~/.kube, ~/.config/gh, and ~/.hammer/copilot-sdk.",
-        "Strips COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN, and *_SECRET / *_API_KEY env vars; fails closed if unsupported."
+        "Strips COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN, and *_SECRET / *_API_KEY env vars; fails closed if unsupported.",
+        "On Windows, run `hammer sandbox install` once; `hammer sandbox status` checks the signed executor and host support."
       ],
       cmdLabel: "shell command",
       command: `hammer --yolo \\
@@ -188,7 +189,7 @@ hammer mcp call github list_issues \\
 }`,
       outLabel: "ACP stdio session",
       output: `-> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
-<- {"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"hammer","version":"0.5.3"}}}
+<- {"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"hammer","version":"0.6.0"}}}
 -> {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/path/to/repo"}}
 <- {"jsonrpc":"2.0","id":2,"result":{"sessionId":"20261210-091500-a1b2c3d4"}}`
     },

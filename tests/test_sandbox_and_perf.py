@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import socket
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,7 @@ import pytest
 
 from hammer import bash as bash_mod
 from hammer import eval_runner as eval_runner_mod
+from hammer import mxc as mxc_mod
 from hammer import sandbox as sandbox_mod
 from hammer.cli import _build_parser, _sandbox_kwargs
 from hammer.config import RuntimeConfig
@@ -51,8 +55,9 @@ def test_validate_sandbox_fails_closed(monkeypatch: pytest.MonkeyPatch):
     # Off always passes on every platform.
     assert validate_sandbox(SandboxConfig(mode="off"), platform="win32") is None
 
-    # Windows fails closed when os sandbox is requested.
-    with pytest.raises(SandboxError, match="not yet supported on Windows"):
+    # Windows fails closed with a recovery path when MXC is not installed.
+    monkeypatch.setattr(mxc_mod, "resolve_mxc_executor", lambda **kwargs: (None, None))
+    with pytest.raises(SandboxError, match="hammer sandbox install"):
         validate_sandbox(SandboxConfig(mode="os"), platform="win32")
 
     # Linux without bwrap fails closed.
@@ -64,6 +69,432 @@ def test_validate_sandbox_fails_closed(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sandbox_mod.os.path, "isfile", lambda p: False)
     with pytest.raises(SandboxError, match="sandbox-exec"):
         validate_sandbox(SandboxConfig(mode="os"), platform="darwin")
+
+
+def test_validate_sandbox_rejects_invalid_mxc_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    executable = tmp_path / "wxc-exec.exe"
+    monkeypatch.setattr(mxc_mod, "resolve_mxc_executor", lambda **kwargs: (executable, "HAMMER_MXC_EXEC"))
+
+    def reject_signature(path: Path) -> None:
+        raise mxc_mod.MxcError("invalid Microsoft signature")
+
+    monkeypatch.setattr(mxc_mod, "verify_authenticode", reject_signature)
+    with pytest.raises(SandboxError, match="Microsoft signature"):
+        validate_sandbox(SandboxConfig(mode="os"), platform="win32")
+
+
+def test_validate_sandbox_requires_powershell_7(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    executable = tmp_path / "wxc-exec.exe"
+    monkeypatch.setattr(mxc_mod, "resolve_mxc_executor", lambda **kwargs: (executable, "HAMMER_MXC_EXEC"))
+    monkeypatch.setattr(mxc_mod, "verify_authenticode", lambda path: None)
+    monkeypatch.setattr(mxc_mod, "probe_mxc_executor", lambda path: "supported")
+    monkeypatch.setattr(
+        mxc_mod,
+        "_detect_powershell7",
+        lambda: (None, None, "PowerShell 7 is required; install it with `winget install Microsoft.PowerShell`."),
+    )
+
+    with pytest.raises(SandboxError, match="winget install Microsoft.PowerShell"):
+        validate_sandbox(SandboxConfig(mode="os"), platform="win32")
+
+
+def test_validate_sandbox_rejects_windows_powershell_51(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    executable = tmp_path / "wxc-exec.exe"
+    monkeypatch.setattr(mxc_mod, "resolve_mxc_executor", lambda **kwargs: (executable, "HAMMER_MXC_EXEC"))
+    monkeypatch.setattr(mxc_mod, "verify_authenticode", lambda path: None)
+    monkeypatch.setattr(mxc_mod, "probe_mxc_executor", lambda path: "supported")
+    monkeypatch.setattr(mxc_mod, "_detect_powershell7", lambda: ("pwsh.exe", "7.6.1", None))
+
+    with pytest.raises(SandboxError, match="PowerShell 7"):
+        wrap_shell_argv(
+            ["powershell.exe", "-NoProfile", "-Command", "Write-Output ok"],
+            config=SandboxConfig(mode="os"),
+            workdir=tmp_path,
+            platform="win32",
+        )
+
+
+def test_validate_sandbox_rejects_failed_mxc_host_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    executable = tmp_path / "wxc-exec.exe"
+    monkeypatch.setattr(mxc_mod, "resolve_mxc_executor", lambda **kwargs: (executable, "HAMMER_MXC_EXEC"))
+    monkeypatch.setattr(mxc_mod, "verify_authenticode", lambda path: None)
+    monkeypatch.setattr(mxc_mod, "_detect_powershell7", lambda: ("pwsh.exe", "7.6.1", None))
+
+    def failed_probe(path: Path) -> str:
+        raise mxc_mod.MxcError("ProcessContainer host probe failed")
+
+    monkeypatch.setattr(mxc_mod, "probe_mxc_executor", failed_probe)
+    with pytest.raises(SandboxError, match="ProcessContainer host probe failed"):
+        validate_sandbox(SandboxConfig(mode="os"), platform="win32")
+
+
+def test_build_mxc_policy_restricts_paths_and_sanitizes_environment(tmp_path: Path):
+    home = tmp_path / "home"
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    copilot_home = tmp_path / "copilot-state"
+    command_temp = tmp_path / "command-temp"
+    system_root = tmp_path / "windows"
+    tool_dir = tmp_path / "tools"
+    shell_dir = tmp_path / "powershell"
+    for path in (home, workdir, session_dir, copilot_home, command_temp, system_root, tool_dir, shell_dir):
+        path.mkdir()
+
+    policy_dir = session_dir / "sandbox"
+    env = {
+        "SystemRoot": str(system_root),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+        "TEMP": str(tmp_path / "host-temp"),
+        "TMP": str(tmp_path / "host-temp"),
+        "PATH": os.pathsep.join((str(tool_dir), "relative-path")),
+        "HAMMER_MODEL": "auto",
+        "GH_TOKEN": "ghp-secret",
+        "CUSTOM_PASSWORD": "hidden",
+    }
+
+    policy = sandbox_mod.build_mxc_policy(
+        workdir=workdir,
+        config=SandboxConfig(mode="os"),
+        command_temp_dir=command_temp,
+        session_dir=session_dir,
+        copilot_home=copilot_home,
+        home=home,
+        env=env,
+        shell_executable=shell_dir / "pwsh.exe",
+        command_line='"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A',
+    )
+
+    assert policy["version"] == "1.0.0"
+    assert policy["containment"] == "processcontainer"
+    assert policy["filesystem"]["readwritePaths"] == [
+        str(workdir.resolve()),
+        str(session_dir.resolve()),
+        str(command_temp.resolve()),
+    ]
+    assert str(home.resolve()) in policy["filesystem"]["readonlyPaths"]
+    assert str(system_root.resolve()) in policy["filesystem"]["readonlyPaths"]
+    assert str(tool_dir.resolve()) in policy["filesystem"]["readonlyPaths"]
+    assert str(shell_dir.resolve()) in policy["filesystem"]["readonlyPaths"]
+    assert "relative-path" not in policy["filesystem"]["readonlyPaths"]
+    assert str(copilot_home.resolve()) in policy["filesystem"]["deniedPaths"]
+    assert str(policy_dir.resolve()) in policy["filesystem"]["deniedPaths"]
+    assert policy["network"] == {
+        "egress": {"default": "allow"},
+        "ingress": {"default": "deny", "hostLoopback": "deny"},
+    }
+    assert policy["ui"] == {"disable": False, "clipboard": "none", "injection": False}
+    assert policy["process"]["cwd"] == str(workdir.resolve())
+    assert policy["process"]["commandLine"].startswith('"C:\\Program Files\\PowerShell\\7\\pwsh.exe"')
+    assert policy["process"]["timeout"] == 0
+
+    child_env = dict(item.split("=", 1) for item in policy["process"]["env"])
+    assert child_env["SystemRoot"] == str(system_root)
+    assert child_env["LOCALAPPDATA"] == str(command_temp.resolve())
+    assert child_env["TEMP"] == str(command_temp.resolve())
+    assert child_env["TMP"] == str(command_temp.resolve())
+    assert child_env["HAMMER_MODEL"] == "auto"
+    assert "GH_TOKEN" not in child_env
+    assert "CUSTOM_PASSWORD" not in child_env
+
+
+def test_build_mxc_policy_denies_egress_and_grants_verified_allow_paths(tmp_path: Path):
+    home = tmp_path / "home"
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    extra = tmp_path / "extra"
+    for path in (home, workdir, session_dir, command_temp, extra):
+        path.mkdir()
+
+    policy = sandbox_mod.build_mxc_policy(
+        workdir=workdir,
+        config=SandboxConfig(mode="os", no_network=True, allow_paths=(extra,)),
+        command_temp_dir=command_temp,
+        session_dir=session_dir,
+        home=home,
+        env={"SystemRoot": str(tmp_path), "PATH": ""},
+        command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+    )
+
+    assert policy["network"]["egress"] == {"default": "deny"}
+    assert str(extra.resolve()) in policy["filesystem"]["readwritePaths"]
+
+
+def test_build_mxc_policy_denies_windows_credentials_and_host_temp(tmp_path: Path):
+    home = tmp_path / "home"
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    system_root = tmp_path / "windows"
+    roaming = tmp_path / "roaming-profile"
+    localappdata = tmp_path / "local-profile"
+    docker_config = tmp_path / "docker-profile"
+    for path in (home, workdir, session_dir, command_temp, system_root, roaming, localappdata, docker_config):
+        path.mkdir()
+
+    policy = sandbox_mod.build_mxc_policy(
+        workdir=workdir,
+        config=SandboxConfig(mode="os"),
+        command_temp_dir=command_temp,
+        session_dir=session_dir,
+        home=home,
+        env={
+            "SystemRoot": str(system_root),
+            "APPDATA": str(roaming),
+            "LOCALAPPDATA": str(localappdata),
+            "DOCKER_CONFIG": str(docker_config),
+            "PATH": "",
+        },
+        command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+    )
+
+    denied = set(policy["filesystem"]["deniedPaths"])
+    readwrite = set(policy["filesystem"]["readwritePaths"])
+    protected = (
+        home / "AppData" / "Roaming" / "GitHub CLI",
+        home / ".git-credentials",
+        home / "_netrc",
+        home / ".npmrc",
+        home / ".pypirc",
+        home / ".docker",
+        home / ".cargo" / "credentials.toml",
+        home / "AppData" / "Roaming" / "NuGet" / "NuGet.Config",
+        roaming / "GitHub CLI",
+        roaming / "NuGet" / "NuGet.Config",
+        roaming / "Microsoft" / "Credentials",
+        roaming / "Microsoft" / "Protect",
+        docker_config,
+        localappdata / "Microsoft" / "Credentials",
+        localappdata / "Microsoft" / "Vault",
+    )
+    assert all(str(path.resolve()) in denied for path in protected)
+    assert str(Path(tempfile.gettempdir()).resolve()) in denied
+    assert str(command_temp.resolve()) in readwrite
+
+
+def test_build_mxc_policy_rejects_workdir_overlapping_credentials(tmp_path: Path):
+    home = tmp_path / "home"
+    workdir = home / ".docker" / "project"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    system_root = tmp_path / "windows"
+    for path in (workdir, session_dir, command_temp, system_root):
+        path.mkdir(parents=True)
+
+    with pytest.raises(SandboxError, match="credential"):
+        sandbox_mod.build_mxc_policy(
+            workdir=workdir,
+            config=SandboxConfig(mode="os"),
+            command_temp_dir=command_temp,
+            session_dir=session_dir,
+            home=home,
+            env={"SystemRoot": str(system_root), "PATH": ""},
+            command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+        )
+
+
+def test_build_mxc_policy_rejects_broad_allow_path_covering_credentials(tmp_path: Path):
+    home = tmp_path / "home"
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    system_root = tmp_path / "windows"
+    for path in (home, workdir, session_dir, command_temp, system_root):
+        path.mkdir()
+
+    with pytest.raises(SandboxError, match="credential"):
+        sandbox_mod.build_mxc_policy(
+            workdir=workdir,
+            config=SandboxConfig(mode="os", allow_paths=(home,)),
+            command_temp_dir=command_temp,
+            session_dir=session_dir,
+            home=home,
+            env={"SystemRoot": str(system_root), "PATH": ""},
+            command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+        )
+
+
+def test_build_mxc_policy_rejects_writable_path_covering_executor(tmp_path: Path):
+    workdir = tmp_path / "work"
+    executor_dir = workdir / "mxc"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    home = tmp_path / "home"
+    system_root = tmp_path / "windows"
+    for path in (executor_dir, session_dir, command_temp, home, system_root):
+        path.mkdir(parents=True)
+
+    with pytest.raises(SandboxError, match="executor"):
+        sandbox_mod.build_mxc_policy(
+            workdir=workdir,
+            config=SandboxConfig(mode="os"),
+            command_temp_dir=command_temp,
+            session_dir=session_dir,
+            home=home,
+            env={"SystemRoot": str(system_root), "PATH": ""},
+            mxc_executable=executor_dir / "wxc-exec.exe",
+            command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+        )
+
+
+@pytest.mark.parametrize("overlap_target", ("workdir", "allow", "allow_parent"))
+def test_build_mxc_policy_rejects_exact_host_temp_root_grant(
+    tmp_path: Path, overlap_target: str, monkeypatch: pytest.MonkeyPatch
+):
+    temp_parent = tmp_path / "host-temp-parent"
+    temp_parent.mkdir()
+    temp_root = temp_parent / "host-temp"
+    temp_root.mkdir()
+    monkeypatch.setattr(sandbox_mod.tempfile, "gettempdir", lambda: str(temp_root))
+    workdir = temp_root if overlap_target == "workdir" else tmp_path / "work"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    system_root = tmp_path / "windows"
+    for path in (session_dir, command_temp, system_root):
+        path.mkdir()
+    if workdir != temp_root:
+        workdir.mkdir()
+    allow_paths = (
+        (temp_root,) if overlap_target == "allow" else (temp_parent,) if overlap_target == "allow_parent" else ()
+    )
+
+    with pytest.raises(SandboxError, match="host temp root"):
+        sandbox_mod.build_mxc_policy(
+            workdir=workdir,
+            config=SandboxConfig(mode="os", allow_paths=allow_paths),
+            command_temp_dir=command_temp,
+            session_dir=session_dir,
+            home=Path.home(),
+            env={"SystemRoot": str(system_root), "PATH": ""},
+            command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+        )
+
+
+def test_build_mxc_policy_requires_system_root_environment(tmp_path: Path):
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    for path in (workdir, session_dir, command_temp):
+        path.mkdir()
+    with pytest.raises(SandboxError, match="SystemRoot"):
+        sandbox_mod.build_mxc_policy(
+            workdir=workdir,
+            config=SandboxConfig(mode="os"),
+            command_temp_dir=command_temp,
+            session_dir=session_dir,
+            home=tmp_path,
+            env={"PATH": ""},
+            command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+        )
+
+
+def test_build_mxc_policy_skips_path_entries_that_cannot_be_inspected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    system_root = tmp_path / "windows"
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    command_temp = tmp_path / "command-temp"
+    for path in (system_root, workdir, session_dir, command_temp):
+        path.mkdir()
+    inaccessible = tmp_path / "restricted-path"
+    original_is_dir = Path.is_dir
+
+    def is_dir(path: Path) -> bool:
+        if path == inaccessible:
+            raise PermissionError("access denied")
+        return original_is_dir(path)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    policy = sandbox_mod.build_mxc_policy(
+        workdir=workdir,
+        config=SandboxConfig(mode="os"),
+        command_temp_dir=command_temp,
+        session_dir=session_dir,
+        home=tmp_path,
+        env={"SystemRoot": str(system_root), "PATH": str(inaccessible)},
+        command_line="pwsh.exe -NoProfile -NonInteractive -EncodedCommand ZQBoAG8A",
+    )
+
+    assert str(inaccessible.resolve()) not in policy["filesystem"]["readonlyPaths"]
+
+
+def test_build_mxc_argv_stores_encoded_command_in_denied_policy(tmp_path: Path):
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    powershell_dir = tmp_path / "powershell"
+    executor_dir = tmp_path / "mxc"
+    home = tmp_path / "home"
+    system_root = tmp_path / "windows"
+    for path in (workdir, session_dir, powershell_dir, executor_dir, home, system_root):
+        path.mkdir()
+    executor = executor_dir / "wxc-exec.exe"
+    shell_executable = powershell_dir / "pwsh.exe"
+    shell_argv = [
+        str(shell_executable),
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Write-Output 'hello from Hammer'",
+    ]
+
+    argv = sandbox_mod.build_mxc_argv(
+        shell_argv,
+        mxc_executable=executor,
+        workdir=workdir,
+        config=SandboxConfig(mode="os"),
+        session_dir=session_dir,
+        command_temp_dir=tmp_path / "command-temp",
+        home=home,
+        env={"SystemRoot": str(system_root), "PATH": ""},
+    )
+
+    assert argv[0] == str(executor)
+    policy_path = Path(argv[1])
+    assert policy_path.parent == session_dir / "sandbox"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    command_line = policy["process"]["commandLine"]
+    encoded = command_line.split("-EncodedCommand ", 1)[1]
+    decoded = base64.b64decode(encoded).decode("utf-16le")
+    assert "Write-Output 'hello from Hammer'" in decoded
+    assert str(policy_path.parent.resolve()) in policy["filesystem"]["deniedPaths"]
+    assert str(executor_dir.resolve()) in policy["filesystem"]["deniedPaths"]
+
+
+def test_build_mxc_argv_uses_a_fresh_temp_directory_for_each_command(tmp_path: Path):
+    workdir = tmp_path / "work"
+    session_dir = tmp_path / "session"
+    executor_dir = tmp_path / "mxc"
+    home = tmp_path / "home"
+    system_root = tmp_path / "windows"
+    for path in (workdir, executor_dir, home, system_root):
+        path.mkdir()
+    session_dir.mkdir()
+    shell_argv = ["pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", "Write-Output ok"]
+    config = SandboxConfig(mode="os")
+    env = {"SystemRoot": str(system_root), "PATH": ""}
+
+    policies = []
+    for index in range(2):
+        argv = sandbox_mod.build_mxc_argv(
+            shell_argv,
+            mxc_executable=executor_dir / "wxc-exec.exe",
+            workdir=workdir,
+            config=config,
+            session_dir=session_dir,
+            command_temp_dir=tmp_path / f"command-temp-{index}",
+            home=home,
+            env=env,
+        )
+        policies.append(json.loads(Path(argv[1]).read_text(encoding="utf-8")))
+
+    local_appdata = [
+        dict(item.split("=", 1) for item in policy["process"]["env"])["LOCALAPPDATA"]
+        for policy in policies
+    ]
+    assert local_appdata[0] != local_appdata[1]
+    assert all(not sandbox_mod._is_within(Path(path), session_dir) for path in local_appdata)
+    assert all(Path(path).is_dir() for path in local_appdata)
+    assert str(executor_dir.resolve()) in policies[0]["filesystem"]["deniedPaths"]
 
 
 def test_seatbelt_profile_structure_and_escape_hatch(tmp_path: Path):
@@ -220,9 +651,10 @@ async def test_eval_runner_propagates_sandbox_to_setup_and_composite_verifier(
     monkeypatch.setattr(eval_runner_mod, "run_bash_sync", spy_run_bash_sync)
     monkeypatch.setattr(eval_runner_mod, "validate_sandbox", lambda cfg, **kw: ("seatbelt", "/usr/bin/sandbox-exec"))
     from hammer import evaluators as evaluators_mod
+    from hammer import harness as harness_mod
 
     monkeypatch.setattr(evaluators_mod, "run_bash_sync", spy_run_bash_sync)
-    monkeypatch.setattr(sandbox_mod, "detect_sandbox_backend", lambda platform=None: ("seatbelt", "/usr/bin/sandbox-exec"))
+    monkeypatch.setattr(harness_mod, "validate_sandbox", lambda cfg, **kw: None)
 
     task = EvalTask(
         id="sandbox-prop",
