@@ -85,7 +85,8 @@ Findings that drive the design:
 - No executor is found. The message tells the user to run `hammer sandbox install` or set `HAMMER_MXC_EXEC`.
 - The executor does not have a valid Microsoft Authenticode signature.
 - The resolved shell is not PowerShell 7 (`pwsh`). The message tells the user to run `winget install Microsoft.PowerShell`. `--shell powershell --sandbox os` is refused.
-- `wxc-exec.exe --probe` reports that ProcessContainer is unsupported.
+- The `pwsh.exe` found on PATH does not have a valid Microsoft Authenticode signature. Hammer verifies it with the System32 Windows PowerShell before it runs `pwsh.exe` on the host, because a PATH directory can be inside a sandbox-writable root.
+- `wxc-exec.exe --probe` reports that ProcessContainer is unsupported. Without a request policy, the probe exits 0 even on an unsupported host, so Hammer parses its JSON diagnostics and requires no `error` and the `base-container` tier.
 
 Hammer never falls back to an unsandboxed run.
 

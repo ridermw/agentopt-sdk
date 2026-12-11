@@ -149,9 +149,9 @@ def _windows_powershell_path() -> str | None:
 def verify_authenticode(executable: Path) -> None:
     if sys.platform != "win32":
         raise MxcError("MXC Authenticode verification is available only on Windows.")
-    powershell = _windows_powershell_path() or _which_absolute_path("pwsh.exe")
+    powershell = _windows_powershell_path()
     if not powershell:
-        raise MxcError("PowerShell is required to verify the Microsoft MXC executor signature.")
+        raise MxcError("Windows PowerShell in System32 is required to verify Microsoft Authenticode signatures.")
     script = (
         "$ErrorActionPreference='Stop'; "
         "$s=Get-AuthenticodeSignature -LiteralPath $env:HAMMER_MXC_CHECK_PATH; "
@@ -160,7 +160,8 @@ def verify_authenticode(executable: Path) -> None:
         "[System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) }; "
         "@{status=[string]$s.Status;publisher=$publisher}|ConvertTo-Json -Compress"
     )
-    env = os.environ.copy()
+    # An inherited PowerShell 7 PSModulePath stops Windows PowerShell from loading its security module.
+    env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
     env["HAMMER_MXC_CHECK_PATH"] = str(executable)
     try:
         result = subprocess.run(
@@ -175,7 +176,7 @@ def verify_authenticode(executable: Path) -> None:
             **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MxcError(f"Unable to verify the MXC executor's Microsoft Authenticode signature: {exc}") from exc
+        raise MxcError(f"Unable to verify the Microsoft Authenticode signature of {executable}: {exc}") from exc
     if result.returncode != 0:
         raise MxcError(f"Authenticode verification failed for {executable}: {result.stderr.strip()}")
     try:
@@ -210,6 +211,18 @@ def probe_mxc_executor(
     if result.returncode != 0:
         details = f": {output}" if output else ""
         raise MxcError(f"MXC ProcessContainer host probe failed with exit code {result.returncode}{details}")
+    # Without a request policy, `wxc-exec --probe` exits 0 even when ProcessContainer is unavailable;
+    # the JSON diagnostics carry the result.
+    try:
+        diagnostics = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise MxcError(f"MXC ProcessContainer host probe returned invalid diagnostics: {output}") from exc
+    if not isinstance(diagnostics, dict):
+        raise MxcError(f"MXC ProcessContainer host probe returned invalid diagnostics: {output}")
+    if diagnostics.get("error"):
+        raise MxcError(f"MXC ProcessContainer is not available on this host: {diagnostics['error']}")
+    if diagnostics.get("tier") != "base-container":
+        raise MxcError(f"MXC ProcessContainer host probe did not report a supported tier: {output}")
     return output
 
 
@@ -217,6 +230,11 @@ def _detect_powershell7() -> tuple[str | None, str | None, str | None]:
     executable = _which_absolute_path("pwsh.exe")
     if not executable:
         return None, None, "PowerShell 7 is required; install it with `winget install Microsoft.PowerShell`."
+    # PATH can include sandbox-writable directories, so verify pwsh.exe before running it on the host.
+    try:
+        verify_authenticode(Path(executable))
+    except MxcError as exc:
+        return None, None, f"PowerShell 7 at `{executable}` failed verification: {exc}"
     try:
         result = subprocess.run(
             [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],

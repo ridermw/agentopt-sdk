@@ -217,6 +217,7 @@ def test_authenticode_check_passes_executor_path_without_command_interpolation(
 ):
     executable = tmp_path / "folder with spaces" / "wxc-exec.exe"
     captured: dict[str, object] = {}
+    monkeypatch.setenv("PSModulePath", str(tmp_path / "pwsh7-modules"))
     monkeypatch.setattr(mxc.sys, "platform", "win32")
     monkeypatch.setattr(mxc, "_windows_powershell_path", lambda: str(tmp_path / "powershell.exe"))
 
@@ -235,6 +236,76 @@ def test_authenticode_check_passes_executor_path_without_command_interpolation(
 
     assert str(executable) not in captured["argv"]
     assert captured["env"]["HAMMER_MXC_CHECK_PATH"] == str(executable)
+    assert not any(key.upper() == "PSMODULEPATH" for key in captured["env"])
+
+
+def test_authenticode_check_never_runs_powershell_from_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(mxc.sys, "platform", "win32")
+    monkeypatch.setattr(mxc, "_windows_powershell_path", lambda: None)
+    monkeypatch.setattr(mxc, "_which_absolute_path", lambda name, **kwargs: str(tmp_path / name))
+    monkeypatch.setattr(
+        mxc.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("PATH PowerShell must not run on the host"),
+    )
+
+    with pytest.raises(mxc.MxcError, match="Windows PowerShell"):
+        mxc.verify_authenticode(tmp_path / "wxc-exec.exe")
+
+
+def test_powershell7_detection_verifies_signature_before_running_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    planted = tmp_path / ".venv" / "Scripts" / "pwsh.exe"
+    monkeypatch.setattr(mxc, "_which_absolute_path", lambda name, **kwargs: str(planted))
+
+    def reject_signature(path: Path) -> None:
+        raise mxc.MxcError(f"{path} does not have a valid Microsoft Corporation Authenticode signature.")
+
+    monkeypatch.setattr(mxc, "verify_authenticode", reject_signature)
+    monkeypatch.setattr(
+        mxc.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("An unverified pwsh.exe must not run on the host"),
+    )
+
+    executable, version, error = mxc._detect_powershell7()
+
+    assert executable is None
+    assert version is None
+    assert error and "Authenticode" in error
+
+
+def _fake_probe(monkeypatch: pytest.MonkeyPatch, payload: str, returncode: int = 0) -> None:
+    monkeypatch.setattr(
+        mxc.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=returncode, stdout=payload, stderr=""),
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        json.dumps({"warnings": [], "probes": {}, "error": "PSEC is not available on this host"}),
+        json.dumps({"warnings": [], "probes": {}}),
+        json.dumps({"tier": "other", "warnings": [], "probes": {}}),
+        "not json",
+        json.dumps(["base-container"]),
+    ],
+)
+def test_probe_rejects_unsupported_or_malformed_diagnostics_with_zero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str
+):
+    _fake_probe(monkeypatch, payload)
+
+    with pytest.raises(mxc.MxcError, match="ProcessContainer"):
+        mxc.probe_mxc_executor(tmp_path / "wxc-exec.exe")
+
+
+def test_probe_accepts_base_container_tier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    payload = json.dumps({"tier": "base-container", "needsDaclAugmentation": False, "warnings": [], "probes": {}})
+    _fake_probe(monkeypatch, payload)
+
+    assert mxc.probe_mxc_executor(tmp_path / "wxc-exec.exe") == payload
 
 
 @pytest.mark.skipif(mxc.sys.platform != "win32", reason="Windows executable lookup only")
@@ -259,5 +330,5 @@ def test_mxc_powershell_lookup_ignores_executables_in_the_current_directory(
     assert executable is None
     assert version is None
     assert error and "PowerShell 7 is required" in error
-    with pytest.raises(mxc.MxcError, match="PowerShell is required"):
+    with pytest.raises(mxc.MxcError, match="Windows PowerShell in System32 is required"):
         mxc.verify_authenticode(tmp_path / "wxc-exec.exe")
