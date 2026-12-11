@@ -223,8 +223,12 @@ class _Proc:
         self.killed += 1
 
 
-def test_kill_process_tree_win32_uses_taskkill(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_kill_process_tree_win32_uses_taskkill(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[list[str]] = []
+    taskkill = tmp_path / "System32" / "taskkill.exe"
+    taskkill.parent.mkdir()
+    taskkill.write_text("")
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
 
     def fake_run(argv: list[str], **kwargs: Any) -> Any:
         calls.append(argv)
@@ -237,7 +241,7 @@ def test_kill_process_tree_win32_uses_taskkill(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(bash_mod.os, "killpg", no_killpg, raising=False)
     proc = _Proc(777)
     kill_process_tree(proc, platform="win32")
-    assert calls == [["taskkill", "/PID", "777", "/T", "/F"]]
+    assert calls == [[str(taskkill), "/PID", "777", "/T", "/F"]]
     assert proc.killed == 0
 
 

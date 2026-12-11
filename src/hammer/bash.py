@@ -473,7 +473,6 @@ def run_bash_sync(
     finally:
         if command_temp_dir is not None and not defer_mxc_cleanup:
             if proc is not None and proc.returncode is None:
-                defer_mxc_cleanup = True
                 _start_mxc_cleanup_after_process_exit(proc, command_temp_dir, policy_path)
             else:
                 _cleanup_mxc_command_files(command_temp_dir, policy_path)

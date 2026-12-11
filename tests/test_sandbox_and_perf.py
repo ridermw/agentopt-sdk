@@ -79,6 +79,7 @@ def test_validate_sandbox_rejects_invalid_mxc_signature(tmp_path: Path, monkeypa
         raise mxc_mod.MxcError("invalid Microsoft signature")
 
     monkeypatch.setattr(mxc_mod, "verify_authenticode", reject_signature)
+    monkeypatch.setattr(mxc_mod, "_detect_powershell7", lambda: ("pwsh", "7.6.1", None))
     with pytest.raises(SandboxError, match="Microsoft signature"):
         validate_sandbox(SandboxConfig(mode="os"), platform="win32")
 
